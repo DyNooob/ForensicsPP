@@ -98,17 +98,23 @@ jobs:
           mapfile -t PREVIOUS_RUNS < "${RUNNER_TEMP}/previous-page-runs.txt"
           PREVIOUS_ROOTS=()
           for RUN_ID in "${PREVIOUS_RUNS[@]}"; do
+            AVAILABLE="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" --jq '[.artifacts[] | select(.name == "github-pages" and (.expired | not))] | length')"
+            if [ "$AVAILABLE" -eq 0 ]; then continue; fi
             PREVIOUS_DIR="${RUNNER_TEMP}/pages-${RUN_ID}"
             mkdir -p "${PREVIOUS_DIR}/site"
             gh run download "${RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name github-pages --dir "${PREVIOUS_DIR}"
             tar -xf "${PREVIOUS_DIR}/artifact.tar" -C "${PREVIOUS_DIR}/site"
             PREVIOUS_ROOTS+=("${PREVIOUS_DIR}/site")
           done
-          if [ "${#PREVIOUS_ROOTS[@]}" -gt 0 ]; then
-            # Read the deployment helper from the workflow revision even when
-            # redeploying an older application tag during incident recovery.
+          if [ "${#PREVIOUS_RUNS[@]}" -gt 0 ]; then
+            # Use the workflow revision even when redeploying an older source ref.
             git show "${GITHUB_WORKFLOW_SHA}:scripts/retain-deployment-assets.mjs" > "${RUNNER_TEMP}/retain-deployment-assets.mjs"
-            node "${RUNNER_TEMP}/retain-deployment-assets.mjs" dist "${PREVIOUS_ROOTS[@]}"
+            if [ "${#PREVIOUS_ROOTS[@]}" -gt 0 ]; then
+              node "${RUNNER_TEMP}/retain-deployment-assets.mjs" dist "${PREVIOUS_ROOTS[@]}"
+            else
+              # Pages artifacts expire before the published site.
+              node "${RUNNER_TEMP}/retain-deployment-assets.mjs" dist --published https://www.forensicspp.com/
+            fi
             git show "${GITHUB_WORKFLOW_SHA}:scripts/verify-dist.mjs" > scripts/verify-deployment-assets.mjs
             node scripts/verify-deployment-assets.mjs
           fi
