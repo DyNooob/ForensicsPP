@@ -64,7 +64,7 @@ When publication is authorized, commit the complete source/documentation changes
 git push origin HEAD:main
 ```
 
-Wait for the source verification and applicable Pages workflow. Ordinary Pages publication uses same-origin built assets. CDN mode is opt-in and requires its matching resources to be uploaded/verified first; see [CDN.md](CDN.md).
+Wait for the source verification and applicable Pages workflow. Ordinary Pages publication uses same-origin built assets. The Pages workflow also prepares non-indexed entry pages for workbench links that do not have a dedicated search landing page. CDN mode is opt-in and requires its matching resources to be uploaded/verified first; see [CDN.md](CDN.md).
 
 ## 6. Tag and publish the Release
 

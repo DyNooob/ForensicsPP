@@ -70,6 +70,12 @@ jobs:
       - name: Test and build production site
         run: npm run verify
 
+      - name: Materialize direct workbench links
+        shell: bash
+        run: |
+          git show "${GITHUB_WORKFLOW_SHA}:scripts/materialize-workbench-routes.mjs" > "${RUNNER_TEMP}/materialize-workbench-routes.mjs"
+          node "${RUNNER_TEMP}/materialize-workbench-routes.mjs" dist
+
       - name: Verify deployment artifact
         shell: bash
         run: |
