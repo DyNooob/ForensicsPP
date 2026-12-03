@@ -20,9 +20,9 @@
  */
 
 import { appVersion } from "../../config/app";
-import type { CaseEvidenceFile, CaseTimelineEvent } from "../../models";
+import type { CaseEvidenceFile } from "../../models";
 import type { AnalysisArtifact, AnalysisEnvelope, AnalysisFinding, AnalysisIndicator, AnalysisLimitation } from "../analysis/result";
-import type { BulkScanResult } from "./analyzer";
+import type { BulkArtifact, BulkLocation, BulkScanResult } from "./analyzer";
 
 export type BulkEnvelopeMeta = {
   startedAt?: string;
@@ -38,51 +38,50 @@ const EXACT_TYPES = new Set(["PEM"]);
 
 function confidenceFor(type: string): "low" | "medium" | "high" {
   if (EXACT_TYPES.has(type)) return "high";
-  if (NETWORK_TYPES.has(type)) return "medium";
+  if (NETWORK_TYPES.has(type) && type !== "Domain") return "medium";
   return "low";
 }
 
-/**
- * Map a bulk artifact scan to a unified AnalysisEnvelope (beta.6 B6-B1).
- *
- * The bulk scanner streams a Blob and extracts forensic indicators (URL / Email /
- * IPv4 / IPv6 / MAC / JWT / UUID / Ethereum / Bitcoin / PEM / Windows-Unix-Registry
- * paths / Android packages / User-Agent / Domain). Every artifact carries its real
- * **byte offset** and encoding within the scanned evidence — genuine provenance.
- * Findings are explicitly tagged exact (PEM BEGIN/END markers), pattern-matched
- * (network indicators), or heuristic (package/domain/path patterns) so reviewers
- * can weight false-positive risk. This is a real analyzer, not an orchestrator.
- */
+function formatLocation({ offset, endOffset, encoding }: BulkLocation) {
+  return `0x${offset.toString(16).toUpperCase()}–0x${(endOffset - 1).toString(16).toUpperCase()} (${encoding})`;
+}
+
+function locationContext(item: BulkArtifact) {
+  const first = formatLocation(item);
+  return item.alternateLocation ? `${first} / ${formatLocation(item.alternateLocation)}` : first;
+}
+
 export function buildBulkEnvelope(result: BulkScanResult, meta: BulkEnvelopeMeta = {}): AnalysisEnvelope {
   const startedAt = meta.startedAt ?? new Date().toISOString();
   const completedAt = meta.completedAt ?? new Date().toISOString();
   const sourceName = meta.sourceName ?? result.name ?? "bulk scan";
 
+  const ambiguousCount = result.items.filter((item) => item.alternateLocation).length;
   const artifacts: AnalysisArtifact[] = result.items.slice(0, ARTIFACT_CAP).map((item, index) => ({
     id: `artifact-${index}`,
-    label: `${item.type}: ${item.value.slice(0, 120)}`,
+    label: `${item.type}: ${item.value.slice(0, 120)}${item.alternateLocation ? ` · ${locationContext(item)}` : ""}`,
     kind: "bulk-artifact",
-    offset: item.offset,
+    ...(!item.alternateLocation && { offset: item.offset, size: item.endOffset - item.offset }),
     confidence: confidenceFor(item.type)
   }));
 
-  const indicators: AnalysisIndicator[] = result.items
-    .filter((item) => NETWORK_TYPES.has(item.type))
+  const networkHits = result.items.filter((item) => NETWORK_TYPES.has(item.type));
+  const indicators: AnalysisIndicator[] = networkHits
     .slice(0, INDICATOR_CAP)
     .map((item) => ({
       type: item.type.toLowerCase(),
       value: item.value,
       normalized: item.value,
       source: "bulk-scan",
-      context: `@0x${item.offset.toString(16).toUpperCase()} (${item.encoding})`
+      context: locationContext(item),
     }));
 
   const findings: AnalysisFinding[] = [];
   const typeCount = Object.keys(result.counts).length;
   findings.push({
     level: "info",
-    title: "Bulk artifact scan complete",
-    detail: `Scanned ${result.scannedBytes.toLocaleString()} of ${result.size.toLocaleString()} byte(s); ${result.items.length.toLocaleString()} artifact(s) across ${typeCount} type(s).`,
+    title: "Bulk artifact scan",
+    detail: `Retained ${result.items.length} matches across ${typeCount} types. The fully reported match starts cover the first ${result.scannedBytes} of ${result.size} bytes.`,
     category: "bulk-summary",
     confidence: "high"
   });
@@ -90,7 +89,7 @@ export function buildBulkEnvelope(result: BulkScanResult, meta: BulkEnvelopeMeta
     findings.push({
       level: "warn",
       title: "Scan truncated",
-      detail: "The scan hit the item cap or did not finish the full file; lower-signal artifacts may be missing.",
+      detail: `The first ${result.itemLimit} matches were retained. More matches remain.`,
       category: "bulk-truncated",
       review: true,
       confidence: "medium"
@@ -98,9 +97,18 @@ export function buildBulkEnvelope(result: BulkScanResult, meta: BulkEnvelopeMeta
   }
 
   const limitations: AnalysisLimitation[] = [
-    { code: "BULK_PATTERN_SCAN", detail: "Detection is pattern-based (regex over ASCII/UTF-16). False positives are possible, especially for Android-package and Domain heuristics. Offsets are byte offsets within the decoded scan window, not original file clusters." },
-    { code: "BULK_CONFIDENCE", detail: "PEM/key blocks are flagged high-confidence (exact BEGIN/END markers). Network indicators are pattern-matched (medium). Package/Domain/Path patterns are heuristic (low)." }
+    { code: "BULK_PATTERN_SCAN", detail: "Patterns run on single-byte and UTF-16 text views. All reported ranges refer to source file bytes." },
+    { code: "BULK_CONFIDENCE", detail: "PEM matches identify BEGIN headers. Domain, package, and path matches are heuristic." }
   ];
+  if (ambiguousCount) {
+    limitations.push({ code: "BULK_AMBIGUOUS_ENCODING", detail: `${ambiguousCount} matches have two possible UTF-16 alignments.` });
+  }
+  if (artifacts.length < result.items.length || indicators.length < networkHits.length) {
+    limitations.push({
+      code: "BULK_REPORT_LIMIT",
+      detail: `The report includes ${artifacts.length} of ${result.items.length} matches and ${indicators.length} of ${networkHits.length} network matches.`,
+    });
+  }
 
   const source: CaseEvidenceFile = {
     name: sourceName,
@@ -109,14 +117,12 @@ export function buildBulkEnvelope(result: BulkScanResult, meta: BulkEnvelopeMeta
     lastModified: ""
   };
 
-  const timeline: CaseTimelineEvent[] = [];
-
   return {
     schemaVersion: "1",
     id: `bulk-${startedAt}-${Math.random().toString(36).slice(2, 8)}`,
     analyzer: { id: "bulk", version: appVersion },
     source: [source],
-    run: { startedAt, completedAt, parameters: { scannedBytes: result.scannedBytes } },
+    run: { startedAt, completedAt, parameters: { scannedBytes: result.scannedBytes, itemLimit: result.itemLimit } },
     summary: {
       title: "Bulk artifact scan",
       text: `${result.items.length.toLocaleString()} artifact(s) across ${typeCount} type(s) from ${sourceName}.`,
@@ -132,11 +138,14 @@ export function buildBulkEnvelope(result: BulkScanResult, meta: BulkEnvelopeMeta
     findings: findings.map((finding) => ({ ...finding, code: finding.code ?? finding.category ?? "bulk.finding" })),
     indicators,
     artifacts,
-    timeline,
+    timeline: [],
+    coverage: { status: result.truncated ? "partial" : "complete", bytesProcessed: result.scannedBytes, totalBytes: result.size },
     limitations,
     data: {
       scannedBytes: result.scannedBytes,
       itemCount: result.items.length,
+      ambiguousCount,
+      itemLimit: result.itemLimit,
       counts: result.counts,
       truncated: result.truncated
     }

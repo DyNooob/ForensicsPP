@@ -61,23 +61,84 @@ export const fileSignatures: FileSignatureDef[] = [
   { bytes: "25 21 50 53", label: "PostScript", extensions: ["ps", "eps"] }
 ];
 
+const HEX_BYTE = Array.from({ length: 256 }, (_, value) => value.toString(16).padStart(2, "0").toUpperCase());
+
 export function hexPreview(bytes: Uint8Array, count = 16) {
-  return Array.from(bytes.slice(0, count))
-    .map((byte) => byte.toString(16).padStart(2, "0").toUpperCase())
-    .join(" ");
+  const sample = bytes.subarray(0, count);
+  if (!sample.length) return "";
+  let result = HEX_BYTE[sample[0]];
+  for (let index = 1; index < sample.length; index += 1) result += " " + HEX_BYTE[sample[index]];
+  return result;
+}
+
+function findDenseByteSequence(bytes: Uint8Array, pattern: Uint8Array, start: number, end: number) {
+  // The prefix table keeps verification linear when many candidates share the same bytes.
+  const prefix = new Uint32Array(pattern.length);
+  for (let index = 1, matched = 0; index < pattern.length; index += 1) {
+    while (matched > 0 && pattern[index] !== pattern[matched]) matched = prefix[matched - 1];
+    if (pattern[index] === pattern[matched]) matched += 1;
+    prefix[index] = matched;
+  }
+  for (let index = start, matched = 0; index < end; index += 1) {
+    while (matched > 0 && bytes[index] !== pattern[matched]) matched = prefix[matched - 1];
+    if (bytes[index] === pattern[matched]) matched += 1;
+    if (matched === pattern.length) return index - pattern.length + 1;
+  }
+  return -1;
+}
+
+/** Search candidate starts in [start, end), allowing a match to extend past end. */
+export function findByteSequence(bytes: Uint8Array, pattern: Uint8Array, start: number, end = bytes.length) {
+  if (!pattern.length) return -1;
+  const first = Math.max(0, Math.trunc(start));
+  const limit = Math.min(Math.trunc(end), bytes.length - pattern.length + 1);
+  if (!(first < limit)) return -1;
+  if (pattern.length === 1) {
+    const match = bytes.subarray(first, limit).indexOf(pattern[0]);
+    return match < 0 ? -1 : first + match;
+  }
+
+  let anchor = 0;
+  if (limit - first >= 256) {
+    // A sparse byte lets the native search skip long stretches of input in one call.
+    const frequencies = new Uint16Array(256);
+    const stride = Math.floor((limit - first) / 128);
+    for (let index = first; index < limit; index += stride) frequencies[bytes[index]] += 1;
+    for (let index = 1; index < pattern.length; index += 1) {
+      if (frequencies[pattern[index]] < frequencies[pattern[anchor]]) anchor = index;
+    }
+  }
+
+  const candidates = bytes.subarray(first + anchor, limit + anchor);
+  let comparisons = 0;
+  for (let hit = candidates.indexOf(pattern[anchor]); hit >= 0; hit = candidates.indexOf(pattern[anchor], hit + 1)) {
+    const offset = first + hit;
+    let index = 0;
+    while (index < pattern.length && bytes[offset + index] === pattern[index]) index += 1;
+    if (index === pattern.length) return offset;
+    comparisons += index + 1;
+    if (comparisons > (hit + 32) * 2) {
+      return findDenseByteSequence(bytes, pattern, offset + 1, limit + pattern.length - 1);
+    }
+  }
+  return -1;
 }
 
 export function previewText(bytes: Uint8Array, limit = 4096) {
-  const sample = bytes.slice(0, limit);
+  const sample = bytes.subarray(0, limit);
   const text = strFromU8(sample).replace(/\u0000/g, "");
-  const printableRatio = text ? (text.match(/[\t\n\r -~\u00a0-\uffff]/g)?.length ?? 0) / text.length : 0;
-  return printableRatio > 0.82 ? text : hexPreview(sample, 256);
+  let printable = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code >= 160 || (code >= 32 && code <= 126) || code === 9 || code === 10 || code === 13) printable += 1;
+  }
+  return printable > 0.82 * text.length ? text : hexPreview(sample, 256);
 }
 
 export function fileSignatureForBytes(bytes: Uint8Array) {
   return fileSignatures.find((signature) => {
     const offset = signature.offset ?? 0;
-    const sample = hexPreview(bytes.slice(offset), 16);
+    const sample = hexPreview(bytes.subarray(offset, offset + 16), 16);
     return sample.startsWith(signature.bytes);
   }) ?? null;
 }
@@ -155,26 +216,39 @@ export function readAscii(bytes: Uint8Array, offset: number, length: number) {
   return Array.from(bytes.slice(offset, offset + length), (byte) => String.fromCharCode(byte)).join("");
 }
 
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let index = 0; index < table.length; index += 1) {
+    let value = index;
+    for (let bit = 0; bit < 8; bit += 1) value = value & 1 ? (value >>> 1) ^ 0xedb88320 : value >>> 1;
+    table[index] = value >>> 0;
+  }
+  return table;
+})();
+
 export function crc32(bytes: Uint8Array) {
   let crc = 0xffffffff;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let bit = 0; bit < 8; bit += 1) {
-      crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
-    }
+  for (let index = 0; index < bytes.length; index += 1) {
+    crc = (crc >>> 8) ^ CRC32_TABLE[(crc ^ bytes[index]) & 0xff];
   }
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+export function entropyFromByteCounts(counts: ArrayLike<number>, size: number) {
+  if (!size) return 0;
+  let entropy = 0;
+  for (let byte = 0; byte < counts.length; byte += 1) {
+    const count = counts[byte];
+    if (!count) continue;
+    const probability = count / size;
+    entropy -= probability * Math.log2(probability);
+  }
+  return entropy;
+}
+
 export function shannonEntropy(bytes: Uint8Array) {
   if (!bytes.length) return 0;
-  const counts = new Array(256).fill(0);
-  bytes.forEach((byte) => {
-    counts[byte] += 1;
-  });
-  return counts.reduce((sum, count) => {
-    if (!count) return sum;
-    const probability = count / bytes.length;
-    return sum - probability * Math.log2(probability);
-  }, 0);
+  const counts = new Uint32Array(256);
+  for (let index = 0; index < bytes.length; index += 1) counts[bytes[index]] += 1;
+  return entropyFromByteCounts(counts, bytes.length);
 }

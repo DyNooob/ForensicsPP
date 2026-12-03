@@ -20,6 +20,8 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { createHash, X509Certificate } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { inspectApkSigningBlock } from "../src/features/android/signing";
 
 const encoder = new TextEncoder();
@@ -51,9 +53,8 @@ function algorithmRecord(id: number, bytes: number[]) {
   return lp(concat(u32(id), lp(Uint8Array.from(bytes))));
 }
 
-function signerValue(scheme: "v2" | "v3" | "v3.1") {
+function signerValue(scheme: "v2" | "v3" | "v3.1", certificates: Uint8Array) {
   const digests = algorithmRecord(0x0103, [1, 2, 3, 4]);
-  const certificates = new Uint8Array();
   const attrs = new Uint8Array();
   let signedData = concat(lp(digests), lp(certificates));
   if (scheme !== "v2") signedData = concat(signedData, u32(28), u32(35));
@@ -66,9 +67,9 @@ function signerValue(scheme: "v2" | "v3" | "v3.1") {
   return lp(lp(signer));
 }
 
-function syntheticApk(scheme: "v2" | "v3" | "v3.1") {
+function syntheticApk(scheme: "v2" | "v3" | "v3.1", certificates = new Uint8Array()) {
   const schemeId = scheme === "v2" ? 0x7109871a : scheme === "v3" ? 0xf05368c0 : 0x1b93ad61;
-  const value = signerValue(scheme);
+  const value = signerValue(scheme, certificates);
   const pairBody = concat(u32(schemeId), value);
   const pairs = concat(u64(pairBody.length), pairBody);
   const footerSize = pairs.length + 24;
@@ -94,4 +95,16 @@ describe("APK Signing Block v2/v3/v3.1 parser", () => {
       if (scheme !== "v2") expect(result.signers[0]).toMatchObject({ minSdk: 28, maxSdk: 35 });
     });
   }
+
+  it("continues to read Android signer certificate fields through the shared X.509 decoder", () => {
+    const chain = readFileSync(new URL("./fixtures/pcap-cert-chain.pem", import.meta.url), "utf8");
+    const leaf = new X509Certificate(chain.slice(0, chain.indexOf("-----END CERTIFICATE-----") + 25));
+    const result = inspectApkSigningBlock(syntheticApk("v2", lp(leaf.raw)));
+    expect(result.signers[0].certificates).toMatchObject([{
+      subject: "CN=fixture.example.test, O=Forensics++ QA",
+      issuer: "CN=Fixture Root, O=Forensics++ QA",
+      serial: "1001",
+      sha256: createHash("sha256").update(leaf.raw).digest("hex"),
+    }]);
+  });
 });

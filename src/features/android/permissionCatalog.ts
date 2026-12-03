@@ -101,7 +101,6 @@ export const ANDROID_PERMISSIONS: Record<string, PermInfo> = {
   SEND_SMS: { category: "sms", severity: "dangerous", zh: "发送短信", en: "Send SMS", descZh: "代替用户发送短信，可能产生资费或用于扣费欺诈。", descEn: "Send SMS on the user's behalf; may incur charges or fraud." },
   RECEIVE_SMS: { category: "sms", severity: "dangerous", zh: "接收短信", en: "Receive SMS", descZh: "监听并接收新到短信，常被用于窃取验证码。", descEn: "Intercept incoming SMS; often abused to steal OTP codes." },
   RECEIVE_MMS: { category: "sms", severity: "dangerous", zh: "接收彩信", en: "Receive MMS", descZh: "监听并接收彩信消息。", descEn: "Monitor and receive incoming MMS messages." },
-  READ_MMS: { category: "sms", severity: "dangerous", zh: "读取彩信", en: "Read MMS", descZh: "读取设备上的彩信内容。", descEn: "Read MMS content stored on the device." },
   RECEIVE_WAP_PUSH: { category: "sms", severity: "dangerous", zh: "接收 WAP Push", en: "Receive WAP push", descZh: "接收运营商 WAP Push 消息。", descEn: "Receive carrier WAP push messages." },
 
   // --- Contacts / Accounts ---
@@ -130,6 +129,7 @@ export const ANDROID_PERMISSIONS: Record<string, PermInfo> = {
   // --- Location ---
   ACCESS_FINE_LOCATION: { category: "location", severity: "dangerous", zh: "精确位置", en: "Fine location", descZh: "通过 GPS 获取精确位置（米级）。", descEn: "Access precise (GPS) location." },
   ACCESS_COARSE_LOCATION: { category: "location", severity: "dangerous", zh: "粗略位置", en: "Coarse location", descZh: "通过基站/Wi-Fi 获取大致位置。", descEn: "Access approximate (network) location." },
+  ACCESS_LOCATION_EXTRA_COMMANDS: { category: "location", severity: "normal", zh: "位置提供者附加命令", en: "Extra location commands", descZh: "访问位置提供者支持的附加命令。", descEn: "Access extra commands supported by location providers." },
   ACCESS_BACKGROUND_LOCATION: { category: "location", severity: "dangerous", zh: "后台位置", en: "Background location", descZh: "应用在后台时仍持续获取位置，隐私风险高。", descEn: "Access location while running in the background." },
   ACCESS_MEDIA_LOCATION: { category: "location", severity: "dangerous", zh: "读取媒体地理位置", en: "Media location", descZh: "读取照片/视频中的 EXIF 地理位置信息。", descEn: "Read geolocation metadata (EXIF) from media." },
 
@@ -153,7 +153,7 @@ export const ANDROID_PERMISSIONS: Record<string, PermInfo> = {
   READ_MEDIA_VIDEO: { category: "media", severity: "dangerous", zh: "读取视频", en: "Read video", descZh: "读取视频文件（Android 13+）。", descEn: "Read video files from shared storage." },
   READ_MEDIA_AUDIO: { category: "media", severity: "dangerous", zh: "读取音频", en: "Read audio", descZh: "读取音频文件（Android 13+）。", descEn: "Read audio files from shared storage." },
   READ_MEDIA_VISUAL_USER_SELECTED: { category: "media", severity: "dangerous", zh: "读取用户选定媒体", en: "User-selected media", descZh: "仅读取用户在选择器中挑选的媒体（Android 14+）。", descEn: "Access only user-selected photos/videos." },
-  ACCESS_MEDIA_MANAGEMENT: { category: "media", severity: "special", zh: "媒体管理", en: "Media management", descZh: "批量管理媒体文件，无需逐一确认。", descEn: "Manage media files without per-item consent." },
+  MANAGE_MEDIA: { category: "media", severity: "special", zh: "媒体管理", en: "Media management", descZh: "获得额外授权后，部分媒体修改可免于重复确认。", descEn: "With special access, some media changes require fewer confirmations." },
 
   // --- Notification ---
   POST_NOTIFICATIONS: { category: "notification", severity: "dangerous", zh: "发送通知", en: "Post notifications", descZh: "向用户发送通知（Android 13+ 需申请）。", descEn: "Show notifications to the user (Android 13+)." },
@@ -170,10 +170,9 @@ export const ANDROID_PERMISSIONS: Record<string, PermInfo> = {
   BIND_DEVICE_ADMIN: { category: "special", severity: "signature", zh: "设备管理员", en: "Device admin", descZh: "获取设备管理员权限，可锁屏、清除数据。", descEn: "Device administrator (lock/wipe device)." },
   QUERY_ALL_PACKAGES: { category: "special", severity: "normal", zh: "查询所有应用", en: "Query all packages", descZh: "获取设备上安装的全部应用列表。", descEn: "Enumerate all installed apps (Android 11+)." },
   REQUEST_IGNORE_BATTERY_OPTIMIZATIONS: { category: "background", severity: "normal", zh: "忽略电池优化", en: "Ignore battery optimizations", descZh: "请求不受省电限制，长期后台运行。", descEn: "Run unrestricted in the background." },
-  SCHEDULE_EXACT_ALARM: { category: "background", severity: "normal", zh: "精确闹钟", en: "Exact alarm", descZh: "设置精确定时任务，用于后台唤醒。", descEn: "Schedule exact alarms (background wakeups)." },
+  SCHEDULE_EXACT_ALARM: { category: "background", severity: "special", zh: "精确闹钟", en: "Exact alarm", descZh: "设置精确定时任务，用于后台唤醒。", descEn: "Schedule exact alarms (background wakeups)." },
   USE_EXACT_ALARM: { category: "background", severity: "normal", zh: "使用精确闹钟", en: "Use exact alarm", descZh: "闹钟/日历类应用使用精确定时。", descEn: "Use exact alarms (alarm/calendar apps)." },
-  SYSTEM_ALERT_WINDOW_HIDDEN: { category: "special", severity: "special", zh: "隐藏悬浮窗", en: "Hidden overlay", descZh: "在其他应用上方绘制窗口。", descEn: "Overlay window over other apps." },
-  BIND_VPN_SERVICE: { category: "special", severity: "normal", zh: "VPN 服务", en: "VPN service", descZh: "创建 VPN，可拦截全部网络流量。", descEn: "Create a VPN and intercept all traffic." },
+  BIND_VPN_SERVICE: { category: "special", severity: "signature", zh: "绑定 VPN 服务", en: "Bind VPN service", descZh: "限制只有系统可以绑定 VPN 服务。", descEn: "Allows only the system to bind to a VPN service." },
   BIND_INPUT_METHOD: { category: "special", severity: "signature", zh: "输入法服务", en: "Input method", descZh: "作为输入法，可捕获所有键入内容。", descEn: "Act as an IME (can log keystrokes)." },
 
   // --- Background / foreground services ---
@@ -209,7 +208,6 @@ export const ANDROID_PERMISSIONS: Record<string, PermInfo> = {
   MODIFY_AUDIO_SETTINGS: { category: "system", severity: "normal", zh: "修改音频设置", en: "Modify audio settings", descZh: "修改全局音量等音频设置。", descEn: "Modify global audio settings." },
   READ_SYNC_SETTINGS: { category: "system", severity: "normal", zh: "读取同步设置", en: "Read sync settings", descZh: "读取账户同步设置。", descEn: "Read sync settings." },
   WRITE_SYNC_SETTINGS: { category: "system", severity: "normal", zh: "修改同步设置", en: "Write sync settings", descZh: "修改账户同步设置。", descEn: "Modify sync settings." },
-  RECEIVE_USER_PRESENT: { category: "system", severity: "normal", zh: "监听解锁", en: "User present", descZh: "监听用户解锁屏幕事件。", descEn: "Detect when the user unlocks the device." },
   GET_TASKS: { category: "system", severity: "normal", zh: "读取运行任务", en: "Get tasks", descZh: "读取当前/最近运行的任务（已弃用）。", descEn: "Read running/recent tasks (deprecated)." },
   KILL_BACKGROUND_PROCESSES: { category: "system", severity: "normal", zh: "结束后台进程", en: "Kill background processes", descZh: "结束其他应用的后台进程。", descEn: "Kill other apps' background processes." },
   USE_FINGERPRINT: { category: "system", severity: "normal", zh: "指纹识别", en: "Use fingerprint", descZh: "使用指纹进行身份验证（已弃用）。", descEn: "Use fingerprint auth (deprecated)." },
@@ -222,44 +220,45 @@ export const ANDROID_PERMISSIONS: Record<string, PermInfo> = {
   MOUNT_UNMOUNT_FILESYSTEMS: { category: "special", severity: "signature", zh: "挂载文件系统", en: "Mount filesystems", descZh: "挂载/卸载外部存储（系统/签名级）。", descEn: "Mount/unmount filesystems (system app)." }
 };
 
-// Categorise a permission string using the catalog, falling back to
-// regex-based heuristics for constants that are not explicitly listed.
+const ANDROID_PERMISSION_PREFIX = "android.permission.";
+const VOICEMAIL_PERMISSION = "com.android.voicemail.permission.ADD_VOICEMAIL";
+
+// Names can suggest a category, but only an exact platform name carries a catalogued protection level.
 export function resolveAndroidPermission(permission: string): {
   shortName: string;
   info: PermInfo;
   known: boolean;
 } {
-  const isAndroid = permission.startsWith("android.permission.");
-  const shortName = permission.includes(".") ? permission.slice(permission.lastIndexOf(".") + 1) : permission;
-  const direct = ANDROID_PERMISSIONS[shortName];
-  if (direct && isAndroid) {
-    return { shortName, info: direct, known: true };
+  const isAndroid = permission.startsWith(ANDROID_PERMISSION_PREFIX);
+  const shortName = permission.slice(permission.lastIndexOf(".") + 1);
+  const platformName = shortName === "ADD_VOICEMAIL" ? VOICEMAIL_PERMISSION : ANDROID_PERMISSION_PREFIX + shortName;
+  if (permission === platformName && Object.prototype.hasOwnProperty.call(ANDROID_PERMISSIONS, shortName)) {
+    return { shortName, info: ANDROID_PERMISSIONS[shortName], known: true };
   }
-  // Google Play services / vendor permissions and unknown android.* fall back to heuristics.
-  const info = heuristicPermission(permission, shortName, isAndroid);
+  const info = heuristicPermission(shortName, isAndroid);
   return { shortName, info, known: false };
 }
 
-const HEURISTIC_PATTERNS: Array<[RegExp, PermCategory, PermSeverity]> = [
-  [/SMS|MMS|WAP_PUSH/i, "sms", "dangerous"],
-  [/CONTACT/i, "contacts", "dangerous"],
-  [/CALL_LOG/i, "calllog", "dangerous"],
-  [/PHONE|TELEPHON|SIP|VOICEMAIL/i, "phone", "dangerous"],
-  [/LOCATION|GPS/i, "location", "dangerous"],
-  [/CAMERA/i, "camera", "dangerous"],
-  [/AUDIO_RECORD|RECORD_AUDIO|MICROPHONE/i, "microphone", "dangerous"],
-  [/SENSOR|ACTIVITY_RECOGNITION|BODY/i, "sensors", "dangerous"],
-  [/CALENDAR/i, "calendar", "dangerous"],
-  [/MEDIA_IMAGE|MEDIA_VIDEO|MEDIA_AUDIO|READ_MEDIA/i, "media", "dangerous"],
-  [/STORAGE|EXTERNAL_STORAGE/i, "storage", "dangerous"],
-  [/ACCOUNT|CREDENTIAL/i, "accounts", "normal"],
-  [/NOTIFICATION/i, "notification", "normal"],
-  [/ACCESSIBILITY|DEVICE_ADMIN|SYSTEM_ALERT|OVERLAY|WRITE_SETTINGS|INSTALL_PACKAGES|USAGE_STATS|MANAGE_EXTERNAL|VPN|INPUT_METHOD/i, "special", "special"],
-  [/FOREGROUND_SERVICE|BOOT_COMPLETED|WAKE_LOCK|ALARM|BATTERY/i, "background", "normal"],
-  [/BLUETOOTH/i, "bluetooth", "dangerous"],
-  [/WIFI/i, "wifi", "normal"],
-  [/\bNFC\b/i, "nfc", "normal"],
-  [/INTERNET|NETWORK/i, "network", "normal"]
+const HEURISTIC_PATTERNS: Array<[RegExp, PermCategory]> = [
+  [/SMS|MMS|WAP_PUSH/i, "sms"],
+  [/CONTACT/i, "contacts"],
+  [/CALL_LOG/i, "calllog"],
+  [/PHONE|TELEPHON|SIP|VOICEMAIL/i, "phone"],
+  [/LOCATION|GPS/i, "location"],
+  [/CAMERA/i, "camera"],
+  [/AUDIO_RECORD|RECORD_AUDIO|MICROPHONE/i, "microphone"],
+  [/SENSOR|ACTIVITY_RECOGNITION|BODY/i, "sensors"],
+  [/CALENDAR/i, "calendar"],
+  [/MEDIA_IMAGE|MEDIA_VIDEO|MEDIA_AUDIO|READ_MEDIA/i, "media"],
+  [/STORAGE|EXTERNAL_STORAGE/i, "storage"],
+  [/ACCOUNT|CREDENTIAL/i, "accounts"],
+  [/NOTIFICATION/i, "notification"],
+  [/ACCESSIBILITY|DEVICE_ADMIN|SYSTEM_ALERT|OVERLAY|WRITE_SETTINGS|INSTALL_PACKAGES|USAGE_STATS|MANAGE_EXTERNAL|VPN|INPUT_METHOD/i, "special"],
+  [/FOREGROUND_SERVICE|BOOT_COMPLETED|WAKE_LOCK|ALARM|BATTERY/i, "background"],
+  [/BLUETOOTH/i, "bluetooth"],
+  [/WIFI/i, "wifi"],
+  [/\bNFC\b/i, "nfc"],
+  [/INTERNET|NETWORK/i, "network"]
 ];
 
 function humanizeShortName(shortName: string): string {
@@ -271,18 +270,17 @@ function humanizeShortName(shortName: string): string {
     .join(" ");
 }
 
-function heuristicPermission(permission: string, shortName: string, isAndroid: boolean): PermInfo {
-  const matched = HEURISTIC_PATTERNS.find(([pattern]) => pattern.test(permission));
+function heuristicPermission(shortName: string, isAndroid: boolean): PermInfo {
+  const matched = HEURISTIC_PATTERNS.find(([pattern]) => pattern.test(shortName));
   const category: PermCategory = matched?.[1] ?? "other";
-  const severity: PermSeverity = matched?.[2] ?? (isAndroid ? "normal" : "unknown");
-  const human = humanizeShortName(shortName);
-  const zh = isAndroid ? `系统权限：${human}` : `自定义权限：${human}`;
+  const human = humanizeShortName(shortName) || shortName;
+  const zh = isAndroid ? `未收录权限：${human}` : `自定义权限：${human}`;
   const en = isAndroid ? human : `Custom: ${human}`;
   const descZh = isAndroid
-    ? "标准 Android 权限（未在词典中，按名称归类）。"
-    : "由应用或第三方 SDK 声明的自定义权限，需结合上下文判断。";
+    ? "权限定级未收录，分组仅根据名称推断。"
+    : "平台目录未收录此名称。保护级别取决于权限定义。";
   const descEn = isAndroid
-    ? "Standard Android permission (not catalogued; categorised by name)."
-    : "Custom permission declared by the app or a third-party SDK.";
-  return { category, severity, zh, en, descZh, descEn };
+    ? "Protection level is unknown. The category is inferred from the name."
+    : "The protection level depends on the permission definition.";
+  return { category, severity: "unknown", zh, en, descZh, descEn };
 }

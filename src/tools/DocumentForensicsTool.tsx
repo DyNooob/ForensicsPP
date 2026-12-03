@@ -27,7 +27,7 @@ import { useStaleRunGuard } from "../core/runtime";
 import { AButton, ALinearProgress, ASelect, ASegmentedButton, ASegmentedGroup, InfoTable, ToolPanelHeader } from "../components/ui";
 import { persistableDocumentAnalysis, type DocumentAnalysis } from "../features/document/analyzer";
 import { copy } from "../i18n";
-import { downloadBlob, downloadTextFile, formatBytes } from "../utils/files";
+import { downloadBlob, downloadJsonFile, downloadTextFile, formatBytes } from "../utils/files";
 import { useToolWorkspace } from "../utils/useToolWorkspace";
 import { runWorkerTask } from "../utils/workerTask";
 import { clearAnalysisResult, publishAnalysisResult } from "../features/analysis/resultStore";
@@ -63,6 +63,7 @@ export function DocumentForensicsTool({ t, active = true }: { t: (typeof copy)["
   const [filter, setFilter] = React.useState("");
   const [findingCategory, setFindingCategory] = React.useState("all");
   const [structureKind, setStructureKind] = React.useState("all");
+  const [structurePage, setStructurePage] = React.useState(0);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState("");
   const [dragActive, setDragActive] = React.useState(false);
@@ -88,6 +89,7 @@ export function DocumentForensicsTool({ t, active = true }: { t: (typeof copy)["
     setLoading(false);
     setFile(null);
     setAnalysis(null);
+    clearAnalysisResult("documentforensics");
     setView("summary");
     setFilter("");
     setFindingCategory("all");
@@ -116,11 +118,12 @@ export function DocumentForensicsTool({ t, active = true }: { t: (typeof copy)["
         setAnalysis(result);
         workspace.save(persistableDocumentAnalysis(result));
         setView("summary");
-        publishAnalysisResult("documentforensics", buildDocumentForensicsEnvelope(result, { startedAt, completedAt: new Date().toISOString() }));
+        publishAnalysisResult("documentforensics", buildDocumentForensicsEnvelope(result, { startedAt, completedAt: new Date().toISOString() }), [targetFile]);
       });
     } catch (caught) {
       if (!active || (caught instanceof DOMException && caught.name === "AbortError")) return;
       setAnalysis(null);
+      clearAnalysisResult("documentforensics");
       setError(caught instanceof Error ? caught.message : String(caught));
     } finally {
       if (abortRef.current === controller) {
@@ -184,6 +187,12 @@ export function DocumentForensicsTool({ t, active = true }: { t: (typeof copy)["
   const findingCategories = React.useMemo(() => Array.from(new Set((analysis?.findings ?? []).map((item) => item.category))), [analysis]);
   const structureKinds = React.useMemo(() => Array.from(new Set((analysis?.entries ?? []).map((item) => item.kind))).sort(), [analysis]);
 
+  const structurePageSize = 100;
+  const structurePageCount = Math.max(1, Math.ceil(entries.length / structurePageSize));
+  const currentStructurePage = Math.min(structurePage, structurePageCount - 1);
+  const pageEntries = entries.slice(currentStructurePage * structurePageSize, (currentStructurePage + 1) * structurePageSize);
+  React.useEffect(() => setStructurePage(0), [analysis, filter, structureKind]);
+
   const downloadExtract = (index: number) => {
     const extract = analysis?.extracts[index];
     if (!extract) return;
@@ -220,7 +229,14 @@ export function DocumentForensicsTool({ t, active = true }: { t: (typeof copy)["
     </section>
 
     {analysis && <section className="tool-panel wide-panel document-forensics-results">
-      <ToolPanelHeader title={analysis.name} subtitle={`${analysis.kind} · ${analysis.subtype}`} actions={<AButton variant="outlined" onClick={exportJson}>JSON</AButton>} />
+      <ToolPanelHeader title={analysis.name} subtitle={`${analysis.kind} · ${analysis.subtype}`} actions={<>
+        <AButton variant="outlined" onClick={exportJson}>JSON</AButton>
+        {(view === "structure" || view === "findings") && <AButton variant="text"
+          disabled={!(view === "structure" ? entries.length : findings.length)}
+          onClick={() => downloadJsonFile(`document-${view}.json`, { source: analysis.name, items: view === "structure" ? entries : findings })}>
+          {t.documentExportFiltered}
+        </AButton>}
+      </>} />
       <ASegmentedGroup className="document-forensics-tabs" value={view} selects="single">{views.map((item) => { const count = item === "findings" ? analysis.findings.length : item === "metadata" ? analysis.metadata.length : item === "structure" ? analysis.entries.length : item === "extracts" ? analysis.extracts.length : 0; return <ASegmentedButton key={item} value={item} onClick={() => setView(item)}>{labels[item][english ? 1 : 0]}{item !== "summary" ? ` (${count})` : ""}</ASegmentedButton>; })}</ASegmentedGroup>
 
       {view === "summary" && <>
@@ -232,8 +248,13 @@ export function DocumentForensicsTool({ t, active = true }: { t: (typeof copy)["
 
       {view === "metadata" && (analysis.metadata.length ? <InfoTable rows={analysis.metadata} /> : <div className="empty-state">{t.no_readable_document_metadata}</div>)}
 
-      {view === "structure" && <><div className="document-forensics-filter document-structure-filter"><input className="text-input" value={filter} onChange={(event) => setFilter(event.currentTarget.value)} placeholder={t.filter_path_or_stream} aria-label={t.filter_document_structure} /><ASelect aria-label={t.filter_structure_type} value={structureKind} onChange={setStructureKind} options={[{ value: "all", label: t.all_types }, ...structureKinds.map((kind) => ({ value: kind, label: kind }))]} /><span>{entries.length}/{analysis.entries.length}</span></div><div className="table-scroll document-forensics-table"><table className="data-table"><thead><tr><th>{t.path_stream}</th><th>{t.kind}</th><th>{t.fileSize}</th></tr></thead><tbody>{entries.map((entry, index) => <tr key={`${entry.name}:${index}`}><td>{entry.name}</td><td>{entry.kind}</td><td>{formatBytes(entry.size)}</td></tr>)}</tbody></table></div></>}
+      {view === "structure" && <><div className="document-forensics-filter document-structure-filter"><input className="text-input" value={filter} onChange={(event) => setFilter(event.currentTarget.value)} placeholder={t.filter_path_or_stream} aria-label={t.filter_document_structure} /><ASelect aria-label={t.filter_structure_type} value={structureKind} onChange={setStructureKind} options={[{ value: "all", label: t.all_types }, ...structureKinds.map((kind) => ({ value: kind, label: kind }))]} /><span>{entries.length}/{analysis.entries.length}</span></div><div className="table-scroll document-forensics-table"><table className="data-table"><thead><tr><th>{t.path_stream}</th><th>{t.kind}</th><th>{t.fileSize}</th></tr></thead><tbody>{pageEntries.map((entry, index) => <tr key={`${entry.name}:${index}`}><td>{entry.name}</td><td>{entry.kind}</td><td>{formatBytes(entry.size)}</td></tr>)}</tbody></table></div></>}
 
+      {view === "structure" && structurePageCount > 1 && <div className="button-row compact-buttons">
+        <AButton disabled={!currentStructurePage} onClick={() => setStructurePage(currentStructurePage - 1)}>{t.previous}</AButton>
+        <span>{currentStructurePage + 1} / {structurePageCount}</span>
+        <AButton disabled={currentStructurePage + 1 >= structurePageCount} onClick={() => setStructurePage(currentStructurePage + 1)}>{t.next}</AButton>
+      </div>}
       {view === "extracts" && (analysis.extracts.length ? <div className="table-scroll document-forensics-table"><table className="data-table"><thead><tr><th>{t.name}</th><th>{t.kind}</th><th>{t.fileSize}</th><th>{t.action}</th></tr></thead><tbody>{analysis.extracts.map((extract, index) => { const available = extract.bytes.byteLength >= extract.size && extract.size > 0; return <tr key={extract.id}><td>{extract.name}</td><td>{extract.kind}</td><td>{formatBytes(extract.size)}</td><td><AButton variant="text" disabled={!available} title={!available ? (t.re_analyze_the_document_to_extract_this_item) : undefined} onClick={() => downloadExtract(index)}>{available ? (t.save) : (t.re_analyze)}</AButton></td></tr>; })}</tbody></table></div> : <div className="empty-state">{t.no_extractable_embedded_item}</div>)}
     </section>}
   </div>;

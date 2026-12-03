@@ -19,176 +19,239 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { ErrorNotice } from "../components/AnalysisNotice";
-import { copyText } from "../utils/clipboard";
 import React from "react";
+import { ErrorNotice } from "../components/AnalysisNotice";
 import { AutoTextarea } from "../components/AutoTextarea";
-import { AButton, ASegmentedButton, ASegmentedGroup, InfoTable, ToolPanelHeader } from "../components/ui";
 import { SampleButton } from "../components/SampleButton";
+import { AButton, ALinearProgress, ASelect, ToolPanelHeader } from "../components/ui";
+import {
+  BASE_CONVERT_WIDTHS, MAX_BASE_CONVERT_DIGITS, MAX_BASE_CONVERT_INPUT_CHARS,
+  baseRowsToCsv, convertBaseBatch, isBaseConvertWidth, isInputRadix,
+  type BaseConvertBatchResult, type BaseConvertOptions, type BaseConvertRow, type IndexedBaseRow
+} from "../features/baseconvert/analyzer";
+import type { BaseConvertWorkerRequest } from "../features/baseconvert/baseconvert.worker";
 import type { Translation } from "../i18n";
-import type { BaseConvertRow } from "../models";
-import { downloadTextFile } from "../utils/files";
+import { copyText } from "../utils/clipboard";
+import { downloadJsonFile, downloadTextFile } from "../utils/files";
 import { useStoredState } from "../utils/storage";
+import { runWorkerTask } from "../utils/workerTask";
 
-function parseBigIntBase(input: string, base: number) {
-  const alphabet = "0123456789abcdefghijklmnopqrstuvwxyz";
-  return Array.from(input.toLowerCase()).reduce((total, character) => {
-    const digit = alphabet.indexOf(character);
-    if (digit < 0 || digit >= base) throw new Error(`Invalid digit: ${character}`);
-    return total * BigInt(base) + BigInt(digit);
-  }, 0n);
+export { analyzeValue } from "../features/baseconvert/analyzer";
+
+const WORKER_THRESHOLD = 4096;
+const PAGE_SIZE = 50;
+const commonBases = [2, 8, 10, 16];
+const allBases = Array.from({ length: 35 }, (_, index) => index + 2);
+const emptyRows: BaseConvertRow[] = [];
+
+function isBaseMode(value: unknown): value is BaseConvertOptions["mode"] {
+  return value === "auto" || isInputRadix(value);
 }
 
-function detectInput(input: string, fallbackBase: number) {
-  const value = input.trim();
-  const negative = value.startsWith("-");
-  const unsigned = negative ? value.slice(1) : value;
-  if (/^0x[0-9a-f]+$/i.test(unsigned)) return { base: 16, clean: unsigned.slice(2), label: "hex prefix", negative };
-  if (/^0b[01]+$/i.test(unsigned)) return { base: 2, clean: unsigned.slice(2), label: "binary prefix", negative };
-  if (/^0o[0-7]+$/i.test(unsigned)) return { base: 8, clean: unsigned.slice(2), label: "octal prefix", negative };
-  if (/^(?:[0-9a-f]{2}[\s:-])+[0-9a-f]{2}$/i.test(unsigned)) return { base: 16, clean: unsigned.replace(/[\s:-]/g, ""), label: "hex bytes", negative };
-  if (/^[01]{8}(?:\s+[01]{8})+$/i.test(unsigned)) return { base: 2, clean: unsigned.replace(/\s+/g, ""), label: "binary bytes", negative };
-  return { base: fallbackBase, clean: unsigned.replace(/\s+/g, ""), label: `base ${fallbackBase}`, negative };
+function baseLabel(t: Translation, radix: number) {
+  if (radix === 2) return t.binaryBase;
+  if (radix === 8) return t.octal;
+  if (radix === 10) return t.decimal;
+  if (radix === 16) return t.hexadecimal;
+  return t.base_radix_number.replace("{base}", String(radix));
 }
 
-function signedFromUnsigned(value: bigint, bits: number) {
-  const modulo = 1n << BigInt(bits);
-  const sign = 1n << BigInt(bits - 1);
-  const masked = value & (modulo - 1n);
-  return (masked >= sign ? masked - modulo : masked).toString();
+function inputError(t: Translation, row: Extract<BaseConvertRow, { error: string }>) {
+  if (row.error === "digits") return t.base_digits_limit.replace("{limit}", String(MAX_BASE_CONVERT_DIGITS));
+  if (row.error === "empty") return t.base_digits_missing;
+  return t.base_digits_invalid.replace("{base}", String(row.radix));
 }
 
-function analyzeValue(input: string, fallbackBase: number): BaseConvertRow {
-  try {
-    const detected = detectInput(input, fallbackBase);
-    if (!detected.clean) throw new Error("Empty value");
-    const unsigned = parseBigIntBase(detected.clean, detected.base);
-    const value = detected.negative ? -unsigned : unsigned;
-    const hex = unsigned.toString(16).toUpperCase() || "0";
-    const paddedHex = hex.length % 2 ? `0${hex}` : hex;
-    const bytes = paddedHex.match(/.{2}/g)?.map((part) => parseInt(part, 16)) ?? [];
-    return {
-      input,
-      detectedBase: detected.label,
-      decimal: value.toString(10),
-      hex: `${detected.negative ? "-" : ""}0x${hex}`,
-      binary: `${detected.negative ? "-" : ""}0b${unsigned.toString(2)}`,
-      octal: `${detected.negative ? "-" : ""}0o${unsigned.toString(8)}`,
-      bytesBE: bytes.map((byte) => byte.toString(16).padStart(2, "0").toUpperCase()).join(" "),
-      bytesLE: [...bytes].reverse().map((byte) => byte.toString(16).padStart(2, "0").toUpperCase()).join(" "),
-      ascii: bytes.map((byte) => byte >= 32 && byte <= 126 ? String.fromCharCode(byte) : ".").join(""),
-      signed8: signedFromUnsigned(value, 8),
-      signed16: signedFromUnsigned(value, 16),
-      signed32: signedFromUnsigned(value, 32),
-      interpretation: "--",
-      evidenceType: "--",
-      risk: []
-    };
-  } catch (error) {
-    return {
-      input,
-      detectedBase: "--",
-      decimal: "--",
-      hex: "--",
-      binary: "--",
-      octal: "--",
-      bytesBE: "--",
-      bytesLE: "--",
-      ascii: "--",
-      signed8: "--",
-      signed16: "--",
-      signed32: "--",
-      interpretation: "--",
-      evidenceType: "--",
-      risk: [],
-      error: error instanceof Error ? error.message : String(error)
-    };
+function inputDescription(t: Translation, row: Exclude<BaseConvertRow, { error: string }>) {
+  if (row.method === "binary-bytes") return t.base_binary_sequence;
+  if (row.method === "hex-bytes") return t.base_hex_sequence;
+  const base = baseLabel(t, row.radix);
+  if (row.method === "prefix") return `${base} · ${row.radix === 2 ? "0b" : row.radix === 8 ? "0o" : "0x"}`;
+  return row.method === "fallback" ? `${base} · ${t.base_fallback_used}` : base;
+}
+
+function BaseValueDetails({ row, t, showInput = false }: {
+  row: BaseConvertRow; t: Translation; showInput?: boolean;
+}) {
+  const formatting: Array<[string, string]> = showInput ? [[t.inputText, row.input]] : [];
+  if (!row.error) {
+    formatting.push([t.decimal, row.decimal], [t.hexadecimal, row.hex], [t.binaryBase, row.binary], [t.octal, row.octal]);
+    if (!row.widthError) {
+      formatting.push([t.bytesBigEndian, row.bytesBE], [t.bytesLittleEndian, row.bytesLE], [t.asciiBytes, row.ascii]);
+    }
+    if (row.signedWidth != null && row.unsignedWidth != null) {
+      formatting.push([t.base_signed_width_value, row.signedWidth], [t.base_unsigned_width_value, row.unsignedWidth]);
+    }
+    formatting.push([t.base_low_signed_bits, `i8 = ${row.signed8} · i16 = ${row.signed16} · i32 = ${row.signed32} · i64 = ${row.signed64}`]);
   }
+  return <div className="baseconvert-result-detail">
+    {row.error ? <ErrorNotice message={inputError(t, row)} />
+      : row.widthError ? <ErrorNotice message={t.base_width_out_of_range.replace("{bits}", String(row.width))} />
+      : row.representation !== "bytes" && <p className="inline-note">
+        {row.representation === "magnitude" ? t.base_magnitude_bytes : t.base_twos_complement.replace("{bits}", String(row.width))}
+      </p>}
+    {formatting.length > 0 && <table className="info-table baseconvert-values"><tbody>
+      {formatting.map(([label, value]) => <tr key={label}>
+        <th scope="row">{label}</th>
+        <td><code>{value}</code></td>
+        <td><AButton variant="text" aria-label={t.base_copy_field.replace("{field}", label)}
+          onClick={() => void copyText(value)}>{t.copy}</AButton></td>
+      </tr>)}
+    </tbody></table>}
+  </div>;
 }
 
-function rowsToCsv(items: BaseConvertRow[]) {
-  const escape = (value: string) => /[",\n\r]/.test(value) ? `"${value.replace(/"/g, "\"\"")}"` : value;
-  return [
-    ["input", "detected_base", "decimal", "hex", "binary", "octal", "bytes_be", "bytes_le", "ascii", "signed8", "signed16", "signed32", "error"].join(","),
-    ...items.map((item) => [item.input, item.detectedBase, item.decimal, item.hex, item.binary, item.octal, item.bytesBE, item.bytesLE, item.ascii, item.signed8, item.signed16, item.signed32, item.error ?? ""].map(escape).join(","))
-  ].join("\n");
+function BaseBatchItem({ item, t }: { item: IndexedBaseRow; t: Translation }) {
+  const [open, setOpen] = React.useState(false);
+  const { row, index } = item;
+  return <li>
+    <details className="baseconvert-batch-item" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>
+        <span className="baseconvert-row-index">{index + 1}</span>
+        <code className="baseconvert-preview">{row.input.length > 120 ? row.input.slice(0, 120) + "…" : row.input}</code>
+        {row.error
+          ? <span className="baseconvert-row-warning">{t.invalid_value}</span>
+          : <span className="baseconvert-row-value">
+            <code className="baseconvert-preview">{row.decimal.length > 120 ? row.decimal.slice(0, 120) + "…" : row.decimal}</code>
+            <small>{row.widthError ? t.base_width_error_short : inputDescription(t, row)}</small>
+          </span>}
+      </summary>
+      {open && <BaseValueDetails row={row} t={t} showInput />}
+    </details>
+  </li>;
 }
-
-const MAX_BASE_CONVERT_INPUT_CHARS = 1_000_000;
-const MAX_BASE_CONVERT_ROWS = 10_000;
 
 export function BaseConvertTool({ t, active = true }: { t: Translation; active?: boolean }) {
   const [value, setValue] = useStoredState("baseconvert.value.v3", "");
-  const [base, setBase] = useStoredState("baseconvert.base", 16);
-  const english = t.waiting === "Waiting";
+  const [fallbackBase, setFallbackBase] = useStoredState("baseconvert.base", 16, isInputRadix);
+  const [mode, setMode] = useStoredState<BaseConvertOptions["mode"]>("baseconvert.mode.v1", "auto", isBaseMode);
+  const [width, setWidth] = useStoredState<BaseConvertOptions["width"]>("baseconvert.width.v1", 0, isBaseConvertWidth);
+  const [filter, setFilter] = React.useState("all");
+  const [page, setPage] = React.useState(0);
+  const request = React.useMemo<BaseConvertWorkerRequest>(() => ({ input: value, options: { mode, fallbackBase, width } }), [value, mode, fallbackBase, width]);
+  const [paused, setPaused] = React.useState<BaseConvertWorkerRequest | null>(null);
+  const [completed, setCompleted] = React.useState<{
+    request: BaseConvertWorkerRequest; result?: BaseConvertBatchResult; workerError?: string;
+  } | null>(null);
   const hasInput = Boolean(value.trim());
   const inputTooLarge = value.length > MAX_BASE_CONVERT_INPUT_CHARS;
-  const rowCount = React.useMemo(() => {
-    if (!active) return 0;
-    if (inputTooLarge) return MAX_BASE_CONVERT_ROWS + 1;
-    return value.split(/\r?\n|,\s*/).filter((item) => item.trim()).length;
-  }, [active, inputTooLarge, value]);
-  const rowsTooMany = rowCount > MAX_BASE_CONVERT_ROWS;
-  const conversionError = inputTooLarge
-    ? (t.input_is_limited_to_1_000_000_characters)
-    : rowsTooMany
-      ? (t.batch_conversion_is_limited_to_10_000_values)
-      : "";
-  const items = React.useMemo(() => {
-    if (!active || conversionError) return [];
-    return value.split(/\r?\n|,\s*/).map((item) => item.trim()).filter(Boolean).map((item) => analyzeValue(item, base));
-  }, [active, base, conversionError, value]);
-  const single = items.length === 1 ? items[0] : null;
-  const resultRows = React.useMemo<Array<[string, string]>>(() => single ? [
-    [t.detected_input, single.detectedBase],
-    [t.decimal, single.decimal],
-    [t.hexadecimal, single.hex],
-    [t.binaryBase, single.binary],
-    [t.octal, single.octal],
-    [t.bytesBigEndian, single.bytesBE],
-    [t.bytesLittleEndian, single.bytesLE],
-    [t.asciiBytes, single.ascii],
-    [t.signedIntegers, `i8=${single.signed8}; i16=${single.signed16}; i32=${single.signed32}`]
-  ] : [], [english, single, t]);
-  const clear = () => setValue("");
+  const inWorker = hasInput && !inputTooLarge && value.length > WORKER_THRESHOLD;
+  const current = completed?.request === request ? completed : null;
+  const pending = active && inWorker && paused !== request && !current;
+  const inlineResult = React.useMemo(() => active && !inWorker && (hasInput || inputTooLarge)
+    ? convertBaseBatch(request.input, request.options) : null, [active, inWorker, hasInput, inputTooLarge, request]);
+  const result = inWorker ? current?.result : inlineResult;
+  const batchResult = result?.rows ? result : null;
+
+  React.useEffect(() => {
+    if (!pending) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void runWorkerTask<BaseConvertWorkerRequest, BaseConvertBatchResult>({
+        createWorker: () => new Worker(new URL("../features/baseconvert/baseconvert.worker.ts", import.meta.url), { type: "module" }),
+        request,
+        signal: controller.signal,
+        timeoutMs: 60_000
+      }).then((result) => {
+        if (!controller.signal.aborted) setCompleted({ request, result });
+      }).catch((error) => {
+        if (!controller.signal.aborted) setCompleted({ request, workerError: error instanceof Error ? error.message : String(error) });
+      });
+    }, 80);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [pending, request]);
+  React.useEffect(() => {
+    setPage(0);
+  }, [request, filter]);
+
+  const items = React.useMemo(() => (batchResult?.rows ?? emptyRows).map((row, index) => ({ row, index })), [batchResult]);
+  const filtered = React.useMemo(() => items.filter(({ row }) => {
+    const hasIssue = row.error || row.widthError;
+    return filter === "all" || (filter === "attention" ? hasIssue : !hasIssue);
+  }), [filter, items]);
+  const start = page * PAGE_SIZE;
+  const end = Math.min(filtered.length, start + PAGE_SIZE);
+  const single = items.length === 1 ? items[0].row : null;
+  const conversionError = result?.error === "input-limit" ? t.input_is_limited_to_1_000_000_characters
+    : result?.error === "row-limit" ? t.batch_conversion_is_limited_to_10_000_values : current?.workerError;
+  const baseOptions = allBases.map((radix) => ({ value: radix, label: baseLabel(t, radix) }));
 
   return (
     <div className={`tool-grid baseconvert-workbench baseconvert-simple-workbench ${hasInput ? "has-baseconvert" : "empty-baseconvert"}`}>
       <div className="tool-panel wide-panel baseconvert-simple-input-panel">
         <ToolPanelHeader title={t.base_conversion} actions={<>
-          <SampleButton toolId="baseconvert" english={english} onLoad={(text) => setValue(text)} />
-          <AButton variant="text" disabled={!hasInput} onClick={clear}>{t.clear}</AButton>
+          <SampleButton toolId="baseconvert" english={t.waiting === "Waiting"} onLoad={(text) => { setMode("auto"); setValue(text); }} />
+          {pending && <AButton variant="text" onClick={() => setPaused(request)}>{t.base_cancel_conversion}</AButton>}
+          {(paused === request || current?.workerError) && <AButton variant="outlined"
+            onClick={() => { setPaused(null); setCompleted(null); }}>{t.convert}</AButton>}
+          <AButton variant="text" disabled={!value} onClick={() => { setValue(""); setPaused(null); setCompleted(null); }}>{t.clear}</AButton>
         </>} />
-        <label className="stack-label">{t.inputText}<AutoTextarea className="single-textarea baseconvert-simple-input" value={value} onChange={(event) => setValue(event.currentTarget.value)} placeholder={t.enter_one_value_or_one_value_per_line} /></label>
-        {conversionError && <ErrorNotice message={conversionError} />}
+        <label className="stack-label">{t.inputText}
+          <AutoTextarea className="single-textarea baseconvert-simple-input" value={value}
+            onChange={(event) => setValue(event.currentTarget.value)} placeholder={t.enter_one_value_or_one_value_per_line} />
+        </label>
         <div className="baseconvert-simple-base-row">
-          <span>{t.default_input_base}</span>
-          <ASegmentedGroup className="baseconvert-base-switch" value={String(base)} selects="single">
-            {[[2, t.binaryBase], [8, t.octal], [10, t.decimal], [16, t.hexadecimal]].map(([itemBase, label]) => <ASegmentedButton value={String(itemBase)} key={itemBase} onClick={() => setBase(Number(itemBase))}>{label}</ASegmentedButton>)}
-          </ASegmentedGroup>
+          <label className="stack-label">
+            {t.base_input_mode}
+            <ASelect aria-label={t.base_input_mode} value={mode} showSearch optionFilterProp="label" popupMatchSelectWidth
+              onChange={(next) => { if (isBaseMode(next)) setMode(next); }}
+              options={[{ value: "auto", label: t.base_auto_mode }, ...baseOptions]} />
+          </label>
+          {mode === "auto" && <label className="stack-label">
+            {t.default_input_base}
+            <ASelect aria-label={t.default_input_base} value={fallbackBase} popupMatchSelectWidth
+              onChange={(next) => { if (isInputRadix(next)) setFallbackBase(next); }}
+              options={(commonBases.includes(fallbackBase) ? commonBases : [...commonBases, fallbackBase])
+                .map((radix) => ({ value: radix, label: baseLabel(t, radix) }))} />
+          </label>}
+          <label className="stack-label">
+            {t.base_byte_width}
+            <ASelect aria-label={t.base_byte_width} value={width} popupMatchSelectWidth
+              onChange={(next) => { if (isBaseConvertWidth(next)) setWidth(next); }}
+              options={[{ value: 0, label: t.base_auto_width },
+                ...BASE_CONVERT_WIDTHS.map((bits) => ({ value: bits, label: t.base_bits_unit.replace("{bits}", String(bits)) }))]} />
+          </label>
         </div>
+        {pending && <ALinearProgress />}
+        {conversionError && <ErrorNotice message={conversionError} />}
       </div>
 
       {single && <div className="tool-panel wide-panel baseconvert-simple-result-panel">
-        <ToolPanelHeader
-          title={t.conversion_result}
-          subtitle={single.error ? (t.invalid_value) : single.detectedBase}
-          actions={<>
-            <AButton variant="outlined" disabled={single.decimal === "--"} onClick={() => void copyText(single.decimal)}>{t.decimal}</AButton>
-            <AButton variant="outlined" disabled={single.hex === "--"} onClick={() => void copyText(single.hex)}>{t.hexadecimal}</AButton>
-            <AButton variant="text" disabled={single.ascii === "--"} onClick={() => void copyText(single.ascii)}>{t.copy_ascii}</AButton>
-          </>}
-        />
-        {single.error ? <ErrorNotice message={single.error} /> : <InfoTable rows={resultRows} />}
+        <ToolPanelHeader title={t.conversion_result} subtitle={single.error ? t.invalid_value : inputDescription(t, single)} />
+        <BaseValueDetails row={single} t={t} />
       </div>}
 
       {items.length > 1 && <div className="tool-panel wide-panel baseconvert-simple-batch-panel">
-        <ToolPanelHeader
-          title={t.batch_results}
-          subtitle={`${items.filter((item) => !item.error).length}/${items.length} ${t.converted}`}
-          actions={<AButton variant="outlined" onClick={() => downloadTextFile(`base-convert-${Date.now()}.csv`, rowsToCsv(items), "text/csv;charset=utf-8")}>{t.exportBaseCsv}</AButton>}
-        />
-        <div className="table-scroll baseconvert-simple-scroll"><table className="data-table baseconvert-simple-table"><thead><tr><th>{t.inputText}</th><th>{t.detectedBase}</th><th>{t.decimal}</th><th>{t.hexadecimal}</th><th>{t.binaryBase}</th><th>{t.octal}</th><th>{t.asciiBytes}</th><th>{t.levelError}</th></tr></thead><tbody>{items.map((item, index) => <tr key={`${index}-${item.input}`}><td>{item.input}</td><td>{item.detectedBase}</td><td>{item.decimal}</td><td>{item.hex}</td><td>{item.binary}</td><td>{item.octal}</td><td>{item.ascii}</td><td>{item.error ?? "--"}</td></tr>)}</tbody></table></div>
+        <ToolPanelHeader title={t.batch_results}
+          subtitle={`${batchResult?.converted ?? 0}/${items.length} ${t.converted}`}
+          actions={<>
+            <AButton variant="outlined" disabled={!filtered.length}
+              onClick={() => downloadTextFile(`base-convert-${Date.now()}.csv`, baseRowsToCsv(filtered), "text/csv;charset=utf-8")}>{t.exportBaseCsv}</AButton>
+            <AButton variant="text" disabled={!filtered.length}
+              onClick={() => downloadJsonFile(`base-convert-${Date.now()}.json`, {
+                options: request.options, filter, total: items.length,
+                rows: filtered.map(({ row, index }) => ({ position: index + 1, ...row }))
+              })}>{t.exportJson}</AButton>
+          </>} />
+        <div className="baseconvert-batch-filter">
+          <ASelect aria-label={t.base_filter_results} value={filter} popupMatchSelectWidth
+            onChange={(value) => setFilter(String(value))} options={[
+              { value: "all", label: t.all },
+              { value: "success", label: t.base_filter_success },
+              { value: "attention", label: t.base_filter_attention }
+            ]} />
+          {batchResult && batchResult.widthWarnings > 0 && <span className="muted">
+            {t.base_width_warning_count.replace("{count}", String(batchResult.widthWarnings))}
+          </span>}
+        </div>
+        {filtered.length ? <ul className="baseconvert-simple-scroll baseconvert-batch-list" role="list" data-report-output>
+          {filtered.slice(start, end).map((item) => <BaseBatchItem key={item.index} item={item} t={t} />)}
+        </ul> : <div className="empty-state">{t.base_no_filter_matches}</div>}
+        {filtered.length > PAGE_SIZE && <div className="action-row baseconvert-pagination">
+          <span role="status">{start + 1}–{end} / {filtered.length}</span>
+          <AButton variant="outlined" disabled={page === 0} onClick={() => setPage(page - 1)}>{t.previous_page}</AButton>
+          <AButton variant="outlined" disabled={end === filtered.length} onClick={() => setPage(page + 1)}>{t.next_page}</AButton>
+        </div>}
       </div>}
     </div>
   );

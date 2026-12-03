@@ -22,7 +22,7 @@
 import React from "react";
 import { PasteButton } from "./ClipboardImport";
 import { Drawer } from "antd";
-import { CodeOutlined, FileAddOutlined, InboxOutlined, LinkOutlined, MenuFoldOutlined, MenuUnfoldOutlined, QuestionCircleOutlined, SettingOutlined } from "@ant-design/icons";
+import { FileAddOutlined, InboxOutlined, LinkOutlined, MenuFoldOutlined, MenuUnfoldOutlined, QuestionCircleOutlined, SearchOutlined, SettingOutlined, StarFilled, StarOutlined } from "@ant-design/icons";
 import { ASegmentedButton, ASegmentedGroup } from "./ui";
 import { GithubIconButton } from "./GithubIconButton";
 import { ClockHealth } from "./ClockHealth";
@@ -41,11 +41,13 @@ type TopbarProps = {
   onToggleCollapsed: () => void;
   toolLinkMessage: string;
   onCopyLink: () => void;
+  activeIsFavorite: boolean;
+  onToggleFavorite: () => void;
   reportAddBusy: boolean;
   caseNotesCount: number;
   onAddToReport: () => void;
   onOpenSettings: () => void;
-  onOpenCommandPalette: () => void;
+  onOpenCommandPalette: (trigger: HTMLElement) => void;
   onOpenEvidenceInbox: () => void;
   onSetLang: (lang: Lang) => void;
 };
@@ -60,6 +62,8 @@ export function Topbar({
   onToggleCollapsed,
   toolLinkMessage,
   onCopyLink,
+  activeIsFavorite,
+  onToggleFavorite,
   reportAddBusy,
   caseNotesCount,
   onAddToReport,
@@ -86,7 +90,10 @@ export function Topbar({
         </button>
         <div className="tool-title-block">
           {activeTool !== "home" && <span className="tool-kicker">{t[active.category]}</span>}
-          <strong className="page-title">{activeTool === "home" ? t.product : toolTitle(active)}</strong>
+          {activeTool === "home"
+            ? <strong className="page-title">{t.product}</strong>
+            : <h1 className="page-title">{toolTitle(active)}</h1>}
+          {activeTool !== "home" && <span className="tool-subtitle">{t[active.desc]}</span>}
           {toolLinkMessage && <span className="tool-link-feedback">{toolLinkMessage}</span>}
         </div>
         <div className="top-actions">
@@ -94,6 +101,17 @@ export function Topbar({
           <ClockHealth lang={lang} />
           <div className="top-action-group">
             <GithubIconButton label={t.repositoryLabel} />
+            <button
+              className="top-action-icon command-toggle"
+              type="button"
+              aria-label={t.findTools}
+              title={t.findTools}
+              aria-haspopup="dialog"
+              aria-keyshortcuts="Control+K Meta+K"
+              onClick={(event) => onOpenCommandPalette(event.currentTarget)}
+            >
+              <SearchOutlined aria-hidden="true" />
+            </button>
             <button
               className="top-action-icon evidence-toggle"
               type="button"
@@ -106,6 +124,18 @@ export function Topbar({
                 <span className="top-action-count" aria-hidden="true">{evidenceCount > 99 ? "99+" : evidenceCount}</span>
               )}
             </button>
+            {activeTool !== "home" && (
+              <button
+                className={activeIsFavorite ? "top-action-icon favorite-toggle active" : "top-action-icon favorite-toggle"}
+                type="button"
+                aria-label={t.addFavorite}
+                aria-pressed={activeIsFavorite}
+                title={activeIsFavorite ? t.removeFavorite : t.addFavorite}
+                onClick={onToggleFavorite}
+              >
+                {activeIsFavorite ? <StarFilled aria-hidden="true" /> : <StarOutlined aria-hidden="true" />}
+              </button>
+            )}
             {activeTool !== "home" && (
               <button
                 className="top-action-icon link-toggle"
@@ -149,15 +179,6 @@ export function Topbar({
               onClick={onOpenSettings}
             >
               <SettingOutlined aria-hidden="true" />
-            </button>
-            <button
-              className="top-action-icon command-toggle"
-              type="button"
-              aria-label={t.openCommandPalette}
-              title={t.openCommandPalette}
-              onClick={onOpenCommandPalette}
-            >
-              <CodeOutlined aria-hidden="true" />
             </button>
           </div>
           <ASegmentedGroup className="language-switch" value={lang} selects="single" aria-label={t.language}>

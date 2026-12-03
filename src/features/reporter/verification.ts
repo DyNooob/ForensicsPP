@@ -20,6 +20,7 @@
  */
 
 import type { CaseEvidenceFile } from "../../models";
+import { isResolvedEvidenceId } from "../../core/evidence/identity";
 import type { EvidenceVerificationStatus } from "../../core/evidence/identity";
 
 export type { EvidenceVerificationStatus };
@@ -43,38 +44,81 @@ function fileNameKey(value: string) {
   return value.trim().replace(/^\*+/, "").replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
 }
 
-function fileKey(file: CaseEvidenceFile) {
-  return `${fileNameKey(file.name)}\u0000${file.size}\u0000${file.sha256 ?? ""}`;
+function digest(file: CaseEvidenceFile) {
+  return file.sha256 && /^[a-f0-9]{64}$/i.test(file.sha256) ? file.sha256.toLowerCase() : undefined;
+}
+
+function indexCandidate(buckets: Map<string, Set<number>>, key: string, index: number) {
+  const bucket = buckets.get(key);
+  if (bucket) bucket.add(index);
+  else buckets.set(key, new Set([index]));
 }
 
 export function verifyEvidenceRegister(registered: CaseEvidenceFile[], uploaded: CaseEvidenceFile[]): EvidenceVerificationResult {
-  const byName = new Map<string, CaseEvidenceFile[]>();
-  uploaded.forEach((file) => {
-    const key = fileNameKey(file.name);
-    const current = byName.get(key) ?? [];
-    current.push(file);
-    byName.set(key, current);
+  const byName = new Map<string, Set<number>>();
+  const bySize = new Map<string, Set<number>>();
+  const byDigest = new Map<string, Set<number>>();
+  const candidates = uploaded.map((file, index) => {
+    const name = fileNameKey(file.name);
+    const size = JSON.stringify([name, file.size]);
+    const hash = digest(file);
+    const exact = hash && JSON.stringify([name, file.size, hash]);
+    indexCandidate(byName, name, index);
+    indexCandidate(bySize, size, index);
+    if (exact) indexCandidate(byDigest, exact, index);
+    return { name, size, hash, exact };
   });
-  const used = new Set<string>();
-  const rows = registered.map((item) => {
-    const candidates = byName.get(fileNameKey(item.name)) ?? [];
-    const candidate = candidates.find((file) => file.size === item.size && !used.has(fileKey(file))) ?? candidates.find((file) => !used.has(fileKey(file)));
-    if (!candidate) return { registered: item, status: "missing" as const };
-    used.add(fileKey(candidate));
-    if (!item.sha256 || !candidate.sha256) return { registered: item, uploaded: candidate, status: "unverified" as const };
-    return {
-      registered: item,
-      uploaded: candidate,
-      status: item.size === candidate.size && item.sha256.toLowerCase() === candidate.sha256.toLowerCase() ? "match" as const : "mismatch" as const
-    };
-  });
+  const rows: EvidenceVerificationRow[] = registered.map((file) => ({ registered: file, status: "missing" }));
+  let unregisteredCount = uploaded.length;
+  const assign = (row: EvidenceVerificationRow, index: number, status: EvidenceVerificationStatus) => {
+    const { name, size, exact } = candidates[index];
+    byName.get(name)?.delete(index);
+    bySize.get(size)?.delete(index);
+    if (exact) byDigest.get(exact)?.delete(index);
+    unregisteredCount -= 1;
+    row.uploaded = uploaded[index];
+    row.status = status;
+  };
+  const exactMatches = new Map<string, CaseEvidenceFile>();
+  for (const row of rows) {
+    const file = row.registered;
+    const hash = digest(file);
+    if (!hash) continue;
+    const name = fileNameKey(file.name);
+    const identity = isResolvedEvidenceId(file.id) ? JSON.stringify([file.id, name, file.size, hash]) : undefined;
+    const alreadyMatched = identity ? exactMatches.get(identity) : undefined;
+    if (alreadyMatched) {
+      row.uploaded = alreadyMatched;
+      row.status = "match";
+      continue;
+    }
+    const index = byDigest.get(JSON.stringify([name, file.size, hash]))?.values().next().value;
+    if (index === undefined) continue;
+    assign(row, index, "match");
+    if (identity) exactMatches.set(identity, uploaded[index]);
+  }
+  // Reserve exact matches across the whole register before pairing weaker candidates.
+  const assignRemaining = (requireSameSize: boolean) => {
+    for (const row of rows) {
+      if (row.uploaded) continue;
+      const name = fileNameKey(row.registered.name);
+      const available = requireSameSize ? bySize.get(JSON.stringify([name, row.registered.size])) : byName.get(name);
+      const index = available?.values().next().value;
+      if (index === undefined) continue;
+      const sameSize = uploaded[index].size === row.registered.size;
+      const status = !sameSize || (digest(row.registered) && candidates[index].hash) ? "mismatch" : "unverified";
+      assign(row, index, status);
+    }
+  };
+  assignRemaining(true);
+  assignRemaining(false);
   const matchedCount = rows.filter((row) => row.status === "match").length;
   const mismatchCount = rows.filter((row) => row.status === "mismatch").length;
   const missingCount = rows.filter((row) => row.status === "missing").length;
   const unverifiedCount = rows.filter((row) => row.status === "unverified").length;
   return {
     rows,
-    unregisteredCount: uploaded.filter((file) => !used.has(fileKey(file))).length,
+    unregisteredCount,
     matchedCount,
     mismatchCount,
     missingCount,

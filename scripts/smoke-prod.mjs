@@ -30,7 +30,10 @@ import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { join, extname, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-import { launchSmokeBrowser, prepareSmokePage } from "./browser-smoke.mjs";
+import { strFromU8, unzipSync } from "fflate";
+import { downloadLookupResults, launchSmokeBrowser, prepareSmokePage, verifyAndroidApkEntries, verifyAndroidComponentExposure, verifyAndroidComponentsDirectory, verifyAndroidInputSource, verifyAndroidInputTransactions, verifyAndroidPermissionReview, verifyAndroidSigningLayout, verifyHttpFraming, verifyPcapExtractedFiles, verifyPcapProtocolPagination, verifyPcapTlsDetails } from "./browser-smoke.mjs";
+import { readPinnedLookupData } from "./prepare-lookup-data.mjs";
+import lookupSources from "../src/features/lookup/dataSources.json" with { type: "json" };
 import { SLUG_TO_TOOL, TOOL_SLUG } from "../src/seo/toolRoutes.mjs";
 
 
@@ -291,7 +294,41 @@ try {
   check(await runtimePage.$eval(".lookup-result-table", (el) => el.textContent.includes("Rules pass")), "Luhn-valid unmatched BIN stays valid after cancelling a query");
 
   await clickToolButton(runtimePage, "lookup", "Clear");
+  await runtimePage.type(".lookup-input", "378282246310005");
+  await clickToolButton(runtimePage, "lookup", "Run lookup");
+  await runtimePage.waitForSelector(".lookup-result-table tbody tr");
+  check(await runtimePage.$eval(".lookup-result-table tbody tr", (row) =>
+    row.querySelector(".lookup-kind-chip").textContent === "Bank card" && /American Express.*Luhn check passed/s.test(row.textContent)
+  ), "15-digit Amex test card shows the card classification and its basis");
+  await clickToolButton(runtimePage, "lookup", "Chinese ID");
+  await clickToolButton(runtimePage, "lookup", "Run lookup");
+  await runtimePage.waitForSelector(".lookup-result-table tbody tr");
+  check(await runtimePage.$eval(".lookup-result-table tbody tr", (row) => row.textContent.includes("Invalid birth date in ID number")),
+    "explicit ID mode keeps the input and gives the specific validation error");
+  await clickToolButton(runtimePage, "lookup", "Auto detect");
+
+  await clickToolButton(runtimePage, "lookup", "Clear");
+  await runtimePage.type(".lookup-input", "622202000007\n622305000000000004");
+  await clickToolButton(runtimePage, "lookup", "Run lookup");
+  await runtimePage.waitForFunction(() => document.querySelectorAll(".lookup-result-table tbody tr").length === 2);
+  const bankStatuses = await runtimePage.$$eval(".lookup-result-table .lookup-status", (nodes) => nodes.map((node) => node.textContent));
+  check(bankStatuses.join(",") === "Failed,Unconfirmed", "BIN length conflicts and failed checksums have distinct bank statuses");
+
+  await clickToolButton(runtimePage, "lookup", "Clear");
+  await runtimePage.type(".lookup-input", "[2001:0DB8:0:0:0:0:0:0001]");
+  await clickToolButton(runtimePage, "lookup", "Run lookup");
+  await runtimePage.waitForSelector(".lookup-result-table tbody tr");
+  check(await runtimePage.$eval(".lookup-result-table tbody tr", (row) => row.querySelector("code").textContent === "2001:db8::1"
+    && row.querySelector(".lookup-result-summary strong").textContent.includes("Documentation")),
+  "static lookup normalizes IPv6 and classifies documentation prefixes locally");
+
+  await clickToolButton(runtimePage, "lookup", "Clear");
   pendingPack = undefined;
+  const phonePack = await readPinnedLookupData("phone");
+  await runtimePage.evaluate(async ({ upstream, bytes }) => {
+    const cache = await caches.open("forensicspp-lookup-data-v1");
+    await cache.put(upstream, new Response(new Uint8Array(bytes)));
+  }, lookupSources.phone);
   await client.send("Fetch.enable", { patterns: [{ urlPattern: "*cdn.jsdelivr.net*" }] });
   await runtimePage.type(".lookup-input", "13800138000");
   await clickToolButton(runtimePage, "lookup", "Run lookup");
@@ -299,19 +336,17 @@ try {
   while (!pendingPack && Date.now() < languageDeadline) await new Promise((resolve) => setTimeout(resolve, 50));
   if (!pendingPack) throw new Error("Missing pending pack for language-switch regression");
   await runtimePage.evaluate(() => [...document.querySelectorAll(".language-switch button")].find((el) => el.textContent.trim() === "中文").click());
-  const record = Buffer.from("Fixture province|Fixture city|000000|000\0");
-  const indexStart = 8 + record.length;
-  const phonePack = Buffer.alloc(indexStart + 9);
-  phonePack.writeUInt32LE(indexStart, 4);
-  record.copy(phonePack, 8);
-  phonePack.writeUInt32LE(1380013, indexStart);
-  phonePack.writeUInt32LE(8, indexStart + 4);
-  phonePack[indexStart + 8] = 1;
   await client.send("Fetch.fulfillRequest", { requestId: pendingPack, responseCode: 200,
     responseHeaders: [{ name: "Access-Control-Allow-Origin", value: "*" }], body: phonePack.toString("base64") });
   await client.send("Fetch.disable");
   await runtimePage.waitForSelector(".lookup-result-table tbody tr");
-  check(await runtimePage.$eval(".lookup-result-table", (el) => el.textContent.includes("Fixture city")), "language switch preserves a running lookup");
+  check(await runtimePage.$eval(".lookup-result-table", (el) => el.textContent.includes("北京")), "language switch preserves a running lookup with the verified phone pack");
+  check(await runtimePage.evaluate(async ({ upstream, sha256 }) => {
+    const cache = await caches.open("forensicspp-lookup-data-v1");
+    const response = await cache.match(upstream);
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", await response.arrayBuffer()));
+    return [...digest].map(byte => byte.toString(16).padStart(2, "0")).join("") === sha256;
+  }, lookupSources.phone), "a verified download automatically repairs an old same-length corrupt cache entry");
   await runtimePage.evaluate(() => [...document.querySelectorAll(".language-switch button")].find((el) => el.textContent.trim() === "EN").click());
 
   console.log("  lookup execution passed; starting bcrypt");
@@ -337,22 +372,32 @@ try {
   await runtimePage.type(".lookup-result-search", "10.0.0.204");
   await runtimePage.waitForFunction(() => document.querySelectorAll(".lookup-result-table tbody tr").length === 1);
   check(true, "search works across pages and resets to the matching result");
-  for (const width of [800, 390]) {
+  const exportedLookup = await downloadLookupResults(runtimePage);
+  const lookupSheet = strFromU8(unzipSync(exportedLookup.xlsx)["xl/worksheets/sheet1.xml"]);
+  check(lookupSheet.includes('>10.0.0.204</t>') && !lookupSheet.includes('>10.0.0.203</t>')
+    && exportedLookup.csv.toString("utf8").split("\n").length === 2,
+  "lookup XLSX and CSV use the active filter across all pages");
+  for (const width of [800, 390, 320]) {
     await runtimePage.setViewport({ width, height: 900 });
     check(await runtimePage.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 2), `loaded lookup remains within ${width}px viewport`);
+    await runtimePage.locator(".lookup-row-details summary").click();
+    check(await runtimePage.$eval(".lookup-result-scroll", (el) => el.scrollWidth <= el.clientWidth + 1), `expanded lookup details fit the result area at ${width}px`);
+    await runtimePage.locator(".lookup-row-details summary").click();
   }
   await runtimePage.setViewport({ width: 1440, height: 900 });
 
   await runtimePage.goto(`${BASE}/`, { waitUntil: "networkidle0" });
   await runtimePage.type('textarea[aria-label="Workbench input"]', "1719795600000");
   check(await runtimePage.$eval(".home-target-select", (el) => el.textContent.includes("Time")), "home recommends timestamps instead of card lookup");
-  await clickToolButton(runtimePage, "home", "Run");
+  await clickToolButton(runtimePage, "home", "Open tool");
   await runtimePage.waitForSelector('.timestamp-simple-input-panel');
+  await runtimePage.waitForFunction(() => document.querySelector('.timestamp-simple-input-panel input')?.value.startsWith('1719795600000'));
   check(await runtimePage.$eval('.timestamp-simple-input-panel input', (el) => el.value === "1719795600000"), "home draft reaches timestamp input intact");
   await runtimePage.goto(`${BASE}/`, { waitUntil: "networkidle0" });
   await runtimePage.type('textarea[aria-label="Workbench input"]', "eyJhbGciOiJub25lIn0.eyJzdWIiOiJzYW1wbGUifQ.");
-  await clickToolButton(runtimePage, "home", "Run");
+  await clickToolButton(runtimePage, "home", "Open tool");
   await runtimePage.waitForSelector('.jwt-overview-panel');
+  await runtimePage.waitForFunction(() => document.querySelector('.jwt-token-input')?.value.startsWith('eyJ'));
   check(await runtimePage.$eval('.jwt-token-input', (el) => el.value.startsWith("eyJ")), "home recognizes and hands off a JWT");
 
   await runtimePage.goto(`${BASE}/`, { waitUntil: "networkidle0" });
@@ -360,8 +405,9 @@ try {
   await runtimePage.locator(".home-target-select").click();
   await runtimePage.waitForSelector('.ant-select-item-option[title="Evidence Hash Calculator"]', { visible: true });
   await runtimePage.locator('.ant-select-item-option[title="Evidence Hash Calculator"]').click();
-  await clickToolButton(runtimePage, "home", "Run");
+  await clickToolButton(runtimePage, "home", "Open tool");
   await runtimePage.waitForSelector('.hash-simple-text-input');
+  await runtimePage.waitForFunction(() => document.querySelector('.hash-simple-text-input')?.value.startsWith('sample plain text'));
   check(await runtimePage.$eval('.hash-simple-text-input', (el) => el.value === "sample plain text"), "manual hash target opens text hashing instead of digest verification");
 
   await runtimePage.goto(`${BASE}/tools/password/`, { waitUntil: "networkidle0" });
@@ -378,6 +424,29 @@ try {
   await runtimePage.waitForFunction((digest) => document.querySelector('[data-tool-id="hash"]')?.textContent.includes(digest), {}, sampleHash);
   console.log("  hash execution passed");
   check(true, "hash worker computes the expected SHA-256");
+  await runtimePage.goto(`${BASE}/tools/http/`, { waitUntil: "networkidle0" });
+  await verifyHttpFraming(runtimePage);
+  check(true, "HTTP response framing and exact UTF-8 downloads work on static hosting");
+  await verifyPcapExtractedFiles(runtimePage, () => runtimePage.goto(`${BASE}/tools/pcap-analyzer/`, { waitUntil: "networkidle0" }));
+  check(true, "extracted PCAP files support narrow-screen search, hashing, download and navigation");
+  await verifyPcapProtocolPagination(runtimePage, () => runtimePage.goto(`${BASE}/tools/pcap-analyzer/`, { waitUntil: "networkidle0" }));
+  check(true, "HTTP, DNS and TLS support independent pages, linked frames and complete filtered exports");
+  await verifyPcapTlsDetails(runtimePage, () => runtimePage.goto(`${BASE}/tools/pcap-analyzer/`, { waitUntil: "networkidle0" }));
+  check(true, "TLS details expose certificate metadata and exact fingerprints for touch and keyboard navigation");
+  await verifyAndroidSigningLayout(runtimePage, () => runtimePage.goto(`${BASE}/tools/apk-signature-analyzer/`, { waitUntil: "networkidle0" }));
+  check(true, "APK signing displays V1 and V2 results with readable certificate fields and copyable digests");
+  await verifyAndroidApkEntries(runtimePage, () => runtimePage.goto(`${BASE}/tools/apk-signature-analyzer/`, { waitUntil: "networkidle0" }));
+  check(true, "APK entries support pagination, narrow-screen previews, path copy and complete filtered export");
+  await verifyAndroidComponentsDirectory(runtimePage, () => runtimePage.goto(`${BASE}/tools/apk-signature-analyzer/`, { waitUntil: "networkidle0" }));
+  check(true, "Android components support pagination, readable effective export states and full filtered downloads");
+  await verifyAndroidComponentExposure(runtimePage, () => runtimePage.goto(`${BASE}/tools/apk-signature-analyzer/`, { waitUntil: "networkidle0" }));
+  check(true, "Android exposure status agrees across SDK defaults, manifest tables, exports and restored workspaces");
+  await verifyAndroidPermissionReview(runtimePage, () => runtimePage.goto(`${BASE}/tools/apk-signature-analyzer/`, { waitUntil: "networkidle0" }));
+  check(true, "Android permission counts agree across the workspace, CSV, case report and restored sessions");
+  await verifyAndroidInputSource(runtimePage, () => runtimePage.goto(`${BASE}/tools/apk-signature-analyzer/`, { waitUntil: "networkidle0" }));
+  check(true, "Android input metadata agrees across renamed files, manifest export and case evidence");
+  await verifyAndroidInputTransactions(runtimePage, () => runtimePage.goto(`${BASE}/tools/apk-signature-analyzer/`, { waitUntil: "networkidle0" }));
+  check(true, "Android inputs preserve drafts and previous results across invalid, cancelled and superseded reads");
   // Warm Home's lazy chunk, then prove a full navigation works offline.
   await runtimePage.goto(`${BASE}/`, { waitUntil: "networkidle0" });
   await runtimePage.setOfflineMode(true);
@@ -397,10 +466,12 @@ try {
 }
 
 await browser.close();
-server.close();
+await new Promise((resolve) => server.close(resolve));
 
 console.log(`\n=== RESULT: ${pass} passed, ${fail} failed ===`);
 if (fail > 0) {
   console.log("FAILURES:\n" + fails.map((f) => " - " + f).join("\n"));
-  process.exit(1);
 }
+// Flush the results before leaving the CLI, even if the browser transport retained a handle.
+await new Promise((resolve) => process.stdout.write("", resolve));
+process.exit(fail > 0 ? 1 : 0);

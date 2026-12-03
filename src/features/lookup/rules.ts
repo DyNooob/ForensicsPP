@@ -19,6 +19,9 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
+import { parseIpv4Address } from "../../utils/ipv4";
+import { normalizeIpv6Host } from "../../utils/forensics";
+
 export type LookupKind = "auto" | "ip" | "phone" | "id" | "bank";
 export type ResolvedLookupKind = Exclude<LookupKind, "auto">;
 
@@ -26,20 +29,30 @@ export type LookupResult = {
   input: string;
   normalized: string;
   kind: ResolvedLookupKind;
-  valid: boolean;
-  matched: boolean;
+  valid: boolean | null;
+  matched: boolean | null;
   summary: string;
   fields: Record<string, string>;
   notes: string[];
   source: string;
   dataVersion: string;
+  lookupError?: string;
 };
+
+export type LookupResultStatus = "matched" | "unmatched" | "invalid" | "unconfirmed" | "unavailable";
+
+export function lookupResultStatus(result: LookupResult): LookupResultStatus {
+  if (result.lookupError !== undefined) return "unavailable";
+  if (result.valid === null) return "unconfirmed";
+  if (!result.valid) return "invalid";
+  return result.matched ? "matched" : "unmatched";
+}
 
 const ID_WEIGHTS = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2] as const;
 const ID_CHECK_CODES = ["1", "0", "X", "9", "8", "7", "6", "5", "4", "3", "2"] as const;
 
 export function normalizeLookupValue(value: string) {
-  return value.trim().replace(/[\u200B-\u200D\uFEFF]/g, "");
+  return value.replace(/[\u200B-\u200D\uFEFF]/g, "").trim();
 }
 
 export function splitLookupInput(input: string, limit = 5000) {
@@ -95,15 +108,16 @@ export function validateChineseId(value: string): ChineseIdValidation {
     if (!isValidDate(year, month, day)) return invalid("invalid-birth-date");
     if (normalized.slice(12) === "000") return invalid("invalid-sequence");
     const first17 = `${normalized.slice(0, 6)}19${normalized.slice(6)}`;
+    const expectedCheckCode = calculateChineseIdCheckCode(first17);
     return {
       valid: true,
-      normalized: `${first17}${calculateChineseIdCheckCode(first17)}`,
+      normalized: `${first17}${expectedCheckCode}`,
       legacy: true,
       regionCode: normalized.slice(0, 6),
       birthDate: `${year.toString().padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`,
       gender: Number(normalized[14]) % 2 ? "male" : "female",
       checkCode: "--",
-      expectedCheckCode: calculateChineseIdCheckCode(first17),
+      expectedCheckCode,
       reason: "legacy-15-digit"
     };
   }
@@ -157,7 +171,7 @@ export function luhnCheck(value: string) {
 
 export function cardNetwork(value: string) {
   const digits = value.replace(/\D/g, "");
-  if (/^62/.test(digits)) return "UnionPay";
+  if (/^(62|81)/.test(digits)) return "UnionPay";
   if (/^4/.test(digits)) return "Visa";
   const first4 = Number(digits.slice(0, 4));
   if (/^5[1-5]/.test(digits) || (first4 >= 2221 && first4 <= 2720)) return "Mastercard";
@@ -169,43 +183,36 @@ export function cardNetwork(value: string) {
 }
 
 export function parseIpv4(value: string) {
-  const parts = normalizeLookupValue(value).split(".");
-  if (parts.length !== 4 || parts.some((part) => !/^\d{1,3}$/.test(part) || Number(part) > 255 || String(Number(part)) !== part)) return null;
-  return new Uint8Array(parts.map(Number));
+  return parseIpv4Address(normalizeLookupValue(value));
 }
 
-export function ipv4Number(bytes: Uint8Array) {
-  return (((bytes[0] << 24) >>> 0) + (bytes[1] << 16) + (bytes[2] << 8) + bytes[3]) >>> 0;
+export function normalizeIpv6(value: string) {
+  return normalizeIpv6Host(normalizeLookupValue(value));
 }
 
-const SPECIAL_IPV4_RANGES: Array<[number, number, string]> = [
-  [0x00000000, 0xff000000, "Current network / software"],
-  [0x0a000000, 0xff000000, "Private network (RFC 1918)"],
-  [0x64400000, 0xffc00000, "Shared address space (RFC 6598)"],
-  [0x7f000000, 0xff000000, "Loopback"],
-  [0xa9fe0000, 0xffff0000, "Link-local"],
-  [0xac100000, 0xfff00000, "Private network (RFC 1918)"],
-  [0xc0000000, 0xffffff00, "IETF protocol assignments"],
-  [0xc0000200, 0xffffff00, "Documentation (TEST-NET-1)"],
-  [0xc0a80000, 0xffff0000, "Private network (RFC 1918)"],
-  [0xc6120000, 0xfffe0000, "Benchmark testing"],
-  [0xc6336400, 0xffffff00, "Documentation (TEST-NET-2)"],
-  [0xcb007100, 0xffffff00, "Documentation (TEST-NET-3)"],
-  [0xe0000000, 0xf0000000, "Multicast"],
-  [0xf0000000, 0xf0000000, "Reserved / broadcast"]
-];
+type LookupDetection = {
+  kind: ResolvedLookupKind;
+  reason?: "card-checksum" | "both-rules" | "check-card-bin";
+};
 
-export function classifySpecialIpv4(bytes: Uint8Array) {
-  const value = ipv4Number(bytes);
-  return SPECIAL_IPV4_RANGES.find(([network, mask]) => ((value & mask) >>> 0) === (network >>> 0))?.[2] ?? "";
-}
-
-export function detectLookupKind(value: string): ResolvedLookupKind {
+export function detectLookupKind(value: string): LookupDetection {
   const normalized = normalizeLookupValue(value);
-  if (parseIpv4(normalized) || normalized.includes(":")) return "ip";
-  if (/^\d{17}[\dXx]$/.test(normalized) || (/^\d{15}$/.test(normalized) && /^(18|19|20)\d{2}$/.test(`19${normalized.slice(6, 8)}`))) return "id";
-  const phone = validatePhone(normalized);
-  if (phone.valid) return "phone";
-  if (/^[\d\s-]{12,24}$/.test(normalized)) return "bank";
-  return "ip";
+  if (parseIpv4(normalized) || normalized.includes(":")) return { kind: "ip" };
+  if (/^\d{17}x$/i.test(normalized)) return { kind: "id" };
+  if (/^(?:\d{15}|\d{18})$/.test(normalized)) {
+    const network = cardNetwork(normalized);
+    // A supported card prefix can trigger a local BIN check if ID rules fail.
+    const cardCandidate = normalized.length === 15 ? network === "American Express" : network === "UnionPay";
+    if (cardCandidate) {
+      const idValid = validateChineseId(normalized).valid;
+      if (luhnCheck(normalized).valid) return idValid
+        ? { kind: "id", reason: "both-rules" }
+        : { kind: "bank", reason: "card-checksum" };
+      if (!idValid) return { kind: "id", reason: "check-card-bin" };
+    }
+    return { kind: "id" };
+  }
+  if (validatePhone(normalized).valid) return { kind: "phone" };
+  if (/^[\d\s-]{12,24}$/.test(normalized)) return { kind: "bank" };
+  return { kind: "ip" };
 }

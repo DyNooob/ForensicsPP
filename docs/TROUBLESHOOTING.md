@@ -13,9 +13,9 @@
 
 ## Offline lookup data
 
-The complete offline ZIP includes IP, mobile-prefix and administrative-division data. A first lookup should not require external access. If it fails, verify the ZIP checksum and extract again; missing/corrupt inputs must not be fixed by adding a remote fallback.
+The complete offline ZIP includes IPv4, IPv6, mobile-prefix and administrative-division data. A first lookup reads its data from the extracted folder. If that fails, verify the ZIP checksum and extract the entire folder again.
 
-For a source build, import matching local inputs with `npm run prepare:offline -- --package <zip>`. A hash mismatch means the file does not match the source's pinned dataset. Do not bypass the integrity check. Website mode can legitimately download these datasets on demand and therefore has different failure modes.
+For a source build, import matching local inputs with `npm run prepare:offline -- --package <zip>`. The command checks each file against the source's pinned dataset. In website mode, an integrity error means the cached or downloaded data failed that same check. Reconnect and retry the lookup or save the pack in Settings to replace the damaged entry with a verified copy.
 
 Database attribution is historical/static. A different city or unmatched prefix is not necessarily a parser failure; record the dataset version and the exact input when investigating.
 

@@ -20,16 +20,10 @@
  */
 
 import React from "react";
-import { getToolTitle as resolveToolTitle, toolTitleOverrides, visibleTools } from "../config/app";
-import type { ToolDefinition, ToolId } from "../config/app";
+import { getToolTitle, visibleTools, type ToolId } from "../config/app";
 import { copy } from "../i18n";
-import { clearForensicsStorage } from "../utils/storage";
-import { writeRoute } from "../core/routeAdapter";
+import { searchScore, toolSearchScore } from "../utils/toolSearch";
 import type { AppCommand, Lang } from "../models";
-
-function getToolTitle(tool: ToolDefinition, lang: Lang) {
-  return resolveToolTitle(tool, lang, copy[lang]);
-}
 
 export function useCommandPalette({
   activeTool,
@@ -38,11 +32,13 @@ export function useCommandPalette({
   setSidebarCollapsed,
   detailsExpanded,
   setDetailsExpanded,
+  activeIsFavorite,
+  onToggleFavorite,
   caseNotesCount,
   setActiveTool,
   setReporterOpen,
   setThemeMode,
-  setCacheClearError,
+  enabled,
   settingsOpen,
   setSettingsOpen,
 }: {
@@ -52,51 +48,77 @@ export function useCommandPalette({
   setSidebarCollapsed: React.Dispatch<React.SetStateAction<boolean>>;
   detailsExpanded: boolean;
   setDetailsExpanded: React.Dispatch<React.SetStateAction<boolean>>;
+  activeIsFavorite: boolean;
+  onToggleFavorite: (tool: ToolId) => void;
   caseNotesCount: number;
   setActiveTool: (id: ToolId) => void;
   setReporterOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setThemeMode: (mode: "dark" | "light" | "auto") => void;
-  setCacheClearError: React.Dispatch<React.SetStateAction<boolean>>;
+  enabled: boolean;
   settingsOpen: boolean;
   setSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
 }) {
   const t = copy[lang];
   const [commandOpen, setCommandOpen] = React.useState(false);
   const [commandQuery, setCommandQuery] = React.useState("");
-  const modalOpenGuardRef = React.useRef({ settings: 0, command: 0 });
+  const [settingsStartPage, setSettingsStartPage] = React.useState<"appearance" | "storage">("appearance");
+  const commandTriggerRef = React.useRef<HTMLElement | null>(null);
+  const focusAfterCloseRef = React.useRef<HTMLElement | null>(null);
+  const commandOpenedAtRef = React.useRef(0);
   const detailsToggleLabel = detailsExpanded ? (lang === "zh" ? "精简" : "Compact") : (lang === "zh" ? "详情" : "Details");
 
-  const openSettingsPanel = React.useCallback(() => {
-    modalOpenGuardRef.current.settings = performance.now();
+  const openSettingsPanel = React.useCallback((page: "appearance" | "storage" = "appearance") => {
+    setSettingsStartPage(page);
     setSettingsOpen(true);
-  }, []);
+  }, [setSettingsOpen]);
 
-  const openCommandPalette = React.useCallback(() => {
-    modalOpenGuardRef.current.command = performance.now();
+  const openCommandPalette = React.useCallback((trigger?: HTMLElement) => {
+    if (!enabled || commandOpen) return;
+    commandOpenedAtRef.current = performance.now();
+    commandTriggerRef.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     setCommandOpen(true);
-  }, []);
+  }, [commandOpen, enabled]);
 
-  const shouldIgnoreBackdropClick = React.useCallback((modal: "settings" | "command") => (
-    performance.now() - modalOpenGuardRef.current[modal] < 220
+  const closeCommandPalette = (focusTarget = commandTriggerRef.current) => {
+    focusAfterCloseRef.current = focusTarget;
+    commandTriggerRef.current = null;
+    setCommandOpen(false);
+    setCommandQuery("");
+  };
+
+  React.useLayoutEffect(() => {
+    if (commandOpen) return;
+    const target = focusAfterCloseRef.current;
+    focusAfterCloseRef.current = null;
+    if (target?.isConnected && !target.closest("[inert]") && target.getClientRects().length) {
+      target.focus({ preventScroll: true });
+    } else if (target) {
+      document.getElementById("main-content")?.focus({ preventScroll: true });
+    }
+  }, [commandOpen]);
+
+  const shouldIgnoreBackdropClick = React.useCallback(() => (
+    performance.now() - commandOpenedAtRef.current < 220
   ), []);
 
-  const commands = React.useMemo<AppCommand[]>(() => {
+  const filteredCommands = React.useMemo<AppCommand[]>(() => {
+    if (!commandOpen) return [];
     const toolCommands = visibleTools.map((tool) => ({
-      id: `tool:${tool.id}`,
-      group: t.commandGroupTools,
-      label: getToolTitle(tool, lang),
-      hint: t[tool.desc],
-      meta: t[tool.category],
-      keywords: `${tool.id} ${copy.zh[tool.name]} ${copy.en[tool.name]} ${copy.zh[tool.desc]} ${copy.en[tool.desc]} ${toolTitleOverrides[tool.id]?.zh ?? ""} ${toolTitleOverrides[tool.id]?.en ?? ""}`,
-      run: () => setActiveTool(tool.id)
+      score: toolSearchScore(tool, commandQuery),
+      command: {
+        id: `tool:${tool.id}`,
+        group: t.commandGroupTools,
+        label: getToolTitle(tool, lang, t),
+        hint: t[tool.desc],
+        run: () => setActiveTool(tool.id)
+      }
     }));
-    const actionCommands: AppCommand[] = [
+    const actionCommands: Array<AppCommand & { keywords: string }> = [
       {
         id: "action:settings",
         group: t.commandGroupActions,
         label: t.openSettings,
         hint: t.settings,
-        meta: t.commandGroupActions,
         keywords: "settings preference 设置 主题",
         run: () => openSettingsPanel()
       },
@@ -105,7 +127,6 @@ export function useCommandPalette({
         group: t.commandGroupActions,
         label: t.openReport,
         hint: `${caseNotesCount} ${t.reportItems}`,
-        meta: t.commandGroupActions,
         keywords: "report notes evidence case report 报告 笔记 案件",
         run: () => setReporterOpen(true)
       },
@@ -114,7 +135,6 @@ export function useCommandPalette({
         group: t.commandGroupActions,
         label: t.toggleSidebarCommand,
         hint: sidebarCollapsed ? t.expandSidebar : t.collapseSidebar,
-        meta: "Ctrl/⌘ B",
         keywords: "sidebar collapse expand navigation nav 侧栏 折叠 展开",
         run: () => setSidebarCollapsed(!sidebarCollapsed)
       },
@@ -123,36 +143,32 @@ export function useCommandPalette({
         group: t.commandGroupActions,
         label: t.toggleDetailsCommand,
         hint: detailsToggleLabel,
-        meta: "Ctrl/⌘ .",
         keywords: "details compact advanced detailed 精简 详细",
         run: () => {
           if (activeTool !== "home") setDetailsExpanded(!detailsExpanded);
         }
       },
       {
+        id: "action:favorite",
+        group: t.commandGroupActions,
+        label: activeIsFavorite ? t.removeFavorite : t.addFavorite,
+        hint: t.favoriteTools,
+        keywords: "favorite favorites pin unpin 收藏 固定",
+        run: () => onToggleFavorite(activeTool)
+      },
+      {
         id: "action:clear",
         group: t.commandGroupActions,
         label: t.clearWorkspace,
-        hint: t.localCache,
-        meta: lang === "zh" ? "浏览器存储" : "Browser storage",
+        hint: t.clearLocalCache,
         keywords: "clear reset cache localStorage indexedDB 清空 缓存 本地工作区",
-        run: () => {
-          void clearForensicsStorage().then(() => {
-            // Reload so mounted tools cannot write their in-memory state back after the clear.
-            writeRoute("home", { replace: true });
-            window.location.reload();
-          }).catch(() => {
-            setCacheClearError(true);
-            openSettingsPanel();
-          });
-        }
+        run: () => openSettingsPanel("storage")
       },
       {
         id: "theme:dark",
         group: t.commandGroupActions,
         label: t.themeDarkCommand,
         hint: t.themeMode,
-        meta: t.themeMode,
         keywords: "theme dark 黑暗",
         run: () => setThemeMode("dark")
       },
@@ -161,7 +177,6 @@ export function useCommandPalette({
         group: t.commandGroupActions,
         label: t.themeLightCommand,
         hint: t.themeMode,
-        meta: t.themeMode,
         keywords: "theme light 明亮",
         run: () => setThemeMode("light")
       },
@@ -170,27 +185,35 @@ export function useCommandPalette({
         group: t.commandGroupActions,
         label: t.themeAutoCommand,
         hint: t.themeMode,
-        meta: t.themeMode,
         keywords: "theme auto system follow 系统 自动",
         run: () => setThemeMode("auto")
       },
     ];
-    return [...actionCommands, ...toolCommands];
-  }, [activeTool, caseNotesCount, detailsExpanded, detailsToggleLabel, lang, openSettingsPanel, sidebarCollapsed, t]);
-
-  const filteredCommands = React.useMemo(() => {
-    const value = commandQuery.trim().toLowerCase();
-    if (!value) return commands;
-    return commands.filter((command) => [command.label, command.hint, command.keywords].join(" ").toLowerCase().includes(value));
-  }, [commandQuery, commands]);
+    return [...toolCommands, ...actionCommands
+      .filter((command) => activeTool !== "home" || !["action:details", "action:favorite"].includes(command.id))
+      .map((command) => ({
+        command,
+        score: searchScore(commandQuery, {
+          names: [command.label],
+          keywords: command.keywords.split(" "),
+          descriptions: [command.hint],
+        }),
+      }))]
+      .filter(({ score }) => score >= 0)
+      .sort((a, b) => b.score - a.score)
+      .map(({ command }) => command);
+  }, [activeIsFavorite, activeTool, caseNotesCount, commandOpen, commandQuery, detailsExpanded, detailsToggleLabel, lang, onToggleFavorite, openSettingsPanel, setActiveTool, setDetailsExpanded, setReporterOpen, setSidebarCollapsed, setThemeMode, sidebarCollapsed, t]);
 
   React.useEffect(() => {
     const handleKeydown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        if (!enabled) return;
         event.preventDefault();
         openCommandPalette();
         return;
       }
+      if (commandOpen) return;
       const target = event.target as HTMLElement | null;
       const isEditableTarget = Boolean(target?.closest("input, textarea, select, [contenteditable='true']"));
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "b" && !isEditableTarget) {
@@ -203,24 +226,28 @@ export function useCommandPalette({
         setDetailsExpanded((value) => !value);
         return;
       }
-      if (event.key === "Escape" && commandOpen) {
-        setCommandOpen(false);
-        return;
-      }
       if (event.key === "Escape" && settingsOpen) {
         setSettingsOpen(false);
       }
     };
     window.addEventListener("keydown", handleKeydown);
     return () => window.removeEventListener("keydown", handleKeydown);
-  }, [activeTool, commandOpen, openCommandPalette, settingsOpen]);
+  }, [activeTool, commandOpen, enabled, openCommandPalette, setDetailsExpanded, setSettingsOpen, setSidebarCollapsed, settingsOpen]);
+
+  const runCommand = (command: AppCommand) => {
+    command.run();
+    if (command.id.startsWith("tool:")) closeCommandPalette(document.getElementById("main-content"));
+    else closeCommandPalette();
+  };
 
   return {
     commandOpen,
-    setCommandOpen,
+    closeCommandPalette,
+    runCommand,
     commandQuery,
     setCommandQuery,
     openSettingsPanel,
+    settingsStartPage,
     openCommandPalette,
     shouldIgnoreBackdropClick,
     filteredCommands,

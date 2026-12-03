@@ -45,15 +45,18 @@ describe("buildMemoryEnvelope", () => {
     expect(envelope.summary.metrics.some((metric) => metric.label === "PE headers" && metric.value === "0")).toBe(true);
   });
 
-  it("flags discovered PE headers and maps them to artifacts", () => {
+  it("reports signature candidates and uses the actual PE signature and COFF header byte range", () => {
     const envelope = buildMemoryEnvelope(makeTriage({
       peHits: [
         { offset: 4096, peOffset: 4096, machine: "x64", sections: 5 },
         { offset: 8192, peOffset: 8192, machine: "x86", sections: 3 }
       ]
     }));
-    expect(envelope.findings.some((finding) => finding.title === "PE headers discovered")).toBe(true);
-    expect(envelope.artifacts.filter((artifact) => artifact.kind === "pe-header")).toHaveLength(2);
+    expect(envelope.findings.find((finding) => finding.title === "PE headers discovered")).toMatchObject({ level: "info" });
+    expect(envelope.artifacts).toMatchObject([
+      { kind: "pe-header", offset: 8192, size: 24 },
+      { kind: "pe-header", offset: 16384, size: 24 },
+    ]);
     expect(envelope.data.peHitCount).toBe(2);
   });
 

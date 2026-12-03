@@ -22,7 +22,7 @@
 import { appVersion } from "../../config/app";
 import type { CaseEvidenceFile } from "../../models";
 import type { AnalysisArtifact, AnalysisEnvelope, AnalysisFinding, AnalysisLimitation } from "../analysis/result";
-import type { MemoryTriage } from "./analyzer";
+import { memoryWarningLevel, PE_SIGNATURE_AND_COFF_BYTES, type MemoryTriage } from "./analyzer";
 
 export type MemoryEnvelopeMeta = {
   startedAt?: string;
@@ -47,13 +47,13 @@ export function buildMemoryEnvelope(analysis: MemoryTriage, meta: MemoryEnvelope
 
   const findings: AnalysisFinding[] = [];
   for (const warning of analysis.warnings) {
-    findings.push({ level: "info", title: "Memory triage note", detail: warning, category: "memory-scope", confidence: "high" });
+    findings.push({ level: memoryWarningLevel(warning), title: "Memory triage note", detail: warning, category: "memory-scope", confidence: "high" });
   }
   if (peHits.length > 0) {
     findings.push({
-      level: "warn",
+      level: "info",
       title: "PE headers discovered",
-      detail: `${peHits.length} PE image header(s) located in the dump${machines.length ? ` (architectures: ${machines.join(", ")})` : ""}; candidate injected/DLL material for follow-up extraction.`,
+      detail: `PE header candidates located in the dump (${peHits.length})${machines.length ? ` across ${machines.join(", ")}` : ""}.`,
       category: "memory-pe",
       confidence: "medium"
     });
@@ -70,10 +70,10 @@ export function buildMemoryEnvelope(analysis: MemoryTriage, meta: MemoryEnvelope
 
   const artifacts: AnalysisArtifact[] = peHits.slice(0, PE_HIT_CAP).map((hit, index) => ({
     id: `pe-${index}`,
-    label: `PE header @ 0x${hit.offset.toString(16).toUpperCase()} (${hit.machine})`,
+    label: `PE signature @ 0x${(hit.offset + hit.peOffset).toString(16).toUpperCase()} (${hit.machine})`,
     kind: "pe-header",
-    offset: hit.offset,
-    size: hit.peOffset,
+    offset: hit.offset + hit.peOffset,
+    size: PE_SIGNATURE_AND_COFF_BYTES,
     confidence: "medium"
   }));
 
@@ -108,6 +108,7 @@ export function buildMemoryEnvelope(analysis: MemoryTriage, meta: MemoryEnvelope
     indicators: [],
     artifacts,
     timeline: [],
+    coverage: { status: "structural" },
     limitations,
     data: {
       format: analysis.format,

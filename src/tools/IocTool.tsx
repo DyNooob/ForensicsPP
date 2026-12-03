@@ -116,7 +116,7 @@ export function IocTool({ t, active = true }: { t: (typeof copy)["zh"]; active?:
   }, [analysis.records, filter, typeFilter]);
   const pageCount = Math.max(1, Math.ceil(filteredRecords.length / PAGE_SIZE));
   const visibleRecords = filteredRecords.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
-  const selected = selectedId ? analysis.records.find((record) => record.id === selectedId) ?? null : null;
+  const selected = selectedId ? visibleRecords.find((record) => record.id === selectedId) ?? null : null;
   const totalSightings = analysis.records.reduce((sum, record) => sum + record.count, 0);
 
   React.useEffect(() => {
@@ -323,6 +323,7 @@ export function IocTool({ t, active = true }: { t: (typeof copy)["zh"]; active?:
           <div className="ioc-simple-toolbar">
             <div className="ioc-simple-filters">
               <input className="text-input" aria-label={t.iocFilter} value={filter} onChange={(event) => setFilter(event.target.value)} placeholder={t.iocFilter} />
+              <span role="status">{filteredRecords.length.toLocaleString()} / {analysis.records.length.toLocaleString()}</span>
               <ASelect aria-label={t.ioc_type} value={typeFilter} onChange={(value) => setTypeFilter(String(value))} options={[{ value: "", label: t.regexTypeAll }, ...types.map((type) => ({ value: type, label: type }))]} />
             </div>
             <div className="button-row compact-buttons">

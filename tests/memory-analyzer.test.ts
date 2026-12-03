@@ -20,10 +20,46 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { MemoryEvidenceReader } from "../src/core/evidence/reader";
-import { analyzeMemoryTriage } from "../src/features/memory/analyzer";
+import { MemoryEvidenceReader, type EvidenceReadOptions } from "../src/core/evidence/reader";
+import { analyzeMemoryTriage, memoryWarningLevel } from "../src/features/memory/analyzer";
+
+function minidump(directoryRva: number, moduleRva: number, nameRva: number) {
+  const bytes = new Uint8Array(nameRva + 128);
+  const view = new DataView(bytes.buffer);
+  bytes.set([0x4d, 0x44, 0x4d, 0x50]);
+  view.setUint32(4, 0xa793, true);
+  view.setUint32(8, 1, true);
+  view.setUint32(12, directoryRva, true);
+  view.setUint32(directoryRva, 4, true);
+  view.setUint32(directoryRva + 4, 112, true);
+  view.setUint32(directoryRva + 8, moduleRva, true);
+  view.setUint32(moduleRva, 1, true);
+  view.setBigUint64(moduleRva + 4, 0x140000000n, true);
+  view.setUint32(moduleRva + 12, 8192, true);
+  view.setUint32(moduleRva + 24, nameRva, true);
+  const name = "C:\\Evidence\\分析模块.dll";
+  view.setUint32(nameRva, name.length * 2, true);
+  for (let index = 0; index < name.length; index++) view.setUint16(nameRva + 4 + index * 2, name.charCodeAt(index), true);
+  return { bytes, view, name };
+}
+
+class CountingReader extends MemoryEvidenceReader {
+  readonly reads: Array<{ offset: number; length: number }> = [];
+
+  override async read(offset: number, length: number, options?: EvidenceReadOptions) {
+    this.reads.push({ offset, length });
+    return super.read(offset, length, options);
+  }
+}
 
 describe("memory triage", () => {
+  it("reports an incomplete Minidump header without discarding the format and size", async () => {
+    const bytes = new TextEncoder().encode("MDMP");
+    const result = await analyzeMemoryTriage(new MemoryEvidenceReader(bytes), "short.dmp");
+    expect(result).toMatchObject({ format: "Windows Minidump", size: 4, modules: [], peHits: [] });
+    expect(result.warnings).toContain("Minidump header is incomplete. Expected at least 32 bytes.");
+  });
+
   it("finds a bounded PE header in a raw memory image", async () => {
     const bytes = new Uint8Array(4096);
     const offset = 100;
@@ -36,5 +72,52 @@ describe("memory triage", () => {
     const result = await analyzeMemoryTriage(new MemoryEvidenceReader(bytes), "memory.raw");
     expect(result.format).toContain("Raw memory");
     expect(result.peHits).toContainEqual(expect.objectContaining({ offset, machine: "x64", sections: 3 }));
+  });
+
+  it("reads the stream directory, module list and its UTF-16 name beyond the first scan window", async () => {
+    const directoryRva = 10 * 1024 * 1024;
+    const moduleRva = directoryRva + 4096;
+    const nameRva = 11 * 1024 * 1024;
+    const dump = minidump(directoryRva, moduleRva, nameRva);
+    const reader = new CountingReader(dump.bytes);
+    const result = await analyzeMemoryTriage(reader, "remote-module.dmp");
+    expect(result.modules).toEqual([{ base: "0x140000000", size: 8192, timestamp: "--", name: dump.name }]);
+    expect(result.rows).toContainEqual(["Streams read", "1"]);
+    expect(result.rows).toContainEqual(["Declared modules", "1"]);
+    expect(result.warnings.filter((warning) => memoryWarningLevel(warning) === "warn")).toEqual([]);
+    expect(reader.reads).toEqual(expect.arrayContaining([
+      { offset: 0, length: 32 },
+      { offset: directoryRva, length: 12 },
+      { offset: moduleRva + 4, length: 108 },
+      { offset: nameRva + 4, length: dump.name.length * 2 },
+    ]));
+  });
+
+  it("preserves complete modules and reports an overdeclared module count without reading past its stream", async () => {
+    const dump = minidump(32, 128, 512);
+    dump.view.setUint32(128, 2, true);
+    const reader = new CountingReader(dump.bytes);
+    const result = await analyzeMemoryTriage(reader, "truncated-modules.dmp");
+    expect(result.modules.map((module) => module.name)).toEqual([dump.name]);
+    expect(result.rows).toContainEqual(["Declared modules", "2"]);
+    expect(result.warnings).toContain("The Minidump module list is truncated within its declared range.");
+    expect(reader.reads.filter(({ offset }) => offset > 128 && offset < 512)).toEqual([{ offset: 132, length: 108 }]);
+  });
+
+  it("warns on an unreadable directory instead of treating header bytes as stream entries", async () => {
+    const dump = minidump(32, 128, 512);
+    dump.view.setUint32(12, 4, true);
+    const result = await analyzeMemoryTriage(new MemoryEvidenceReader(dump.bytes), "invalid-directory.dmp");
+    expect(result.rows).toContainEqual(["Streams read", "0"]);
+    expect(result.modules).toEqual([]);
+    expect(result.warnings).toContain("The Minidump stream directory is truncated or outside the file.");
+  });
+
+  it("reports a malformed UTF-16 length while keeping independent module fields", async () => {
+    const dump = minidump(32, 128, 512);
+    dump.view.setUint32(512, 7, true);
+    const result = await analyzeMemoryTriage(new MemoryEvidenceReader(dump.bytes), "invalid-name.dmp");
+    expect(result.modules[0]).toMatchObject({ name: "--", base: "0x140000000", size: 8192 });
+    expect(result.warnings).toContain("Minidump module names unavailable for 1 record within the file or preview limits.");
   });
 });

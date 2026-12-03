@@ -24,11 +24,13 @@
 // Verifies that the single-file build still opens tools via legacy hash
 // routes (#evtx, #sqlite, ...) with no dependency on a server rewrite.
 import { launchSmokeBrowser, prepareSmokePage } from "./browser-smoke.mjs";
+import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { SLUG_TO_TOOL } from "../src/seo/toolRoutes.mjs";
 const distHtml = resolve(process.env.OFFLINE_ROOT || "dist", "index.html");
 const FILE_URL = pathToFileURL(distHtml).href;
+const cyberChef = JSON.parse(await readFile(new URL("../src/config/cyberchef.json", import.meta.url), "utf8"));
 
 const browser = await launchSmokeBrowser();
 const page = await prepareSmokePage(browser);
@@ -67,7 +69,7 @@ await page.goto(FILE_URL + "#cyberchef", { waitUntil: "networkidle0" });
 await page.waitForSelector(".cyberchef-stage iframe.is-loaded", { timeout: 30000 });
 const chefFrame = await (await page.$(".cyberchef-stage iframe")).contentFrame();
 check(await chefFrame.title() === "CyberChef", "file:// embeds the bundled CyberChef document");
-check(chefFrame.url().endsWith("/cyberchef/CyberChef_v11.5.0.html"), "file:// CyberChef resolves beside the app entry");
+check(chefFrame.url() === new URL(cyberChef.entry, FILE_URL).href, "file:// CyberChef resolves beside the app entry");
 
 // Exercise real Blob workers and embedded WASM directly under file://.
 try {

@@ -24,6 +24,7 @@ import React from "react";
 import { statusPresentation } from "../core/analysisPresentation";
 import { localizeRowLabel } from "../i18nRowLabels";
 import { Button, Checkbox, Input, InputNumber, Progress, Select } from "antd";
+import { CopyOutlined } from "@ant-design/icons";
 import type { ButtonProps, CheckboxProps, InputNumberProps, InputProps, SelectProps } from "antd";
 
 export type AButtonProps = Omit<ButtonProps, "type" | "variant"> & {
@@ -57,13 +58,13 @@ export function ASegmentedGroup({
   children,
   ...props
 }: React.HTMLAttributes<HTMLDivElement> & { value?: string; selects?: string }) {
-  const { selects, role, ...rest } = props;
+  const { selects: _selects, role, ...rest } = props;
   return (
     <SegmentedContext.Provider value={{ value }}>
       <div
         {...rest}
         className={["app-segmented", className].filter(Boolean).join(" ")}
-        role={role ?? (selects === "single" ? "radiogroup" : "group")}
+        role={role ?? "group"}
       >
         {children}
       </div>
@@ -99,7 +100,7 @@ export function ATextField({
   onInput,
   ...props
 }: InputProps & { clearable?: boolean; label?: string; variant?: string }) {
-  return <Input {...props} allowClear={clearable} onInput={onInput} />;
+  return <Input {...props} allowClear={clearable ?? props.allowClear} onInput={onInput} />;
 }
 
 export function APasswordField(props: InputProps) {
@@ -139,12 +140,14 @@ export function AListItem({
   children,
   onClick,
   title,
-  "aria-current": ariaCurrent
+  "aria-current": ariaCurrent,
+  "data-tool-nav-id": toolId
 }: React.HTMLAttributes<HTMLButtonElement> & {
   active?: boolean;
   rounded?: boolean;
   description?: React.ReactNode;
   "description-line"?: number;
+  "data-tool-nav-id"?: string;
 }) {
   return (
     <button
@@ -152,6 +155,7 @@ export function AListItem({
       type="button"
       title={title}
       aria-current={ariaCurrent}
+      data-tool-nav-id={toolId}
       onClick={onClick}
     >
       <span>{children}</span>
@@ -231,27 +235,36 @@ export function ToolPanelHeader({
 
 export function ToolFactGrid({
   items,
-  className
+  className,
+  copyLabel = "Copy"
 }: {
   items: Array<{ label: string; value: React.ReactNode; copyValue?: string; detail?: React.ReactNode; disabled?: boolean }>;
   className?: string;
+  copyLabel?: string;
 }) {
   return (
     <div className={["tool-fact-grid", className].filter(Boolean).join(" ")}>
       {items.map((item) => {
-        const disabled = item.disabled ?? item.copyValue === "--";
-        return (
+        const copyable = !item.disabled && Boolean(item.copyValue && item.copyValue !== "--");
+        const content = <>
+          <span>{item.label}</span>
+          <strong>{item.value}</strong>
+          {item.detail && <em>{item.detail}</em>}
+        </>;
+        return copyable ? (
           <button
             className="result-copy-card"
             type="button"
             key={item.label}
-            disabled={disabled}
-            onClick={() => item.copyValue && item.copyValue !== "--" && void copyText(item.copyValue)}
+            aria-label={`${copyLabel} ${item.label}`}
+            title={`${copyLabel} ${item.label}`}
+            onClick={() => void copyText(item.copyValue!)}
           >
-            <span>{item.label}</span>
-            <strong>{item.value}</strong>
-            {item.detail && <em>{item.detail}</em>}
+            {content}
+            <CopyOutlined className="result-copy-icon" aria-hidden="true" />
           </button>
+        ) : (
+          <div className="result-copy-card result-fact-card" key={item.label}>{content}</div>
         );
       })}
     </div>
@@ -287,11 +300,40 @@ export function InfoTable({ rows }: { rows: Array<[string, string]> }) {
         {rows.map(([label, value], index) => {
           const presentation = statusPresentation(label, value);
           return <tr key={`${label}-${index}`} data-severity={presentation.level}>
-            <th>{localizeRowLabel(label)}</th>
+            <th scope="row">{localizeRowLabel(label)}</th>
             <td>{presentation.value}</td>
           </tr>;
         })}
       </tbody>
     </table>
+  );
+}
+
+export function ResponsiveDataTable({ headings, rows, className, label, pagination }: {
+  headings: string[];
+  rows: Array<{ key: React.Key; cells: React.ReactNode[] }>;
+  className?: string;
+  label?: string;
+  pagination?: { first: number; total: number };
+}) {
+  return (
+    <div className="table-scroll compact-scroll">
+      <table className={["data-table", "responsive-data-table", className].filter(Boolean).join(" ")} role="table"
+        aria-label={label} aria-rowcount={pagination && pagination.total + 1}>
+        <thead role="rowgroup"><tr role="row" aria-rowindex={pagination && 1}>{headings.map((heading) => <th key={heading} scope="col" role="columnheader">{heading}</th>)}</tr></thead>
+        <tbody role="rowgroup">
+          {rows.map(({ key, cells }, rowIndex) => (
+            <tr key={key} role="row" aria-rowindex={pagination && pagination.first + rowIndex + 2}>
+              {cells.map((cell, index) => (
+                <td key={headings[index]} role="cell">
+                  <span className="responsive-data-label" aria-hidden="true">{headings[index]}</span>
+                  <div>{cell}</div>
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }

@@ -19,7 +19,7 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { readHomeToolDraft, saveHomeToolDraft, consumeHomeToolDraft, clearHomeToolDrafts } from "../src/app/useHomeToolDraft";
 
 afterEach(clearHomeToolDrafts);
@@ -58,5 +58,29 @@ describe("transient handoff safety", () => {
     expect(latest.input).toBe("new token");
     consumeHomeToolDraft("jwt", latest.serialized);
     expect(readHomeToolDraft("jwt")).toBeNull();
+  });
+
+  it("removes superseded drafts and clears legacy drafts without clearing other session data", () => {
+    const values = new Map([
+      ["forensicspp:home-draft:json", "old JSON"],
+      ["forensicspp:home-draft:codec", "old codec draft"],
+      ["another-feature", "keep"],
+    ]);
+    vi.stubGlobal("sessionStorage", {
+      get length() { return values.size; },
+      key: (index: number) => [...values.keys()][index] ?? null,
+      getItem: (key: string) => values.get(key) ?? null,
+      removeItem: (key: string) => { values.delete(key); },
+    });
+    try {
+      saveHomeToolDraft("json", "new JSON");
+      consumeHomeToolDraft("json", readHomeToolDraft("json")!.serialized);
+      expect(readHomeToolDraft("json")).toBeNull();
+      clearHomeToolDrafts();
+      expect(readHomeToolDraft("codec")).toBeNull();
+      expect([...values]).toEqual([["another-feature", "keep"]]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

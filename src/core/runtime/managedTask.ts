@@ -42,7 +42,8 @@ export function createManagedTask(): ManagedTask {
 
   const register = (): AbortController => {
     const controller = new AbortController();
-    controllers.add(controller);
+    if (disposed) controller.abort();
+    else controllers.add(controller);
     return controller;
   };
 
@@ -51,14 +52,9 @@ export function createManagedTask(): ManagedTask {
   };
 
   const abortAll = (): void => {
-    for (const controller of controllers) {
-      try {
-        controller.abort();
-      } catch {
-        // Aborting is best-effort; ignore controllers already settled.
-      }
-    }
+    const pending = [...controllers];
     controllers.clear();
+    for (const controller of pending) controller.abort();
   };
 
   const dispose = (): void => {

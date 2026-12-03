@@ -27,7 +27,7 @@ import { prepareLookupData } from "./prepare-lookup-data.mjs";
 export const offlineCsp = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' data: blob:; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'";
 
 export async function prepareOfflineDistribution(root, projectRoot) {
-  await prepareLookupData(root, { allowDownload: false });
+  await prepareLookupData(root, { allowDownload: false, format: "script" });
   await cp(join(projectRoot, "packaging/portable/OFFLINE-README.txt"), join(root, "OFFLINE-README.txt"));
   await cp(join(projectRoot, "LICENSE"), join(root, "LICENSE.txt"));
   await mkdir(join(root, "licenses"), { recursive: true });
@@ -86,7 +86,7 @@ export async function prepareOfflineDistribution(root, projectRoot) {
   const packs = JSON.parse(await readFile(join(root, "lookup/SOURCES.json"), "utf8"));
   await writeFile(join(root, "OFFLINE_MANIFEST.json"), JSON.stringify({
     version: lock.version, distribution: "offline", launch: "file", requiresLocalServer: false, externalRuntimeResources: false, contentSecurityPolicy: offlineCsp,
-    lookup: Object.values(packs).map((pack) => ({ path: pack.path, sha256: pack.sha256, bytes: pack.bytes })),
+    lookup: Object.values(packs).map((pack) => ({ path: pack.path, portablePath: pack.portablePath, sha256: pack.sha256, bytes: pack.bytes })),
     heicSourcesSha256: createHash("sha256").update(await readFile(join(root, "sources/heic-sources.tar.gz"))).digest("hex")
   }, null, 2));
 }

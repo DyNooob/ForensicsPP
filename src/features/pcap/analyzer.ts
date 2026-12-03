@@ -33,16 +33,31 @@ import type {
   PcapPortStat,
   PcapSummary,
   PcapTcpStream,
-  PcapTcpStreamSegment,
   PcapTimelineBucket,
   PcapTimelineEvent
 } from "../../models";
-import { fileSignatureForBytes, hexPreview, previewText } from "../../utils/binary";
+import { hexPreview, previewText } from "../../utils/binary";
 import { formatBytes, limitReportText } from "../../utils/files";
-import { isPrivateHost } from "../../utils/forensics";
+import {
+  PCAPNG_SECTION_HEADER, isPcapngFrameBlock, pcapngMinimumBlockLength, pcapngTicksPerMs, readClassicLinkType,
+  readPcapngFrameHeader, readPcapngInterfaceHeader, type PcapngInterface,
+} from "./captureFormat";
 import { parseTlsFromTcpStreams } from "./tls";
+import { parseDnsMessage, parseTcpDns } from "./dns";
+export { dnsTypeName, parseDnsNameFromPayload } from "./dns";
+import { inspectHttpPrefix, parseHttpFromTcpStreams } from "./http";
+import { reassembleTcpDirection, type TcpDirectionCapture } from "./tcpSegments";
+import { readArpLayout, readFrameIp, readFrameIpAddresses, readFrameLink, readFrameTransport } from "./frameLayout";
+import { isPublicPcapHost, networkEndpoint, parseNetworkEndpoint, pcapEndpointIdentity, PCAP_PUBLIC_ENDPOINT } from "./endpoint";
+import { summarizePcapServices, type ServiceEvidence } from "./serviceStats";
+import { annotatePcapPacketApplications, pcapPacketApplications, pcapPacketTransport } from "./packetProtocols";
+export { networkEndpoint } from "./endpoint";
 
-export function parsePcap(bytes: Uint8Array, name: string, size: number, sha256: string): PcapInfo {
+export const MAX_PCAP_PACKETS = 20_000;
+
+const EMPTY_PACKET_PAYLOAD = new Uint8Array(0);
+
+export function parsePcap(bytes: Uint8Array, name: string, size: number, sha256: string, retainPacketBytes = true): PcapInfo {
   const signature = hexPreview(bytes, 8);
   const first4 = hexPreview(bytes, 4);
   const pcapMagic = {
@@ -65,6 +80,7 @@ export function parsePcap(bytes: Uint8Array, name: string, size: number, sha256:
       linkType: null,
       sha256,
       summary: null,
+      packetLimitReached: false,
       packets: [],
       conversations: [],
       tcpStreams: [],
@@ -86,34 +102,50 @@ export function parsePcap(bytes: Uint8Array, name: string, size: number, sha256:
   const parsed = pcapMagic.format === "PCAPNG"
     ? parsePcapngPackets(bytes)
     : parseClassicPcapPackets(bytes, pcapMagic.littleEndian, pcapMagic.format.includes("nanosecond"));
-  const summary = summarizeParsedPackets(parsed.packets);
   const tcpStreams = buildPcapTcpStreams(parsed.packets);
+  const tcpDns = parseTcpDns(tcpStreams);
+  for (const item of tcpDns) {
+    const packet = parsed.packets[item.packetNo - 1];
+    if (packet.protocol === "TCP" || packet.protocol === "TCPv6") {
+      packet.protocol = "DNS";
+      packet.info = item.name === "--" ? item.responseCode ?? "DNS" : `${item.type} ${item.name}`;
+    }
+  }
+  const dnsItems = tcpDns.length
+    ? [...parsed.dnsItems, ...tcpDns].sort((a, b) => a.packetNo - b.packetNo)
+    : parsed.dnsItems;
   const tlsItems = parseTlsFromTcpStreams(tcpStreams);
-  const conversations = buildPcapConversations(parsed.packets);
   const streamHttp = parseHttpFromTcpStreams(tcpStreams);
   const streamPacketNumbers = new Set(streamHttp.items.map((item) => item.packetNo));
   const httpItems = [...streamHttp.items, ...parsed.httpItems.filter((item) => !streamPacketNumbers.has(item.packetNo))]
     .sort((left, right) => left.packetNo - right.packetNo);
+  const applicationEvidence = { dnsItems, httpItems, tlsItems };
+  parsed.packets = annotatePcapPacketApplications(parsed.packets, applicationEvidence);
+  const conversations = buildPcapConversations(parsed.packets, applicationEvidence);
+  const summary = summarizeParsedPackets(parsed.packets, applicationEvidence);
   const endpoints = buildPcapEndpointStats(parsed.packets);
   const portStats = buildPcapPortStats(parsed.packets);
-  const packetsByNumber = new Map(parsed.packets.map((packet) => [packet.no, packet]));
-  const packetFiles = parsed.httpItems
-    .map((item) => {
-      const packet = packetsByNumber.get(item.packetNo);
-      return packet ? buildPcapExtractedFile(item, packet.payloadBytes) : null;
-    })
-    .filter(Boolean) as PcapExtractedFile[];
-  const streamFilePackets = new Set(streamHttp.files.map((item) => item.packetNo));
-  const extractedFiles = [...streamHttp.files, ...packetFiles.filter((item) => !streamFilePackets.has(item.packetNo))];
+  const extractedFiles = streamHttp.files;
   parsed.packets.forEach((packet) => {
-    if (packet.payloadBytes.length > 2048) packet.payloadBytes = packet.payloadBytes.slice(0, 2048);
+    if (!retainPacketBytes) packet.payloadBytes = EMPTY_PACKET_PAYLOAD;
+    else if (packet.payloadBytes.length > 2048) packet.payloadBytes = packet.payloadBytes.slice(0, 2048);
   });
   const iocs: PcapInfo["iocs"] = [];
   const findings: PcapInfo["findings"] = [];
+  if (parsed.packetLimitReached) findings.push({
+    level: "warn",
+    title: "Packet analysis limit reached",
+    detail: `Analysis stopped at ${MAX_PCAP_PACKETS.toLocaleString("en-US")} packets with unread capture data remaining. Results may omit later packets.`
+  });
+  if (parsed.captureStopReason === "invalid-record") findings.push({
+    level: "warn",
+    title: "Capture data is incomplete",
+    detail: `Parsing stopped at offset 0x${parsed.captureBytesParsed.toString(16).toUpperCase()} because a record or block was incomplete or invalid.`
+  });
   const evidenceMatrix: PcapInfo["evidenceMatrix"] = [];
   const briefing = "";
   const timeline = buildPcapTimeline(parsed.packets);
-  const events = buildPcapTimelineEvents(parsed.packets, conversations, httpItems, parsed.dnsItems, extractedFiles, iocs, findings, timeline);
+  const events = buildPcapTimelineEvents(parsed.packets, conversations, httpItems, dnsItems, extractedFiles, iocs, findings, timeline);
 
   if (pcapMagic.format === "PCAPNG") {
     return {
@@ -127,13 +159,16 @@ export function parsePcap(bytes: Uint8Array, name: string, size: number, sha256:
       linkType: parsed.linkType,
       sha256,
       summary,
+      packetLimitReached: parsed.packetLimitReached,
+      captureBytesParsed: parsed.captureBytesParsed,
+      captureStopReason: parsed.captureStopReason,
       packets: parsed.packets,
       conversations,
       tcpStreams,
       endpoints,
       portStats,
       httpItems,
-      dnsItems: parsed.dnsItems,
+      dnsItems,
       tlsItems,
       extractedFiles,
       iocs,
@@ -155,16 +190,19 @@ export function parsePcap(bytes: Uint8Array, name: string, size: number, sha256:
     endian: little ? "little-endian" : "big-endian",
     version: `${view.getUint16(4, little)}.${view.getUint16(6, little)}`,
     snaplen: view.getUint32(16, little),
-    linkType: view.getUint32(20, little),
+    linkType: parsed.linkType,
     sha256,
     summary,
+    packetLimitReached: parsed.packetLimitReached,
+    captureBytesParsed: parsed.captureBytesParsed,
+    captureStopReason: parsed.captureStopReason,
     packets: parsed.packets,
     conversations,
     tcpStreams,
     endpoints,
     portStats,
     httpItems,
-    dnsItems: parsed.dnsItems,
+    dnsItems,
     tlsItems,
     extractedFiles,
     iocs,
@@ -174,17 +212,6 @@ export function parsePcap(bytes: Uint8Array, name: string, size: number, sha256:
     briefing,
     findings
   };
-}
-
-export function ipFromBytes(bytes: Uint8Array, offset: number) {
-  if (offset + 4 > bytes.length) return "";
-  return `${bytes[offset]}.${bytes[offset + 1]}.${bytes[offset + 2]}.${bytes[offset + 3]}`;
-}
-
-export function ipv6FromBytes(bytes: Uint8Array, offset: number) {
-  if (offset + 16 > bytes.length) return "";
-  const parts = Array.from({ length: 8 }, (_, index) => ((bytes[offset + index * 2] << 8) | bytes[offset + index * 2 + 1]).toString(16));
-  return parts.join(":").replace(/(?:^|:)0(?::0)+(?::|$)/, "::");
 }
 
 export function tcpFlags(byte: number) {
@@ -200,306 +227,102 @@ export function tcpFlags(byte: number) {
   ].filter(Boolean).join(",");
 }
 
-export function parseDnsNameFromPayload(payload: Uint8Array, offset: number, depth = 0): { name: string; next: number } {
-  if (depth > 8) return { name: "", next: offset };
-  const labels: string[] = [];
-  let cursor = offset;
-  let next = offset;
-  while (cursor < payload.length) {
-    const length = payload[cursor];
-    if (length === 0) {
-      next = cursor + 1;
-      break;
-    }
-    if ((length & 0xc0) === 0xc0) {
-      const pointer = ((length & 0x3f) << 8) | payload[cursor + 1];
-      const pointed = parseDnsNameFromPayload(payload, pointer, depth + 1);
-      if (pointed.name) labels.push(pointed.name);
-      next = cursor + 2;
-      break;
-    }
-    const start = cursor + 1;
-    const end = start + length;
-    if (end > payload.length) break;
-    labels.push(new TextDecoder().decode(payload.slice(start, end)));
-    cursor = end;
-  }
-  return { name: labels.join("."), next };
-}
+type PcapTransportMetadata = Pick<PcapPacket, "transportProtocol" | "tcpSequence" | "tcpAcknowledgment" | "tcpFlags" | "tcpPayloadSequence" | "tcpPayloadLength" | "tcpFinSequence">;
 
-export function networkEndpoint(host: string, port: number | null) {
-  if (port == null) return host;
-  return host.includes(":") && !host.startsWith("[") ? `[${host}]:${port}` : `${host}:${port}`;
-}
-
-export function dnsTypeName(value: number) {
-  return ({ 1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 15: "MX", 16: "TXT", 28: "AAAA", 33: "SRV", 65: "HTTPS" } as Record<number, string>)[value] ?? String(value);
-}
-
-export function parseHttpPayload(payloadText: string) {
-  const firstLine = payloadText.split(/\r?\n/)[0] ?? "";
-  const request = firstLine.match(/^(GET|POST|HEAD|PUT|DELETE|PATCH|OPTIONS|CONNECT|TRACE)\s+(\S+)\s+HTTP\/\d(?:\.\d)?/i);
-  const response = firstLine.match(/^HTTP\/\d(?:\.\d)?\s+(\d{3})/i);
-  const header = (name: string) => payloadText.match(new RegExp(`\\n${name}:\\s*([^\\r\\n]+)`, "i"))?.[1]?.trim() ?? "--";
-  const headerEnd = payloadText.search(/\r?\n\r?\n/);
-  const bodyText = headerEnd >= 0 ? payloadText.slice(headerEnd).replace(/^\r?\n\r?\n/, "") : "";
-  const host = header("Host");
-  const method = request?.[1]?.toUpperCase() ?? (response ? "RESPONSE" : "--");
-  const path = request?.[2] ?? "--";
-  const userAgent = header("User-Agent");
-  const contentType = header("Content-Type");
-  const risk = [
-    host !== "--" ? "cleartext HTTP" : "",
-    /Authorization:\s*Basic\s+/i.test(payloadText) ? "Basic auth in cleartext" : "",
-    /Cookie:\s*[^;\r\n]*(session|token|auth|sid|jwt)/i.test(payloadText) ? "session cookie in cleartext" : "",
-    /password|passwd|pwd|token|secret|api[_-]?key/i.test(path) ? "sensitive parameter path" : "",
-    /(?:\.\.\/|%2e%2e%2f|%252e%252e)/i.test(path) ? "path traversal marker" : "",
-    /%25[0-9a-f]{2}/i.test(path) ? "double-encoded URL" : "",
-    /^(?:\d{1,3}\.){3}\d{1,3}$/.test(host) ? "IP host" : "",
-    /xn--/i.test(host) ? "punycode host" : "",
-    /application\/(?:octet-stream|x-msdownload|zip|pdf)|image\/|audio\/|video\//i.test(contentType) ? "download-like content" : "",
-    response && Number(response[1]) >= 400 ? `HTTP ${response[1]}` : ""
-  ].filter(Boolean);
-  return { firstLine, host, method, path, userAgent, contentType, bodyText, risk };
-}
-
-export function httpFilenameFromHeaders(payloadText: string, path: string, packetNo: number) {
-  const disposition = payloadText.match(/\nContent-Disposition:\s*[^\r\n]*filename\*?=(?:"([^"]+)"|([^;\r\n]+))/i);
-  const fromDisposition = disposition?.[1] ?? disposition?.[2];
-  if (fromDisposition) return decodeURIComponent(fromDisposition.trim().replace(/^UTF-8''/i, ""));
-  const cleanPath = path.split("?")[0].split("/").filter(Boolean).pop();
-  return cleanPath && /\.[a-z0-9]{1,8}$/i.test(cleanPath) ? cleanPath : `http-packet-${packetNo}.bin`;
-}
-
-export function buildPcapExtractedFile(item: PcapHttpItem, payloadBytes: Uint8Array): PcapExtractedFile | null {
-  const payloadText = new TextDecoder().decode(payloadBytes);
-  const headerEndMatch = payloadText.match(/\r?\n\r?\n/);
-  if (!headerEndMatch || headerEndMatch.index == null) return null;
-  const bodyStart = new TextEncoder().encode(payloadText.slice(0, headerEndMatch.index + headerEndMatch[0].length)).length;
-  const bodyBytes = payloadBytes.slice(bodyStart);
-  return buildPcapExtractedFileFromBody(item, bodyBytes, payloadText);
-}
-
-export function buildPcapExtractedFileFromBody(item: PcapHttpItem, bodyBytes: Uint8Array, headerText: string): PcapExtractedFile | null {
-  if (!bodyBytes.length || bodyBytes.length < 16) return null;
-  const signature = fileSignatureForBytes(bodyBytes)?.label ?? "Binary";
-  const looksLikeFile = signature !== "Binary" || /\nContent-Disposition:\s*attachment\b/i.test(headerText) || /application\/(?:octet-stream|x-msdownload|zip|pdf|json)|image\/|audio\/|video\//i.test(item.contentType) || /\.(?:zip|rar|7z|pdf|png|jpg|jpeg|gif|exe|dll|apk|jar|docx|xlsx|sqlite|db)$/i.test(item.path);
-  if (!looksLikeFile) return null;
-  return {
-    packetNo: item.packetNo,
-    timestamp: item.timestamp,
-    source: item.source,
-    destination: item.destination,
-    host: item.host,
-    path: item.path,
-    contentType: item.contentType,
-    filename: httpFilenameFromHeaders(headerText, item.path, item.packetNo),
-    size: bodyBytes.length,
-    sha256: "",
-    signature,
-    preview: previewText(bodyBytes, 2048),
-    risk: [
-      /executable|PE|EXE|DLL/i.test(signature) ? "executable payload" : "",
-      /application\/octet-stream|x-msdownload/i.test(item.contentType) ? "binary download" : "",
-      /\.(?:exe|dll|scr|ps1|vbs|js|hta|bat|cmd)$/i.test(item.path) ? "risky extension path" : ""
-    ].filter(Boolean),
-    bytes: bodyBytes
-  };
-}
-
-export function inspectFrame(frame: Uint8Array, packetNo: number, timestamp: string, deltaMs: number, captured: number, original: number, linkType: number | null) {
+export function inspectFrame(frame: Uint8Array, packetNo: number, timestamp: string, deltaMs: number | null, captured: number, original: number, linkType: number | null) {
   const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
-  let networkOffset = 0;
-  let etherType = 0;
+  const link = readFrameLink(view, linkType);
+  if (!link) {
+    return {
+      packet: makePcapPacket(packetNo, timestamp, deltaMs, captured, original, `LinkType-${linkType}`, "--", "--", null, null, "", `${captured} bytes`, frame.slice()),
+      http: null, dns: null,
+    };
+  }
+
   let protocol = "Frame";
   let source = "--";
   let destination = "--";
   let sourcePort: number | null = null;
   let destinationPort: number | null = null;
   let info = `${captured} bytes`;
-  let payload = new Uint8Array();
+  let payload: Uint8Array | undefined;
   let http: PcapHttpItem | null = null;
   let dns: PcapDnsItem | null = null;
-  let tcpMetadata: Pick<PcapPacket, "transportProtocol" | "tcpSequence" | "tcpAcknowledgment" | "tcpFlags" | "tcpPayloadSequence" | "tcpPayloadLength"> | undefined;
+  let transportMetadata: PcapTransportMetadata | undefined;
 
-  if (linkType === 1 && frame.length >= 14) {
-    etherType = view.getUint16(12, false);
-    networkOffset = 14;
-    if ((etherType === 0x8100 || etherType === 0x88a8) && frame.length >= 18) {
-      etherType = view.getUint16(16, false);
-      networkOffset = 18;
-    }
-  } else if (linkType === 101 || linkType == null) {
-    etherType = (frame[0] >> 4) === 4 ? 0x0800 : (frame[0] >> 4) === 6 ? 0x86dd : 0;
-    networkOffset = 0;
-  } else {
-    return { packet: makePcapPacket(packetNo, timestamp, deltaMs, captured, original, "LinkType-" + linkType, source, destination, sourcePort, destinationPort, "", info, frame), http, dns };
-  }
-
-  if (etherType === 0x0800 && networkOffset + 20 <= frame.length) {
-    const ihl = (frame[networkOffset] & 0x0f) * 4;
-    const ipProtocol = frame[networkOffset + 9];
-    source = ipFromBytes(frame, networkOffset + 12);
-    destination = ipFromBytes(frame, networkOffset + 16);
-    const totalLength = view.getUint16(networkOffset + 2, false);
-    const transportOffset = networkOffset + ihl;
-    const packetEnd = Math.min(frame.length, networkOffset + totalLength);
-    if (ipProtocol === 6 && transportOffset + 20 <= packetEnd) {
-      protocol = "TCP";
-      sourcePort = view.getUint16(transportOffset, false);
-      destinationPort = view.getUint16(transportOffset + 2, false);
-      const dataOffset = ((frame[transportOffset + 12] >> 4) & 0x0f) * 4;
-      payload = frame.slice(transportOffset + dataOffset, packetEnd);
-      const flags = tcpFlags(frame[transportOffset + 13]);
-      const sequence = view.getUint32(transportOffset + 4, false);
-      tcpMetadata = {
+  const ip = readFrameIp(view, link);
+  if (ip) {
+    ({ source, destination } = readFrameIpAddresses(view, ip));
+    const { transportOffset: offset, packetEnd } = ip;
+    const transport = readFrameTransport(view, ip);
+    if (transport?.kind === "tcp") {
+      protocol = ip.version === 4 ? "TCP" : "TCPv6";
+      ({ sourcePort, destinationPort } = transport);
+      payload = frame.slice(offset + transport.headerLength, transport.payloadEnd);
+      const flagByte = frame[offset + 13];
+      const flags = tcpFlags(flagByte);
+      const sequence = view.getUint32(offset + 4);
+      const payloadSequence = (sequence + ((flagByte & 0x02) ? 1 : 0)) >>> 0;
+      transportMetadata = {
         transportProtocol: "TCP",
         tcpSequence: sequence,
-        tcpAcknowledgment: view.getUint32(transportOffset + 8, false),
+        tcpAcknowledgment: view.getUint32(offset + 8),
         tcpFlags: flags,
-        tcpPayloadSequence: (sequence + ((frame[transportOffset + 13] & 0x02) ? 1 : 0)) >>> 0,
-        tcpPayloadLength: payload.length
+        tcpPayloadSequence: payloadSequence,
+        ...((flagByte & 0x01) && !(flagByte & 0x04) && !ip.truncated ? { tcpFinSequence: (payloadSequence + payload.length) >>> 0 } : {}),
+        tcpPayloadLength: payload.length,
       };
-      const payloadText = previewText(payload, 2048);
-      const firstLine = payloadText.split(/\r?\n/)[0] ?? "";
-      if (sourcePort === 80 || destinationPort === 80 || sourcePort === 8080 || destinationPort === 8080 || /^(GET|POST|HEAD|PUT|DELETE|PATCH|OPTIONS|HTTP)\s/i.test(firstLine)) {
+      info = `${sourcePort} -> ${destinationPort} ${flags}${payload.length ? ` Len=${payload.length}` : ""}`;
+      const parsed = inspectHttpPrefix(payload);
+      if (parsed) {
         protocol = "HTTP";
-        const parsedHttp = parseHttpPayload(payloadText);
-        const bodyBytes = new TextEncoder().encode(parsedHttp.bodyText);
         http = {
-          packetNo,
-          timestamp,
-          source: `${source}:${sourcePort}`,
-          destination: `${destination}:${destinationPort}`,
-          host: parsedHttp.host,
-          line: parsedHttp.firstLine || "--",
-          method: parsedHttp.method,
-          path: parsedHttp.path,
-          userAgent: parsedHttp.userAgent,
-          contentType: parsedHttp.contentType,
-          bodySize: bodyBytes.length,
-          bodyPreview: parsedHttp.bodyText.slice(0, 4096),
-          bodySha256: "--",
-          risk: parsedHttp.risk,
-          streamKey: "",
-          headers: "",
-          role: parsedHttp.method === "RESPONSE" ? "response" : "request"
+          packetNo, timestamp,
+          source: networkEndpoint(source, sourcePort), destination: networkEndpoint(destination, destinationPort),
+          host: parsed.host, line: parsed.firstLine, method: parsed.method, path: parsed.path,
+          userAgent: parsed.userAgent, contentType: parsed.contentType,
+          bodySize: 0, bodyState: "unverified", bodyPreview: "", bodySha256: "--", risk: parsed.risk,
+          streamKey: "", headers: "", role: parsed.method === "RESPONSE" ? "response" : "request",
         };
-        info = parsedHttp.host === "--" ? parsedHttp.firstLine || flags : `${parsedHttp.firstLine || "HTTP"} Host=${parsedHttp.host}`;
-      } else {
-        info = `${sourcePort} -> ${destinationPort} ${flags}${payload.length ? ` Len=${payload.length}` : ""}`;
+        info = parsed.host === "--" ? parsed.firstLine : `${parsed.firstLine} Host=${parsed.host}`;
       }
-    } else if (ipProtocol === 17 && transportOffset + 8 <= packetEnd) {
-      protocol = "UDP";
-      sourcePort = view.getUint16(transportOffset, false);
-      destinationPort = view.getUint16(transportOffset + 2, false);
-      payload = frame.slice(transportOffset + 8, packetEnd);
-      if ((sourcePort === 53 || destinationPort === 53) && payload.length >= 16) {
+    } else if (transport?.kind === "udp") {
+      protocol = ip.version === 4 ? "UDP" : "UDPv6";
+      transportMetadata = { transportProtocol: "UDP" };
+      ({ sourcePort, destinationPort } = transport);
+      payload = frame.slice(offset + transport.headerLength, transport.payloadEnd);
+      info = `${sourcePort} -> ${destinationPort} Len=${payload.length}`;
+      const message = transport.dns && !ip.truncated ? parseDnsMessage(payload) : null;
+      if (message) {
+        const sourceEndpoint = networkEndpoint(source, sourcePort);
+        const destinationEndpoint = networkEndpoint(destination, destinationPort);
+        dns = { ...message, packetNo, timestamp, transport: "UDP", source: sourceEndpoint, destination: destinationEndpoint };
         protocol = "DNS";
-        const question = parseDnsNameFromPayload(payload, 12);
-        const typeOffset = question.next;
-        const type = typeOffset + 2 <= payload.length ? dnsTypeName(new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint16(typeOffset, false)) : "--";
-        if (question.name) dns = { packetNo, timestamp, source: `${source}:${sourcePort}`, destination: `${destination}:${destinationPort}`, name: question.name, type };
-        info = question.name ? `${type} ${question.name}` : `${sourcePort} -> ${destinationPort}`;
-      } else {
-        info = `${sourcePort} -> ${destinationPort} Len=${payload.length}`;
+        info = message.name === "--" ? message.responseCode ?? "DNS" : `${message.type} ${message.name}`;
       }
-    } else if (ipProtocol === 1) {
-      protocol = "ICMP";
-      payload = frame.slice(transportOffset, packetEnd);
-      info = `Type=${payload[0] ?? "--"} Code=${payload[1] ?? "--"}`;
+    } else if (transport?.kind === "icmp") {
+      protocol = ip.version === 4 ? "ICMP" : "ICMPv6";
+      payload = frame.slice(offset, transport.payloadEnd);
+      info = `Type=${frame[offset]} Code=${frame[offset + 1]}`;
     } else {
-      protocol = `IPv4-${ipProtocol}`;
-      payload = frame.slice(transportOffset, packetEnd);
+      protocol = ip.fragmented ? `IPv${ip.version} fragment` : `IPv${ip.version}-${ip.protocol}`;
+      payload = frame.slice(offset, packetEnd);
+      if (ip.fragmented || ip.version === 6) info = `${source} -> ${destination}`;
     }
-  } else if (etherType === 0x86dd && networkOffset + 40 <= frame.length) {
-    const nextHeader = frame[networkOffset + 6];
-    source = ipv6FromBytes(frame, networkOffset + 8);
-    destination = ipv6FromBytes(frame, networkOffset + 24);
-    const payloadLength = view.getUint16(networkOffset + 4, false);
-    const transportOffset = networkOffset + 40;
-    const packetEnd = Math.min(frame.length, transportOffset + payloadLength);
-    if (nextHeader === 6 && transportOffset + 20 <= packetEnd) {
-      protocol = "TCPv6";
-      sourcePort = view.getUint16(transportOffset, false);
-      destinationPort = view.getUint16(transportOffset + 2, false);
-      const dataOffset = ((frame[transportOffset + 12] >> 4) & 0x0f) * 4;
-      payload = frame.slice(transportOffset + dataOffset, packetEnd);
-      const flags = tcpFlags(frame[transportOffset + 13]);
-      const sequence = view.getUint32(transportOffset + 4, false);
-      tcpMetadata = {
-        transportProtocol: "TCP",
-        tcpSequence: sequence,
-        tcpAcknowledgment: view.getUint32(transportOffset + 8, false),
-        tcpFlags: flags,
-        tcpPayloadSequence: (sequence + ((frame[transportOffset + 13] & 0x02) ? 1 : 0)) >>> 0,
-        tcpPayloadLength: payload.length
-      };
-      const payloadText = previewText(payload, 2048);
-      const firstLine = payloadText.split(/\r?\n/)[0] ?? "";
-      if (sourcePort === 80 || destinationPort === 80 || sourcePort === 8080 || destinationPort === 8080 || /^(GET|POST|HEAD|PUT|DELETE|PATCH|OPTIONS|HTTP)\s/i.test(firstLine)) {
-        protocol = "HTTP";
-        const parsedHttp = parseHttpPayload(payloadText);
-        const bodyBytes = new TextEncoder().encode(parsedHttp.bodyText);
-        http = {
-          packetNo,
-          timestamp,
-          source: networkEndpoint(source, sourcePort),
-          destination: networkEndpoint(destination, destinationPort),
-          host: parsedHttp.host,
-          line: parsedHttp.firstLine || "--",
-          method: parsedHttp.method,
-          path: parsedHttp.path,
-          userAgent: parsedHttp.userAgent,
-          contentType: parsedHttp.contentType,
-          bodySize: bodyBytes.length,
-          bodyPreview: parsedHttp.bodyText.slice(0, 4096),
-          bodySha256: "--",
-          risk: parsedHttp.risk,
-          streamKey: "",
-          headers: "",
-          role: parsedHttp.method === "RESPONSE" ? "response" : "request"
-        };
-        info = parsedHttp.host === "--" ? parsedHttp.firstLine || flags : `${parsedHttp.firstLine || "HTTP"} Host=${parsedHttp.host}`;
-      } else {
-        info = `${sourcePort} -> ${destinationPort} ${flags}${payload.length ? ` Len=${payload.length}` : ""}`;
-      }
-    } else if (nextHeader === 17 && transportOffset + 8 <= packetEnd) {
-      protocol = "UDPv6";
-      sourcePort = view.getUint16(transportOffset, false);
-      destinationPort = view.getUint16(transportOffset + 2, false);
-      payload = frame.slice(transportOffset + 8, packetEnd);
-      if ((sourcePort === 53 || destinationPort === 53) && payload.length >= 16) {
-        protocol = "DNS";
-        const question = parseDnsNameFromPayload(payload, 12);
-        const typeOffset = question.next;
-        const type = typeOffset + 2 <= payload.length ? dnsTypeName(new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint16(typeOffset, false)) : "--";
-        if (question.name) dns = { packetNo, timestamp, source: networkEndpoint(source, sourcePort), destination: networkEndpoint(destination, destinationPort), name: question.name, type };
-        info = question.name ? `${type} ${question.name}` : `${sourcePort} -> ${destinationPort}`;
-      } else {
-        info = `${sourcePort} -> ${destinationPort} Len=${payload.length}`;
-      }
-    } else if (nextHeader === 58) {
-      protocol = "ICMPv6";
-      payload = frame.slice(transportOffset, packetEnd);
-      info = `Type=${payload[0] ?? "--"} Code=${payload[1] ?? "--"}`;
-    } else {
-      protocol = `IPv6-${nextHeader}`;
-      payload = frame.slice(transportOffset, packetEnd);
-      info = `${source} -> ${destination}`;
-    }
-  } else if (etherType === 0x0806) {
+  } else if (link.etherType === 0x0806) {
     protocol = "ARP";
-    info = "ARP";
-  } else if (etherType) {
-    protocol = `EtherType-0x${etherType.toString(16)}`;
+    const arp = readArpLayout(view, link.networkOffset);
+    info = arp ? `ARP · Opcode ${arp.opcode}` : "ARP";
+    if (arp && arp.capturedLength < arp.declaredLength) info += ` · ${arp.capturedLength}/${arp.declaredLength} B`;
+  } else if (link.etherType) {
+    protocol = `EtherType-0x${link.etherType.toString(16)}`;
   }
 
-  const flow = sourcePort != null && destinationPort != null ? `${networkEndpoint(source, sourcePort)} -> ${networkEndpoint(destination, destinationPort)}` : `${source} -> ${destination}`;
-  return { packet: makePcapPacket(packetNo, timestamp, deltaMs, captured, original, protocol, source, destination, sourcePort, destinationPort, flow, info, payload.length ? payload : frame, tcpMetadata), http, dns };
+  const flow = `${networkEndpoint(source, sourcePort)} -> ${networkEndpoint(destination, destinationPort)}`;
+  return { packet: makePcapPacket(packetNo, timestamp, deltaMs, captured, original, protocol, source, destination, sourcePort, destinationPort, flow, info, payload ?? frame.slice(), transportMetadata), http, dns };
 }
 
-export function makePcapPacket(no: number, timestamp: string, deltaMs: number, captured: number, original: number, protocol: string, source: string, destination: string, sourcePort: number | null, destinationPort: number | null, flow: string, info: string, previewBytes: Uint8Array, tcpMetadata?: Pick<PcapPacket, "transportProtocol" | "tcpSequence" | "tcpAcknowledgment" | "tcpFlags" | "tcpPayloadSequence" | "tcpPayloadLength">): PcapPacket {
+export function makePcapPacket(no: number, timestamp: string, deltaMs: number | null, captured: number, original: number, protocol: string, source: string, destination: string, sourcePort: number | null, destinationPort: number | null, flow: string, info: string, previewBytes: Uint8Array, transportMetadata?: PcapTransportMetadata): PcapPacket {
   return {
     no,
     timestamp,
@@ -514,60 +337,65 @@ export function makePcapPacket(no: number, timestamp: string, deltaMs: number, c
     flow,
     info,
     payloadPreview: previewText(previewBytes, 2048),
-    hexPreview: hexPreview(previewBytes, 256),
     payloadBytes: previewBytes,
-    ...tcpMetadata
+    ...transportMetadata
+  };
+}
+
+function pcapParseExtent(offset: number, byteLength: number, packetLimitReached: boolean) {
+  return {
+    packetLimitReached,
+    captureBytesParsed: offset,
+    captureStopReason: packetLimitReached ? "packet-limit" as const : offset < byteLength ? "invalid-record" as const : undefined,
   };
 }
 
 export function parseClassicPcapPackets(bytes: Uint8Array, little: boolean, nano: boolean) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const linkType = view.getUint32(20, little);
+  const linkType = readClassicLinkType(view, little);
   const packets: PcapPacket[] = [];
   const httpItems: PcapHttpItem[] = [];
   const dnsItems: PcapDnsItem[] = [];
   let offset = 24;
-  let firstMs = 0;
+  let first: { seconds: number; fraction: number } | undefined;
+  const fractionPerMs = nano ? 1_000_000 : 1000;
 
-  while (offset + 16 <= bytes.length && packets.length < 20000) {
+  while (offset + 16 <= bytes.length && packets.length < MAX_PCAP_PACKETS) {
     const seconds = view.getUint32(offset, little);
     const fraction = view.getUint32(offset + 4, little);
     const captured = view.getUint32(offset + 8, little);
     const original = view.getUint32(offset + 12, little);
     const packetOffset = offset + 16;
-    if (captured <= 0 || packetOffset + captured > bytes.length) break;
-    const timestampMs = seconds * 1000 + Math.floor(fraction / (nano ? 1_000_000 : 1000));
-    if (!firstMs) firstMs = timestampMs;
-    const inspected = inspectFrame(bytes.slice(packetOffset, packetOffset + captured), packets.length + 1, new Date(timestampMs).toISOString(), timestampMs - firstMs, captured, original, linkType);
+    if (packetOffset + captured > bytes.length) break;
+    const timestampMs = seconds * 1000 + Math.floor(fraction / fractionPerMs);
+    first ??= { seconds, fraction };
+    const deltaMs = (seconds - first.seconds) * 1000 + (fraction - first.fraction) / fractionPerMs;
+    const inspected = inspectFrame(bytes.subarray(packetOffset, packetOffset + captured), packets.length + 1, new Date(timestampMs).toISOString(), deltaMs, captured, original, linkType);
+    inspected.packet.frameOffset = packetOffset;
+    inspected.packet.linkType = linkType;
     packets.push(inspected.packet);
     if (inspected.http) httpItems.push(inspected.http);
     if (inspected.dns) dnsItems.push(inspected.dns);
     offset = packetOffset + captured;
   }
-  return { packets, httpItems, dnsItems, linkType, snaplen: view.getUint32(16, little) };
+  const packetLimitReached = packets.length === MAX_PCAP_PACKETS && offset + 16 <= bytes.length;
+  return { packets, httpItems, dnsItems, linkType, snaplen: view.getUint32(16, little), ...pcapParseExtent(offset, bytes.length, packetLimitReached) };
 }
 
-export function pcapngTimestampResolution(options: Map<number, Uint8Array>) {
-  const raw = options.get(9);
-  if (!raw?.length) return 1_000_000;
-  const value = raw[0];
-  if (value & 0x80) return Math.pow(2, value & 0x7f);
-  return Math.pow(10, value);
-}
-
-export function pcapngReadOptions(view: DataView, start: number, end: number, little: boolean) {
-  const options = new Map<number, Uint8Array>();
-  let cursor = start;
-  while (cursor + 4 <= end) {
+function readPcapngInterface(view: DataView, start: number, end: number, little: boolean) {
+  const info = readPcapngInterfaceHeader(view, start, little);
+  for (let cursor = start + 16; cursor < end;) {
+    if (cursor + 4 > end) return null;
     const code = view.getUint16(cursor, little);
     const length = view.getUint16(cursor + 2, little);
-    cursor += 4;
-    if (code === 0) break;
-    if (cursor + length > end) break;
-    options.set(code, new Uint8Array(view.buffer, view.byteOffset + cursor, length));
-    cursor += length + ((4 - (length % 4)) % 4);
+    if (code === 0) return length === 0 ? info : null;
+    const data = cursor + 4;
+    cursor = data + Math.ceil(length / 4) * 4;
+    if (cursor > end) return null;
+    if (code === 9 && length === 1) info.ticksPerMs = pcapngTicksPerMs(view.getUint8(data));
+    else if (code === 14 && length === 8) info.offsetMs = Number(view.getBigInt64(data, little)) * 1000;
   }
-  return options;
+  return info;
 }
 
 export function parsePcapngPackets(bytes: Uint8Array) {
@@ -575,48 +403,49 @@ export function parsePcapngPackets(bytes: Uint8Array) {
   const packets: PcapPacket[] = [];
   const httpItems: PcapHttpItem[] = [];
   const dnsItems: PcapDnsItem[] = [];
-  const interfaces: Array<{ linkType: number; snaplen: number; tsresol: number; name?: string }> = [];
-  let little = true;
+  const interfaces: PcapngInterface[] = [];
+  let firstInterface: PcapngInterface | undefined;
+  let little: boolean | undefined;
   let offset = 0;
-  let firstMs = 0;
+  let firstMs: number | undefined;
+  let packetLimitReached = false;
 
-  while (offset + 12 <= bytes.length && packets.length < 20000) {
-    const blockType = view.getUint32(offset, little);
-    let blockLength = view.getUint32(offset + 4, little);
-    if (blockType === 0x0a0d0d0a) {
-      const littleLength = view.getUint32(offset + 4, true);
-      const bigLength = view.getUint32(offset + 4, false);
-      blockLength = littleLength >= 12 && offset + littleLength <= bytes.length ? littleLength : bigLength;
-    }
-    if (blockLength < 12 || offset + blockLength > bytes.length) break;
-    if (blockType === 0x0a0d0d0a) {
+  while (offset + 12 <= bytes.length) {
+    const isSection = view.getUint32(offset) === PCAPNG_SECTION_HEADER;
+    if (isSection) {
       const bom = view.getUint32(offset + 8, true);
+      if (bom !== 0x1a2b3c4d && bom !== 0x4d3c2b1a) break;
       little = bom === 0x1a2b3c4d;
-    } else if (blockType === 0x00000001) {
-      const options = pcapngReadOptions(view, offset + 16, offset + blockLength - 4, little);
-      const nameBytes = options.get(2);
-      interfaces.push({
-        linkType: view.getUint16(offset + 8, little),
-        snaplen: view.getUint32(offset + 12, little),
-        tsresol: pcapngTimestampResolution(options),
-        name: nameBytes?.length ? new TextDecoder().decode(nameBytes) : undefined
-      });
-    } else if (blockType === 0x00000006 && offset + 32 <= bytes.length) {
-      const interfaceId = view.getUint32(offset + 8, little);
-      const high = view.getUint32(offset + 12, little);
-      const low = view.getUint32(offset + 16, little);
-      const captured = view.getUint32(offset + 20, little);
-      const original = view.getUint32(offset + 24, little);
-      const packetOffset = offset + 28;
-      const iface = interfaces[interfaceId] ?? interfaces[0] ?? { linkType: 1, snaplen: 0, tsresol: 1_000_000 };
-      if (packetOffset + captured <= offset + blockLength - 4) {
-        const timestampMs = Number((BigInt(high) << 32n) | BigInt(low)) / (iface.tsresol / 1000);
-        if (!firstMs) firstMs = timestampMs;
-        const inspected = inspectFrame(bytes.slice(packetOffset, packetOffset + captured), packets.length + 1, new Date(timestampMs).toISOString(), timestampMs - firstMs, captured, original, iface.linkType);
-        packets.push(inspected.packet);
-        if (inspected.http) httpItems.push(inspected.http);
-        if (inspected.dns) dnsItems.push(inspected.dns);
+    }
+    if (little === undefined) break;
+    const blockType = view.getUint32(offset, little);
+    const blockLength = view.getUint32(offset + 4, little);
+    if (blockLength < pcapngMinimumBlockLength(blockType) || blockLength % 4 !== 0 || offset + blockLength > bytes.length ||
+      view.getUint32(offset + blockLength - 4, little) !== blockLength) break;
+    if (isSection) {
+      interfaces.length = 0;
+    } else if (blockType === 1) {
+      const info = readPcapngInterface(view, offset, offset + blockLength - 4, little);
+      if (!info) break;
+      interfaces.push(info);
+      firstInterface ??= info;
+    } else if (isPcapngFrameBlock(blockType)) {
+      const header = readPcapngFrameHeader(view, offset, blockLength, blockType, little, interfaces);
+      if (!header) break;
+      if (packets.length === MAX_PCAP_PACKETS) {
+        packetLimitReached = true;
+        break;
       }
+      const { captured, original, timestampMs, linkType, dataOffset } = header;
+      const packetOffset = offset + dataOffset;
+      const timestamp = timestampMs === null ? "--" : new Date(timestampMs).toISOString();
+      const deltaMs = timestampMs === null ? null : timestampMs - (firstMs ??= timestampMs);
+      const inspected = inspectFrame(bytes.subarray(packetOffset, packetOffset + captured), packets.length + 1, timestamp, deltaMs, captured, original, linkType);
+      inspected.packet.frameOffset = packetOffset;
+      inspected.packet.linkType = linkType;
+      packets.push(inspected.packet);
+      if (inspected.http) httpItems.push(inspected.http);
+      if (inspected.dns) dnsItems.push(inspected.dns);
     }
     offset += blockLength;
   }
@@ -624,99 +453,63 @@ export function parsePcapngPackets(bytes: Uint8Array) {
     packets,
     httpItems,
     dnsItems,
-    linkType: interfaces[0]?.linkType ?? null,
-    snaplen: interfaces[0]?.snaplen ?? null
+    linkType: firstInterface?.linkType ?? null,
+    snaplen: firstInterface?.snaplen ?? null,
+    ...pcapParseExtent(offset, bytes.length, packetLimitReached)
   };
 }
 
-export function summarizeParsedPackets(packets: PcapPacket[]): PcapSummary {
+type TimestampRange = { firstTimestamp: string; lastTimestamp: string };
+
+function compareKnownTimestamps(left: string, right: string) {
+  // Four-digit UTC years sort lexically. Extended years require numeric comparison.
+  return left.length === 24 && right.length === 24
+    ? (left < right ? -1 : Number(left > right))
+    : Date.parse(left) - Date.parse(right);
+}
+
+function recordTimestamp(range: TimestampRange, timestamp: string) {
+  if (timestamp === "--") return;
+  if (range.firstTimestamp === "--" || compareKnownTimestamps(timestamp, range.firstTimestamp) < 0) range.firstTimestamp = timestamp;
+  if (range.lastTimestamp === "--" || compareKnownTimestamps(timestamp, range.lastTimestamp) > 0) range.lastTimestamp = timestamp;
+}
+
+export function summarizeParsedPackets(packets: PcapPacket[], evidence: ServiceEvidence = {}): PcapSummary {
   const protocols = new Map<string, number>();
   const talkers = new Map<string, number>();
-  const services = new Map<string, number>();
   const dnsNames = new Set<string>();
   const httpHosts = new Set<string>();
   let totalCaptured = 0;
+  const timeRange = { firstTimestamp: "--", lastTimestamp: "--" };
   for (const packet of packets) {
     protocols.set(packet.protocol, (protocols.get(packet.protocol) ?? 0) + 1);
     if (packet.source && packet.source !== "--") talkers.set(packet.source, (talkers.get(packet.source) ?? 0) + packet.captured);
     if (packet.destination && packet.destination !== "--") talkers.set(packet.destination, (talkers.get(packet.destination) ?? 0) + packet.captured);
-    const servicePort = packet.destinationPort ?? packet.sourcePort;
-    if (servicePort != null) {
-      const service = `${packet.protocol}/${servicePort}`;
-      services.set(service, (services.get(service) ?? 0) + packet.captured);
-    }
     if (packet.protocol === "DNS") {
-      const name = packet.info.replace(/^\S+\s+/, "");
-      if (name) dnsNames.add(name);
+      const name = /^\S+\s+(.+)$/.exec(packet.info)?.[1];
+      if (name && name !== "." && name !== "--") dnsNames.add(name);
     }
     if (packet.protocol === "HTTP") {
       const host = packet.info.match(/Host=([^\s]+)/)?.[1];
       if (host) httpHosts.add(host);
     }
     totalCaptured += packet.captured;
+    recordTimestamp(timeRange, packet.timestamp);
   }
 
+  const { serviceStats, unattributedTransport } = summarizePcapServices(packets, evidence);
   return {
     packetCount: packets.length,
     totalCaptured,
-    firstTimestamp: packets[0]?.timestamp ?? "--",
-    lastTimestamp: packets[packets.length - 1]?.timestamp ?? "--",
+    ...timeRange,
     topTalkers: Array.from(talkers.entries()).sort((a, b) => b[1] - a[1]).slice(0, 10),
-    topServices: Array.from(services.entries()).sort((a, b) => b[1] - a[1]).slice(0, 12),
+    topServices: serviceStats.slice(0, 12).map((item) => [`${item.protocol}/${item.port}`, item.bytes]),
+    serviceStats,
+    unattributedTransport,
     protocols: Array.from(protocols.entries()).sort((a, b) => b[1] - a[1]),
     dnsNames: Array.from(dnsNames).slice(0, 30),
     httpHosts: Array.from(httpHosts).slice(0, 30)
   };
-}
-
-type TcpStreamPacket = {
-  packetNo: number;
-  timestamp: string;
-  direction: "a-to-b" | "b-to-a";
-  sequence: number;
-  bytes: Uint8Array;
-};
-
-function signedSequenceDistance(sequence: number, reference: number) {
-  const unsigned = (sequence - reference) >>> 0;
-  return unsigned >= 0x80000000 ? unsigned - 0x100000000 : unsigned;
-}
-
-function reassembleTcpDirection(packets: TcpStreamPacket[]) {
-  if (!packets.length) return { segments: [] as PcapTcpStreamSegment[], bytes: 0, gapBytes: 0, retransmittedBytes: 0 };
-  const reference = packets[0].sequence;
-  const positions = packets.map((packet) => ({ packet, position: signedSequenceDistance(packet.sequence, reference) }));
-  const minimum = Math.min(...positions.map((item) => item.position));
-  positions.forEach((item) => { item.position -= minimum; });
-  positions.sort((left, right) => left.position - right.position || left.packet.packetNo - right.packet.packetNo);
-
-  const segments: PcapTcpStreamSegment[] = [];
-  let cursor = 0;
-  let gapBytes = 0;
-  let retransmittedBytes = 0;
-  let bytes = 0;
-  for (const item of positions) {
-    const end = item.position + item.packet.bytes.length;
-    const overlap = Math.max(0, cursor - item.position);
-    retransmittedBytes += Math.min(overlap, item.packet.bytes.length);
-    if (end <= cursor) continue;
-    const gapBefore = Math.max(0, item.position - cursor);
-    gapBytes += gapBefore;
-    const unique = item.packet.bytes.slice(overlap);
-    const streamOffset = item.position + overlap;
-    segments.push({
-      packetNo: item.packet.packetNo,
-      timestamp: item.packet.timestamp,
-      direction: item.packet.direction,
-      sequence: (item.packet.sequence + overlap) >>> 0,
-      streamOffset,
-      gapBefore,
-      bytes: unique
-    });
-    bytes += unique.length;
-    cursor = end;
-  }
-  return { segments, bytes, gapBytes, retransmittedBytes };
 }
 
 export function buildPcapTcpStreams(packets: PcapPacket[]): PcapTcpStream[] {
@@ -727,8 +520,8 @@ export function buildPcapTcpStreams(packets: PcapPacket[]): PcapTcpStream[] {
     firstTimestamp: string;
     lastTimestamp: string;
     packetCount: number;
-    aToB: TcpStreamPacket[];
-    bToA: TcpStreamPacket[];
+    aToB: TcpDirectionCapture;
+    bToA: TcpDirectionCapture;
     initialSynSequence?: number;
     closed: boolean;
   };
@@ -742,7 +535,8 @@ export function buildPcapTcpStreams(packets: PcapPacket[]): PcapTcpStream[] {
     const destination = networkEndpoint(packet.destination, packet.destinationPort);
     const [endpointA, endpointB] = [source, destination].sort();
     const baseKey = `TCP|${endpointA}|${endpointB}`;
-    const openingSyn = Boolean(packet.tcpFlags?.includes("SYN") && !packet.tcpFlags.includes("ACK"));
+    const syn = packet.tcpFlags?.includes("SYN");
+    const openingSyn = syn && !packet.tcpFlags?.includes("ACK");
     let current = currentByBase.get(baseKey);
     const startsNewConnection = openingSyn && current && (current.closed || (current.initialSynSequence != null && current.initialSynSequence !== packet.tcpSequence) || (current.initialSynSequence == null && current.packetCount > 0));
     if (!current || startsNewConnection) {
@@ -754,8 +548,8 @@ export function buildPcapTcpStreams(packets: PcapPacket[]): PcapTcpStream[] {
         firstTimestamp: packet.timestamp,
         lastTimestamp: packet.timestamp,
         packetCount: 0,
-        aToB: [],
-        bToA: [],
+        aToB: { packets: [] },
+        bToA: { packets: [] },
         initialSynSequence: openingSyn ? packet.tcpSequence : undefined,
         closed: false
       };
@@ -765,24 +559,24 @@ export function buildPcapTcpStreams(packets: PcapPacket[]): PcapTcpStream[] {
     } else if (openingSyn && current.initialSynSequence == null) current.initialSynSequence = packet.tcpSequence;
     packet.tcpStreamKey = current.key;
     current.packetCount += 1;
-    current.lastTimestamp = packet.timestamp;
-    if ((packet.tcpPayloadLength ?? 0) > 0 && packet.tcpPayloadSequence != null) {
-      const direction = source === endpointA ? "a-to-b" : "b-to-a";
-      const item: TcpStreamPacket = {
+    recordTimestamp(current, packet.timestamp);
+    const direction = source === endpointA ? current.aToB : current.bToA;
+    if (syn) direction.startSequence ??= packet.tcpPayloadSequence;
+    if (packet.tcpFinSequence != null) direction.finSequence = packet.tcpFinSequence;
+    if (packet.payloadBytes.length && packet.tcpPayloadSequence != null) {
+      direction.packets.push({
         packetNo: packet.no,
         timestamp: packet.timestamp,
-        direction,
         sequence: packet.tcpPayloadSequence,
-        bytes: packet.payloadBytes
-      };
-      (direction === "a-to-b" ? current.aToB : current.bToA).push(item);
+        bytes: packet.payloadBytes,
+      });
     }
     if (packet.tcpFlags?.includes("FIN") || packet.tcpFlags?.includes("RST")) current.closed = true;
   }
 
   return streams.map((stream): PcapTcpStream => {
-    const aToB = reassembleTcpDirection(stream.aToB);
-    const bToA = reassembleTcpDirection(stream.bToA);
+    const aToB = reassembleTcpDirection(stream.aToB, "a-to-b");
+    const bToA = reassembleTcpDirection(stream.bToA, "b-to-a");
     return {
       key: stream.key,
       endpointA: stream.endpointA,
@@ -790,189 +584,37 @@ export function buildPcapTcpStreams(packets: PcapPacket[]): PcapTcpStream[] {
       firstTimestamp: stream.firstTimestamp,
       lastTimestamp: stream.lastTimestamp,
       packetCount: stream.packetCount,
-      payloadPacketCount: stream.aToB.length + stream.bToA.length,
+      payloadPacketCount: stream.aToB.packets.length + stream.bToA.packets.length,
       bytesAtoB: aToB.bytes,
       bytesBtoA: bToA.bytes,
       retransmittedBytes: aToB.retransmittedBytes + bToA.retransmittedBytes,
       gapBytesAtoB: aToB.gapBytes,
       gapBytesBtoA: bToA.gapBytes,
+      sequenceBoundsChecked: true,
+      startSequenceAtoB: stream.aToB.startSequence,
+      startSequenceBtoA: stream.bToA.startSequence,
+      finSequenceAtoB: stream.aToB.finSequence,
+      finSequenceBtoA: stream.bToA.finSequence,
+      tailGapBytesAtoB: aToB.tailGapBytes,
+      tailGapBytesBtoA: bToA.tailGapBytes,
       segments: [...aToB.segments, ...bToA.segments].sort((left, right) => left.packetNo - right.packetNo)
     };
   }).sort((left, right) => (right.bytesAtoB + right.bytesBtoA) - (left.bytesAtoB + left.bytesBtoA));
 }
 
-function concatTcpSegments(segments: PcapTcpStreamSegment[]) {
-  const sorted = segments.slice().sort((left, right) => left.streamOffset - right.streamOffset || left.packetNo - right.packetNo);
-  const total = sorted.reduce((sum, segment) => sum + segment.bytes.length, 0);
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const segment of sorted) {
-    bytes.set(segment.bytes, offset);
-    offset += segment.bytes.length;
-  }
-  return { bytes, segments: sorted };
-}
-
-function findLineEnd(bytes: Uint8Array, start: number) {
-  for (let index = start; index < bytes.length; index += 1) {
-    if (bytes[index] === 0x0a) return { contentEnd: index > start && bytes[index - 1] === 0x0d ? index - 1 : index, next: index + 1 };
-  }
-  return null;
-}
-
-function findHttpHeaderEnd(bytes: Uint8Array, start: number) {
-  for (let index = start; index + 1 < bytes.length; index += 1) {
-    if (bytes[index] === 0x0a && bytes[index + 1] === 0x0a) return index + 2;
-    if (index + 3 < bytes.length && bytes[index] === 0x0d && bytes[index + 1] === 0x0a && bytes[index + 2] === 0x0d && bytes[index + 3] === 0x0a) return index + 4;
-  }
-  return -1;
-}
-
-function isHttpStartLine(value: string) {
-  return /^(?:GET|POST|HEAD|PUT|DELETE|PATCH|OPTIONS|CONNECT|TRACE)\s+\S+\s+HTTP\/\d(?:\.\d)?$/i.test(value) || /^HTTP\/\d(?:\.\d)?\s+\d{3}\b/i.test(value);
-}
-
-function findHttpMessageStart(bytes: Uint8Array, start: number) {
-  let cursor = start;
-  while (cursor < bytes.length) {
-    const line = findLineEnd(bytes, cursor);
-    if (!line) return -1;
-    const value = new TextDecoder("latin1").decode(bytes.slice(cursor, line.contentEnd));
-    if (isHttpStartLine(value)) return cursor;
-    cursor = line.next;
-  }
-  return -1;
-}
-
-function decodeChunkedBody(bytes: Uint8Array, start: number) {
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let cursor = start;
-  while (cursor < bytes.length) {
-    const sizeLine = findLineEnd(bytes, cursor);
-    if (!sizeLine) return null;
-    const sizeText = new TextDecoder("latin1").decode(bytes.slice(cursor, sizeLine.contentEnd)).split(";", 1)[0].trim();
-    if (!/^[0-9a-f]+$/i.test(sizeText)) return null;
-    const size = Number.parseInt(sizeText, 16);
-    cursor = sizeLine.next;
-    if (size === 0) {
-      const trailerEnd = findHttpHeaderEnd(bytes, cursor);
-      const end = trailerEnd >= 0 ? trailerEnd : Math.min(bytes.length, cursor + 2);
-      const body = new Uint8Array(total);
-      let offset = 0;
-      for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.length; }
-      return { body, end };
-    }
-    if (cursor + size > bytes.length) return null;
-    const chunk = bytes.slice(cursor, cursor + size);
-    chunks.push(chunk);
-    total += chunk.length;
-    cursor += size;
-    if (bytes[cursor] === 0x0d && bytes[cursor + 1] === 0x0a) cursor += 2;
-    else if (bytes[cursor] === 0x0a) cursor += 1;
-    else return null;
-  }
-  return null;
-}
-
-function parseHttpDirection(stream: PcapTcpStream, direction: "a-to-b" | "b-to-a") {
-  const source = direction === "a-to-b" ? stream.endpointA : stream.endpointB;
-  const destination = direction === "a-to-b" ? stream.endpointB : stream.endpointA;
-  const joined = concatTcpSegments(stream.segments.filter((segment) => segment.direction === direction));
-  const items: PcapHttpItem[] = [];
-  const files: PcapExtractedFile[] = [];
-  let cursor = 0;
-  while (cursor < joined.bytes.length && items.length < 5000) {
-    const messageStart = findHttpMessageStart(joined.bytes, cursor);
-    if (messageStart < 0) break;
-    const firstLineEnd = findLineEnd(joined.bytes, messageStart);
-    const headerEnd = findHttpHeaderEnd(joined.bytes, messageStart);
-    if (!firstLineEnd || headerEnd < 0) break;
-    const headerText = new TextDecoder("latin1").decode(joined.bytes.slice(messageStart, headerEnd));
-    const firstLine = new TextDecoder("latin1").decode(joined.bytes.slice(messageStart, firstLineEnd.contentEnd));
-    const contentLengthMatch = headerText.match(/\nContent-Length:\s*(\d+)/i);
-    const contentLength = contentLengthMatch ? Number(contentLengthMatch[1]) : null;
-    const chunked = /\nTransfer-Encoding:\s*[^\r\n]*\bchunked\b/i.test(headerText);
-    let body = new Uint8Array();
-    let messageEnd = headerEnd;
-    let completeBody = true;
-    if (chunked) {
-      const decoded = decodeChunkedBody(joined.bytes, headerEnd);
-      if (decoded) { body = decoded.body; messageEnd = decoded.end; }
-      else { completeBody = false; body = joined.bytes.slice(headerEnd); messageEnd = joined.bytes.length; }
-    } else if (contentLength != null) {
-      messageEnd = Math.min(joined.bytes.length, headerEnd + contentLength);
-      body = joined.bytes.slice(headerEnd, messageEnd);
-      completeBody = body.length === contentLength;
-    } else if (/^HTTP\//i.test(firstLine) && /\nConnection:\s*close\b/i.test(headerText)) {
-      body = joined.bytes.slice(headerEnd);
-      messageEnd = joined.bytes.length;
-    }
-
-    const parsed = parseHttpPayload(`${headerText}\r\n${readableHttpBody(body)}`);
-    const sourceSegment = joined.segments.find((segment) => segment.streamOffset <= messageStart && segment.streamOffset + segment.bytes.length > messageStart) ?? joined.segments[0];
-    const item: PcapHttpItem = {
-      packetNo: sourceSegment?.packetNo ?? 0,
-      timestamp: sourceSegment?.timestamp ?? stream.firstTimestamp,
-      source,
-      destination,
-      host: parsed.host,
-      line: firstLine,
-      method: parsed.method,
-      path: parsed.path,
-      userAgent: parsed.userAgent,
-      contentType: parsed.contentType,
-      bodySize: body.length,
-      bodyPreview: readableHttpBody(body).slice(0, 4096),
-      bodySha256: "--",
-      risk: parsed.risk,
-      streamKey: stream.key,
-      headers: headerText.trim().slice(0, 4096),
-      role: /^HTTP\//i.test(firstLine) ? "response" : "request"
-    };
-    items.push(item);
-    if (completeBody) {
-      const extracted = buildPcapExtractedFileFromBody(item, body, headerText);
-      if (extracted) files.push(extracted);
-    }
-    cursor = Math.max(messageEnd, firstLineEnd.next);
-  }
-  return { items, files };
-}
-
-function readableHttpBody(bytes: Uint8Array) {
-  return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-}
-
-export function parseHttpFromTcpStreams(streams: PcapTcpStream[]) {
-  const items: PcapHttpItem[] = [];
-  const files: PcapExtractedFile[] = [];
-  for (const stream of streams) {
-    if (!stream.segments.length) continue;
-    if (!stream.gapBytesAtoB) {
-      const parsed = parseHttpDirection(stream, "a-to-b");
-      items.push(...parsed.items);
-      files.push(...parsed.files);
-    }
-    if (!stream.gapBytesBtoA) {
-      const parsed = parseHttpDirection(stream, "b-to-a");
-      items.push(...parsed.items);
-      files.push(...parsed.files);
-    }
-  }
-  return { items, files };
-}
-
-export function buildPcapConversations(packets: PcapPacket[]): PcapConversation[] {
-  const map = new Map<string, PcapConversation>();
+export function buildPcapConversations(packets: readonly PcapPacket[], evidence: Partial<Pick<PcapInfo, "dnsItems" | "httpItems" | "tlsItems">> = {}): PcapConversation[] {
+  type Conversation = Omit<PcapConversation, "applicationProtocols"> & { applications?: Set<string> };
+  const map = new Map<string, Conversation>();
+  const dnsFrames = new Set(evidence.dnsItems?.map((item) => item.packetNo));
+  const httpFrames = new Set(evidence.httpItems?.map((item) => item.packetNo));
   for (const packet of packets) {
     if (!packet.flow || packet.source === "--" || packet.destination === "--") continue;
     const left = networkEndpoint(packet.source, packet.sourcePort);
     const right = networkEndpoint(packet.destination, packet.destinationPort);
     const [endpointA, endpointB] = [left, right].sort();
-    const protocol = packet.transportProtocol ?? packet.protocol;
+    const protocol = pcapPacketTransport(packet) ?? packet.protocol;
     const key = packet.tcpStreamKey ?? `${protocol}|${endpointA}|${endpointB}`;
-    const current = map.get(key) ?? {
+    const current: Conversation = map.get(key) ?? {
       key,
       protocol,
       endpointA,
@@ -981,14 +623,23 @@ export function buildPcapConversations(packets: PcapPacket[]): PcapConversation[
       bytes: 0,
       firstTimestamp: packet.timestamp,
       lastTimestamp: packet.timestamp,
-      risk: []
+      risk: [],
     };
+    if (packet.protocol === "DNS" || dnsFrames.has(packet.no)) (current.applications ??= new Set()).add("DNS");
+    if (packet.protocol === "HTTP" || httpFrames.has(packet.no)) (current.applications ??= new Set()).add("HTTP");
     current.packets += 1;
     current.bytes += packet.captured;
-    current.lastTimestamp = packet.timestamp;
+    recordTimestamp(current, packet.timestamp);
     map.set(key, current);
   }
-  return updatePcapConversationRisk(Array.from(map.values()).sort((a, b) => b.bytes - a.bytes));
+  for (const item of evidence.tlsItems ?? []) {
+    const conversation = map.get(item.streamKey);
+    if (conversation) (conversation.applications ??= new Set()).add("TLS");
+  }
+  const conversations = Array.from(map.values(), ({ applications, ...item }) => applications
+    ? { ...item, applicationProtocols: [...applications].sort() }
+    : item);
+  return updatePcapConversationRisk(conversations.sort((a, b) => b.bytes - a.bytes));
 }
 
 export function buildPcapEndpointStats(packets: PcapPacket[]): PcapEndpointStat[] {
@@ -1015,8 +666,7 @@ export function buildPcapEndpointStats(packets: PcapPacket[]): PcapEndpointStat[
       firstTimestamp: timestamp,
       lastTimestamp: timestamp
     };
-    if (timestamp.localeCompare(current.firstTimestamp) < 0) current.firstTimestamp = timestamp;
-    if (timestamp.localeCompare(current.lastTimestamp) > 0) current.lastTimestamp = timestamp;
+    recordTimestamp(current, timestamp);
     map.set(endpoint, current);
     return current;
   };
@@ -1040,7 +690,7 @@ export function buildPcapEndpointStats(packets: PcapPacket[]): PcapEndpointStat[
     .map((item) => {
       const totalBytes = item.bytesSent + item.bytesReceived;
       const risk = [
-        !isPrivateHost(item.endpoint) ? "public endpoint" : "",
+        isPublicPcapHost(item.endpoint) ? PCAP_PUBLIC_ENDPOINT : "",
         totalBytes > 10 * 1024 * 1024 ? "large byte volume" : "",
         item.ports.has("23") || item.ports.has("21") || item.ports.has("110") || item.ports.has("143") ? "cleartext service" : "",
         item.ports.has("445") || item.ports.has("3389") ? "sensitive internal service" : "",
@@ -1071,12 +721,14 @@ export function buildPcapPortStats(packets: PcapPacket[]): PcapPortStat[] {
       packet.sourcePort == null ? null : { port: packet.sourcePort, endpoint: packet.source },
       packet.destinationPort == null ? null : { port: packet.destinationPort, endpoint: packet.destination }
     ].filter(Boolean) as Array<{ port: number; endpoint: string }>;
-    for (const candidate of candidates) {
-      const protocol = packet.transportProtocol ?? packet.protocol;
+    const protocol = pcapPacketTransport(packet) ?? packet.protocol;
+    for (const [index, candidate] of candidates.entries()) {
       const key = `${protocol}/${candidate.port}`;
       const current = map.get(key) ?? { protocol, port: candidate.port, packets: 0, bytes: 0, endpoints: new Set<string>() };
-      current.packets += 1;
-      current.bytes += packet.captured;
+      if (index === 0 || candidate.port !== candidates[0].port) {
+        current.packets += 1;
+        current.bytes += packet.captured;
+      }
       if (candidate.endpoint && candidate.endpoint !== "--") current.endpoints.add(candidate.endpoint);
       map.set(key, current);
     }
@@ -1103,16 +755,15 @@ export function buildPcapPortStats(packets: PcapPacket[]): PcapPortStat[] {
 }
 
 export function pcapEndpointHost(endpoint: string) {
-  if (/^\[[^\]]+\]/.test(endpoint)) return endpoint.replace(/^\[([^\]]+)\].*$/, "$1");
-  return endpoint.replace(/:\d+$/, "");
+  return parseNetworkEndpoint(endpoint).host;
 }
 
 export function pcapEndpointRisk(endpoint: string) {
-  const host = pcapEndpointHost(endpoint);
+  const { host, port } = parseNetworkEndpoint(endpoint);
   return [
-    isPrivateHost(host) ? "" : "public endpoint",
-    /:23$|:21$|:25$|:110$|:143$|:3389$|:445$|:139$/.test(endpoint) ? "sensitive service port" : "",
-    /:80$/.test(endpoint) ? "cleartext web" : ""
+    isPublicPcapHost(host) ? PCAP_PUBLIC_ENDPOINT : "",
+    port != null && [21, 23, 25, 110, 139, 143, 445, 3389].includes(port) ? "sensitive service port" : "",
+    port === 80 ? "cleartext web" : ""
   ].filter(Boolean);
 }
 
@@ -1169,28 +820,32 @@ export function buildPcapTimeline(packets: PcapPacket[]): PcapTimelineBucket[] {
     .map((packet) => ({ packet, ms: Date.parse(packet.timestamp) }))
     .filter((item) => Number.isFinite(item.ms));
   if (!parsed.length) return [];
-  const first = parsed[0].ms;
-  const last = parsed[parsed.length - 1].ms;
-  const duration = Math.max(1, last - first);
+  let first = parsed[0].ms;
+  let last = first;
+  for (const { ms } of parsed) {
+    first = Math.min(first, ms);
+    last = Math.max(last, ms);
+  }
+  const duration = last - first;
   const targetBuckets = Math.min(48, Math.max(8, Math.ceil(Math.sqrt(parsed.length))));
-  const bucketSize = Math.max(1, Math.ceil(duration / targetBuckets));
-  const buckets = new Map<number, { packets: number; bytes: number; protocols: Map<string, number>; start: number; end: number }>();
+  const bucketSize = Math.ceil((duration + 1) / targetBuckets);
+  const bucketCount = Math.floor(duration / bucketSize) + 1;
+  const buckets = Array.from({ length: bucketCount }, () => ({ packets: 0, bytes: 0, protocols: new Map<string, number>() }));
   for (const { packet, ms } of parsed) {
-    const index = Math.min(targetBuckets - 1, Math.max(0, Math.floor((ms - first) / bucketSize)));
-    const current = buckets.get(index) ?? { packets: 0, bytes: 0, protocols: new Map<string, number>(), start: first + index * bucketSize, end: Math.min(last, first + (index + 1) * bucketSize) };
+    const current = buckets[Math.floor((ms - first) / bucketSize)];
     current.packets += 1;
     current.bytes += packet.captured;
     current.protocols.set(packet.protocol, (current.protocols.get(packet.protocol) ?? 0) + 1);
-    buckets.set(index, current);
   }
-  return Array.from({ length: targetBuckets }, (_, index) => {
-    const current = buckets.get(index) ?? { packets: 0, bytes: 0, protocols: new Map<string, number>(), start: first + index * bucketSize, end: Math.min(last, first + (index + 1) * bucketSize) };
+  return buckets.map((current, index) => {
+    const start = first + index * bucketSize;
+    const end = Math.min(last, start + bucketSize);
     const protocols = Array.from(current.protocols.entries()).sort((a, b) => b[1] - a[1]);
     return {
       index,
-      label: pcapShortTime(new Date(current.start).toISOString()),
-      startTimestamp: new Date(current.start).toISOString(),
-      endTimestamp: new Date(current.end).toISOString(),
+      label: pcapShortTime(new Date(start).toISOString()),
+      startTimestamp: new Date(start).toISOString(),
+      endTimestamp: new Date(end).toISOString(),
       packets: current.packets,
       bytes: current.bytes,
       protocols,
@@ -1210,7 +865,7 @@ export function buildPcapTimelineEvents(
   timeline: PcapTimelineBucket[]
 ) {
   const events: PcapTimelineEvent[] = [];
-  const firstTimestamp = packets[0]?.timestamp ?? "--";
+  const firstTimestamp = packets.find((packet) => packet.timestamp !== "--")?.timestamp ?? "--";
   const packetMap = new Map(packets.map((packet) => [packet.no, packet]));
   const add = (event: PcapTimelineEvent) => {
     const key = `${event.timestamp}|${event.title}|${event.packetNo ?? ""}|${event.detail.slice(0, 160)}`;
@@ -1295,7 +950,7 @@ export function buildPcapTimelineEvents(
     .sort((a, b) => {
       const left = Date.parse(a.timestamp);
       const right = Date.parse(b.timestamp);
-      return (Number.isFinite(left) ? left : 0) - (Number.isFinite(right) ? right : 0);
+      return (Number.isFinite(left) ? left : Infinity) - (Number.isFinite(right) ? right : Infinity);
     })
     .slice(0, 120);
 }
@@ -1367,16 +1022,16 @@ export function buildPcapBriefing(info: {
   ].join("\n");
 }
 
-export function pcapPacketsToCsv(packets: PcapPacket[]) {
+export function pcapPacketsToCsv(packets: readonly PcapPacket[]) {
   const escape = (value: string | number | null) => {
     const text = String(value ?? "");
     return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
   };
   return [
-    ["no", "timestamp", "delta_ms", "captured", "original", "protocol", "source", "source_port", "destination", "destination_port", "flow", "info"].join(","),
+    ["no", "timestamp", "delta_ms", "captured", "original", "protocol", "source", "source_port", "destination", "destination_port", "flow", "info", "byte_offset", "link_type", "transport_protocol", "application_protocols"].join(","),
     ...packets.map((packet) => [
       packet.no,
-      packet.timestamp,
+      packet.timestamp === "--" ? null : packet.timestamp,
       packet.deltaMs,
       packet.captured,
       packet.original,
@@ -1386,7 +1041,11 @@ export function pcapPacketsToCsv(packets: PcapPacket[]) {
       packet.destination,
       packet.destinationPort,
       packet.flow,
-      packet.info
+      packet.info,
+      packet.frameOffset ?? null,
+      packet.linkType ?? null,
+      pcapPacketTransport(packet) ?? null,
+      pcapPacketApplications(packet).join("; "),
     ].map(escape).join(","))
   ].join("\n");
 }
@@ -1409,8 +1068,8 @@ export function pcapConversationsToCsv(conversations: PcapConversation[]) {
     return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
   };
   return [
-    ["protocol", "endpoint_a", "endpoint_b", "packets", "bytes", "first_timestamp", "last_timestamp", "risk"].join(","),
-    ...conversations.map((item) => [item.protocol, item.endpointA, item.endpointB, item.packets, item.bytes, item.firstTimestamp, item.lastTimestamp, item.risk.join("; ")].map(escape).join(","))
+    ["protocol", "endpoint_a", "endpoint_b", "packets", "bytes", "first_timestamp", "last_timestamp", "risk", "application_protocols"].join(","),
+    ...conversations.map((item) => [item.protocol, item.endpointA, item.endpointB, item.packets, item.bytes, item.firstTimestamp, item.lastTimestamp, item.risk.join("; "), item.applicationProtocols?.join("; ") ?? ""].map(escape).join(","))
   ].join("\n");
 }
 
@@ -1454,9 +1113,10 @@ export function pcapHttpToCsv(items: PcapHttpItem[]) {
     return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
   };
   const includeHashes = items.some((item) => Boolean(item.bodySha256 && item.bodySha256 !== "--"));
+  const includeCoverage = items.some((item) => item.bodyState !== undefined || item.expectedBodySize !== undefined);
   return [
-    ["packet_no", "timestamp", "source", "destination", "method", "host", "path", "line", "user_agent", "content_type", "body_size", ...(includeHashes ? ["body_sha256"] : []), "risk"].join(","),
-    ...items.map((item) => [item.packetNo, item.timestamp, item.source, item.destination, item.method, item.host, item.path, item.line, item.userAgent, item.contentType, item.bodySize, ...(includeHashes ? [item.bodySha256] : []), item.risk.join("; ")].map(escape).join(","))
+    ["packet_no", "timestamp", "source", "destination", "method", "host", "path", "line", "user_agent", "content_type", "body_size", ...(includeCoverage ? ["body_state", "expected_body_size"] : []), ...(includeHashes ? ["body_sha256"] : []), "risk"].join(","),
+    ...items.map((item) => [item.packetNo, item.timestamp, item.source, item.destination, item.method, item.host, item.path, item.line, item.userAgent, item.contentType, item.bodySize, ...(includeCoverage ? [item.bodyState ?? "", item.expectedBodySize ?? ""] : []), ...(includeHashes ? [item.bodySha256] : []), item.risk.join("; ")].map(escape).join(","))
   ].join("\n");
 }
 
@@ -1465,9 +1125,17 @@ export function pcapDnsToCsv(items: PcapDnsItem[]) {
     const text = String(value);
     return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
   };
+  const includeMessage = items.some((item) => item.transport);
+  const header = ["packet_no", "timestamp", "source", "destination", "name", "type"];
+  if (includeMessage) header.push("transport", "role", "transaction_id", "response_code", "truncated", "end_packet_no", "answer_count", "answers");
   return [
-    ["packet_no", "timestamp", "source", "destination", "name", "type"].join(","),
-    ...items.map((item) => [item.packetNo, item.timestamp, item.source, item.destination, item.name, item.type].map(escape).join(","))
+    header.join(","),
+    ...items.map((item) => {
+      const fields = [item.packetNo, item.timestamp, item.source, item.destination, item.name, item.type];
+      if (includeMessage) fields.push(item.transport ?? "", item.role ?? "", item.transactionId ?? "", item.responseCode ?? "",
+        item.truncated == null ? "" : String(item.truncated), item.endPacketNo ?? "", item.answerCount ?? "", item.answers ? JSON.stringify(item.answers) : "");
+      return fields.map(escape).join(",");
+    })
   ].join("\n");
 }
 
@@ -1500,12 +1168,17 @@ export function pcapReportText(pcap: PcapInfo) {
     ...(pcap.events.length ? pcap.events.slice(0, 40).map((item) => `- [${item.level}] ${item.timestamp}${item.packetNo ? ` #${item.packetNo}` : ""} ${item.title}: ${limitReportText(item.detail, 800)}`) : ["- none"]),
     "",
     "## Top Conversations",
-    ...(pcap.conversations.length ? pcap.conversations.slice(0, 50).map((item) => `- ${item.protocol} ${item.endpointA} <-> ${item.endpointB} packets=${item.packets} bytes=${formatBytes(item.bytes)}${item.risk.length ? ` notes=${item.risk.join(", ")}` : ""}`) : ["- none"]),
+    ...(pcap.conversations.length ? pcap.conversations.slice(0, 50).map((item) => `- ${item.protocol} ${item.endpointA} <-> ${item.endpointB} packets=${item.packets} bytes=${formatBytes(item.bytes)}${item.applicationProtocols?.length ? ` applications=${item.applicationProtocols.join(", ")}` : ""}${item.risk.length ? ` notes=${item.risk.join(", ")}` : ""}`) : ["- none"]),
     "",
     "## Top Endpoints",
     ...(pcap.endpoints.length ? pcap.endpoints.slice(0, 40).map((item) => `- ${item.endpoint} sent=${formatBytes(item.bytesSent)} received=${formatBytes(item.bytesReceived)} packets=${item.packetsSent + item.packetsReceived}${item.risk.length ? ` notes=${item.risk.join(", ")}` : ""}`) : ["- none"]),
     "",
     "## Top Services",
+    ...(pcap.summary?.serviceStats?.length ? pcap.summary.serviceStats.slice(0, 40).map((item) => `- ${item.protocol}/${item.port} packets=${item.packets} bytes=${formatBytes(item.bytes)} endpoints=${item.endpoints.slice(0, 8).join(", ")}`) : ["- none"]),
+    ...(pcap.summary?.unattributedTransport?.packets ? [`- Service undetermined: ${pcap.summary.unattributedTransport.packets} packet(s), ${formatBytes(pcap.summary.unattributedTransport.bytes)}`] : []),
+    "",
+    "## Observed Ports",
+    "A packet with distinct source and destination ports can appear in two rows.",
     ...(pcap.portStats.length ? pcap.portStats.slice(0, 40).map((item) => `- ${item.protocol}/${item.port} packets=${item.packets} bytes=${formatBytes(item.bytes)} endpoints=${item.endpoints.slice(0, 8).join(", ")}${item.risk.length ? ` notes=${item.risk.join(", ")}` : ""}`) : ["- none"]),
     "",
     "## HTTP Extracted Files",
@@ -1524,6 +1197,7 @@ export function serializablePcapInfo(pcap: PcapInfo) {
     ...pcap,
     packets: pcap.packets.map(({ payloadBytes, ...packet }) => ({
       ...packet,
+      hexPreview: packet.hexPreview ?? hexPreview(payloadBytes, 256),
       payloadBytes: {
         size: payloadBytes.length
       }
@@ -1538,9 +1212,8 @@ export function serializablePcapInfo(pcap: PcapInfo) {
   };
 }
 
-// Packet payload previews are already represented by payloadPreview/hexPreview.
-// Workspace snapshots keep a bounded amount of raw data so a large capture does
-// not turn IndexedDB into a second copy of the evidence file.
+// Preserve text previews and a bounded amount of stream and extracted-file data.
+// The open capture supplies original frame bytes on demand.
 const MAX_PERSISTED_STREAM_BYTES = 8 * 1024 * 1024;
 const MAX_PERSISTED_EXTRACTED_BYTES = 8 * 1024 * 1024;
 
@@ -1572,7 +1245,7 @@ export function persistablePcapInfo(pcap: PcapInfo): PcapInfo {
   });
   return {
     ...pcap,
-    packets: pcap.packets.map((packet) => ({ ...packet, payloadBytes: new Uint8Array() })),
+    packets: pcap.packets.map((packet) => packet.payloadBytes.length ? { ...packet, payloadBytes: EMPTY_PACKET_PAYLOAD } : packet),
     tcpStreams,
     extractedFiles,
     streamBytesLimited,
@@ -1587,15 +1260,17 @@ export function pcapEndpointForPacket(packet: PcapPacket, side: "source" | "dest
 }
 
 export function pcapConversationPacketMatch(conversation: PcapConversation, packet: PcapPacket) {
+  if (packet.tcpStreamKey && packet.tcpStreamKey !== conversation.key) return false;
+  const protocol = pcapPacketTransport(packet) ?? packet.protocol;
+  if (protocol !== conversation.protocol && (conversation.applicationProtocols != null
+    || (packet.transportProtocol ?? packet.protocol) !== conversation.protocol)) return false;
   const source = pcapEndpointForPacket(packet, "source");
   const destination = pcapEndpointForPacket(packet, "destination");
-  return (packet.tcpStreamKey ? packet.tcpStreamKey === conversation.key : (packet.transportProtocol ?? packet.protocol) === conversation.protocol) &&
-    ((source === conversation.endpointA && destination === conversation.endpointB) || (source === conversation.endpointB && destination === conversation.endpointA));
+  return (source === conversation.endpointA && destination === conversation.endpointB) || (source === conversation.endpointB && destination === conversation.endpointA);
 }
 
 export function pcapConversationHostSet(conversation: PcapConversation) {
-  const stripPort = (value: string) => value.replace(/:\d+$/, "");
-  return new Set([stripPort(conversation.endpointA), stripPort(conversation.endpointB), conversation.endpointA, conversation.endpointB]);
+  return new Set([pcapEndpointHost(conversation.endpointA), pcapEndpointHost(conversation.endpointB), conversation.endpointA, conversation.endpointB]);
 }
 
 export function pcapTriageCards(pcap: PcapInfo) {
@@ -1603,7 +1278,7 @@ export function pcapTriageCards(pcap: PcapInfo) {
   const warn = pcap.findings.filter((finding) => finding.level === "warn").length;
   const topFlow = pcap.conversations[0];
   const topEndpoint = pcap.endpoints[0];
-  const cleartext = pcap.httpItems.length + pcap.portStats.filter((item) => [21, 23, 25, 80, 110, 143].includes(item.port)).length;
+  const cleartext = pcap.httpItems.length + (pcap.summary?.serviceStats ?? []).filter((item) => [21, 23, 25, 80, 110, 143].includes(item.port)).length;
   return [
     {
       label: "Notes",
@@ -1695,21 +1370,21 @@ export function pcapEvidenceMatrixRows(info: {
   rows.push({
     area: "Top Endpoint",
     verdict: topEndpoint ? `${pcapTrafficShare(topEndpoint.bytesSent + topEndpoint.bytesReceived, totalBytes)} of bytes` : "无端点",
-    level: topEndpoint?.risk.length || (topEndpoint && !isPrivateHost(pcapHostOnly(topEndpoint.endpoint)) && topEndpoint.bytesSent > topEndpoint.bytesReceived * 2) ? "warn" : "info",
+    level: topEndpoint?.risk.length || (topEndpoint && isPublicPcapHost(pcapHostOnly(topEndpoint.endpoint)) && topEndpoint.bytesSent > topEndpoint.bytesReceived * 2) ? "warn" : "info",
     metric: topEndpoint ? `${formatBytes(topEndpoint.bytesSent)} sent / ${formatBytes(topEndpoint.bytesReceived)} received` : "--",
     evidence: topEndpoint ? `${topEndpoint.endpoint}; protocols=${topEndpoint.protocols.join(", ") || "--"}; ports=${topEndpoint.ports.slice(0, 8).join(", ") || "--"}${topEndpoint.risk.length ? `; ${topEndpoint.risk.join(" / ")}` : ""}` : "No endpoint stats.",
     action: topEndpoint ? "优先判断该端点是内网主机、外部服务器还是异常高上传目标。" : "检查解析范围。"
   });
 
   rows.push({
-    area: "Services",
-    verdict: riskyServices.length || cleartextServices.length ? "存在需检查服务" : "未见明显服务提示",
+    area: "Observed Ports",
+    verdict: riskyServices.length || cleartextServices.length ? "存在需检查端口" : "未见明显端口提示",
     level: riskyServices.length || cleartextServices.length ? "warn" : "info",
     metric: topService ? `${topService.protocol}/${topService.port} ${formatBytes(topService.bytes)}` : "--",
     evidence: [
-      topService ? `Top ${topService.protocol}/${topService.port}, endpoints=${topService.endpoints.slice(0, 6).join(", ")}` : "No service stats",
-      riskyServices.length ? `${riskyServices.length} service note(s)` : "",
-      cleartextServices.length ? `${cleartextServices.length} cleartext service marker(s)` : ""
+      topService ? `Top ${topService.protocol}/${topService.port}, endpoints=${topService.endpoints.slice(0, 6).join(", ")}` : "No observed ports",
+      riskyServices.length ? `${riskyServices.length} port note(s)` : "",
+      cleartextServices.length ? `${cleartextServices.length} ports associated with cleartext protocols` : ""
     ].filter(Boolean).join("; "),
     action: "优先检查明文、管理端口、文件传输和异常高流量服务。"
   });
@@ -1795,12 +1470,12 @@ export function pcapWorkItemRows(pcap: PcapInfo) {
       action: "Identify highest traffic hosts and cleartext/private/public boundary markers."
     },
     {
-      section: "Services",
+      section: "Observed Ports",
       count: pcap.portStats.length,
       primary: pcap.portStats[0] ? `${pcap.portStats[0].protocol}/${pcap.portStats[0].port}` : "--",
       volume: pcap.portStats[0] ? formatBytes(pcap.portStats[0].bytes) : "--",
       risk: riskCount(pcap.portStats),
-      action: "Prioritize cleartext, admin, file-transfer, and unusual high-volume service ports."
+      action: "Check which observed ports correspond to identified services."
     },
     {
       section: "HTTP",
@@ -1897,6 +1572,7 @@ export function pcapWorkbenchBundle(pcap: PcapInfo) {
     topConversations: pcap.conversations.slice(0, 200),
     topEndpoints: pcap.endpoints.slice(0, 200),
     services: pcap.portStats.slice(0, 200),
+    serviceAttribution: pcap.summary?.serviceStats ?? [],
     http: pcap.httpItems,
     dns: pcap.dnsItems,
     extractedFiles: pcap.extractedFiles.map(({ bytes, ...item }) => ({
@@ -1911,15 +1587,15 @@ export function pcapWorkbenchBundle(pcap: PcapInfo) {
 
 export function pcapRelatedForConversation(pcap: PcapInfo, conversation: PcapConversation | null) {
   if (!conversation) return { packets: [] as PcapPacket[], http: [] as PcapHttpItem[], dns: [] as PcapDnsItem[], files: [] as PcapExtractedFile[], iocs: [] as IocRecord[] };
-  const hosts = pcapConversationHostSet(conversation);
+  const hosts = new Set(Array.from(pcapConversationHostSet(conversation), pcapEndpointIdentity));
   const packets = pcap.packets.filter((packet) => pcapConversationPacketMatch(conversation, packet));
   const packetNos = new Set(packets.map((packet) => packet.no));
-  const hostMatch = (value: string) => Array.from(hosts).some((host) => host && value.includes(host));
+  const indexedNos = new Set(pcap.packets.map((packet) => packet.no));
   return {
     packets,
-    http: pcap.httpItems.filter((item) => packetNos.has(item.packetNo) || hostMatch(`${item.source} ${item.destination} ${item.host}`)).slice(0, 120),
-    dns: pcap.dnsItems.filter((item) => packetNos.has(item.packetNo) || hostMatch(`${item.source} ${item.destination} ${item.name}`)).slice(0, 120),
-    files: pcap.extractedFiles.filter((item) => packetNos.has(item.packetNo) || hostMatch(`${item.source} ${item.destination} ${item.host}`)).slice(0, 60),
-    iocs: pcap.iocs.filter((item) => hostMatch(`${item.value} ${item.normalized} ${item.context}`)).slice(0, 80)
+    http: pcap.httpItems.filter((item) => packetNos.has(item.packetNo) || (!indexedNos.has(item.packetNo) && item.streamKey === conversation.key)).slice(0, 120),
+    dns: pcap.dnsItems.filter((item) => packetNos.has(item.packetNo)).slice(0, 120),
+    files: pcap.extractedFiles.filter((item) => packetNos.has(item.packetNo)).slice(0, 60),
+    iocs: pcap.iocs.filter((item) => [item.normalized, item.value].some((value) => hosts.has(pcapEndpointIdentity(value)))).slice(0, 80)
   };
 }

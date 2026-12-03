@@ -2,7 +2,15 @@
 
 [Documentation](../README.md) · [Changelog](../../CHANGELOG.md) · [Release process](../RELEASE.md)
 
-## Stable release
+## Current source
+
+- [v1.0.3 changes](../../CHANGELOG.md#103)
+
+## Published release notes
+
+- [1.0.3](v1.0.3.md) and [validation record](v1.0.3-audit.md) — IPv6 lookup, CyberChef 11.6.0, and improved decoding, PCAP and Android workspaces.
+
+- [1.0.2](v1.0.2.md) and [validation record](v1.0.2-audit.md) — open the complete offline package directly from `index.html`.
 
 - [1.0.0](v1.0.0.md) — complete offline distribution, clearer EXIF/HEIC workflows and offline Chinese conversion.
 - [1.0.0 validation record](v1.0.0-audit.md) — exact test/audit scope and limitations.

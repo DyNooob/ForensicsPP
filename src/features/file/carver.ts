@@ -20,6 +20,7 @@
  */
 
 import { findPngCandidates } from "./pngRepair";
+import { readZipEndRecord } from "../archive/zipDirectory";
 
 export type CarverConfidence = "low" | "medium" | "high";
 
@@ -123,34 +124,25 @@ function pdfExtent(bytes: Uint8Array, offset: number) {
   return { size: cursor - offset, extent: "heuristic" as const, confidence: "medium" as const, detail: "First PDF EOF marker" };
 }
 
-function zipExtent(bytes: Uint8Array, offset: number) {
-  const view = viewFor(bytes);
-  let cursor = offset + 4;
-  const searchEnd = Math.min(bytes.length, offset + 512 * 1024 * 1024);
-  while (cursor + 22 <= searchEnd) {
-    const eocd = findSequence(bytes, [0x50, 0x4b, 0x05, 0x06], cursor, searchEnd);
-    if (eocd < 0) return null;
-    const commentLength = view.getUint16(eocd + 20, true);
-    const centralDirectorySize = view.getUint32(eocd + 12, true);
-    const centralDirectoryOffset = view.getUint32(eocd + 16, true);
-    const end = eocd + 22 + commentLength;
-    const centralDirectoryStart = offset + centralDirectoryOffset;
-    const centralDirectoryEnd = centralDirectoryStart + centralDirectorySize;
-    // EOCD offsets are relative to the beginning of this ZIP. Requiring the
-    // central-directory range to resolve from the candidate start prevents
-    // arbitrary PK\x03\x04 local-file headers inside a larger ZIP from being
-    // misreported as independent embedded archives.
-    const centralDirectoryLooksValid = centralDirectorySize === 0
-      ? centralDirectoryStart === eocd
-      : centralDirectoryStart >= offset + 4
-        && centralDirectoryEnd <= eocd
-        && matchAt(bytes, centralDirectoryStart, [0x50, 0x4b, 0x01, 0x02]);
-    if (end <= bytes.length && centralDirectoryLooksValid) {
-      return { size: end - offset, extent: "exact" as const };
+function indexZipExtents(bytes: Uint8Array, start: number) {
+  const archives = new Map<number, { size: number; extent: "exact"; confidence: "high" }>();
+  for (let marker = bytes.indexOf(0x50, start); marker >= 0 && marker + 22 <= bytes.length; marker = bytes.indexOf(0x50, marker + 1)) {
+    if (bytes[marker + 1] !== 0x4b || bytes[marker + 2] !== 0x05 || bytes[marker + 3] !== 0x06) continue;
+    const end = readZipEndRecord(bytes, marker, 0, bytes.length);
+    if (!end?.declaredEntries || end.archiveOffset < start || end.directoryOffset < 30) continue;
+    const size = end.endOffset - end.archiveOffset;
+    if (size > 512 * 1024 * 1024 ||
+        !matchAt(bytes, end.archiveOffset, [0x50, 0x4b, 0x03, 0x04]) ||
+        !matchAt(bytes, end.archiveOffset + end.directoryOffset, [0x50, 0x4b, 0x01, 0x02])) continue;
+    if (size > (archives.get(end.archiveOffset)?.size ?? 0)) {
+      archives.set(end.archiveOffset, { size, extent: "exact", confidence: "high" });
     }
-    cursor = eocd + 4;
   }
-  return null;
+  return archives;
+}
+
+function zipExtent(bytes: Uint8Array, offset: number) {
+  return indexZipExtents(bytes, offset).get(offset) ?? null;
 }
 
 function sqliteExtent(bytes: Uint8Array, offset: number) {
@@ -230,6 +222,7 @@ function elfExtent(bytes: Uint8Array, offset: number) {
   const is64 = bytes[offset + 4] === 2;
   const little = bytes[offset + 5] === 1;
   if (!(is64 || bytes[offset + 4] === 1) || !(little || bytes[offset + 5] === 2)) return null;
+  if (is64 && offset + 64 > bytes.length) return null;
   const number = (relative: number, width: 4 | 8) => width === 8 ? Number(view.getBigUint64(offset + relative, little)) : view.getUint32(offset + relative, little);
   const phoff = number(is64 ? 32 : 28, is64 ? 8 : 4);
   const shoff = number(is64 ? 40 : 32, is64 ? 8 : 4);
@@ -237,7 +230,7 @@ function elfExtent(bytes: Uint8Array, offset: number) {
   const phnum = view.getUint16(offset + (is64 ? 56 : 44), little);
   const shentsize = view.getUint16(offset + (is64 ? 58 : 46), little);
   const shnum = view.getUint16(offset + (is64 ? 60 : 48), little);
-  if (phnum > 4096 || shnum > 65535) return null;
+  if (phnum > 4096 || (phnum > 0 && phentsize < (is64 ? 56 : 32))) return null;
   let end = Math.max(is64 ? 64 : 52, phoff + phentsize * phnum, shoff + shentsize * shnum);
   if (phoff && phentsize && phoff + phentsize * phnum <= bytes.length - offset) {
     for (let index = 0; index < phnum; index += 1) {
@@ -378,14 +371,16 @@ function tiffExtent(bytes: Uint8Array, offset: number) {
   // The first IFD offset (4 bytes) sits at offset + 4; reject positions too
   // close to EOF before reading it to avoid an out-of-bounds DataView access.
   if (offset + 8 > bytes.length) return null;
-  const view = viewFor(bytes);
+  // IFD links and all strip, tile and JPEG payload offsets are relative to the TIFF header.
+  const source = bytes.subarray(offset);
+  const view = viewFor(source);
   const u16 = (o: number) => view.getUint16(o, little);
   const u32 = (o: number) => view.getUint32(o, little);
   const typeSize: Record<number, number> = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8 };
-  let maxEnd = offset + 8;
+  let maxEnd = 8;
   const readValues = (dataOffset: number, type: number, count: number): number[] => {
     const size = typeSize[type] ?? 0;
-    if (!size || count > 0x400000 || dataOffset + size * count > bytes.length) return [];
+    if (!size || count > 0x400000 || dataOffset + size * count > source.length) return [];
     const out: number[] = [];
     for (let i = 0; i < count; i += 1) {
       const o = dataOffset + i * size;
@@ -398,15 +393,15 @@ function tiffExtent(bytes: Uint8Array, offset: number) {
     return out;
   };
   const visited = new Set<number>();
-  let current = u32(offset + 4);
-  for (let guard = 0; guard < 64 && current >= 8 && current + 2 <= bytes.length && !visited.has(current); guard += 1) {
+  let current = u32(4);
+  for (let guard = 0; guard < 64 && current >= 8 && current + 2 <= source.length && !visited.has(current); guard += 1) {
     visited.add(current);
     const entries = u16(current);
     maxEnd = Math.max(maxEnd, current + 2 + entries * 12);
     const tags: Record<number, { type: number; count: number; dataOffset: number; inlined: boolean }> = {};
     for (let i = 0; i < entries; i += 1) {
       const entry = current + 2 + i * 12;
-      if (entry + 12 > bytes.length) break;
+      if (entry + 12 > source.length) break;
       const tag = u16(entry);
       const type = u16(entry + 2);
       const count = u32(entry + 4);
@@ -423,19 +418,20 @@ function tiffExtent(bytes: Uint8Array, offset: number) {
       const lengths = readValues(len.dataOffset, len.type, len.count);
       for (let i = 0; i < Math.min(offsets.length, lengths.length); i += 1) {
         const end = offsets[i] + lengths[i];
-        if (end > 0 && end <= bytes.length) maxEnd = Math.max(maxEnd, end);
+        if (Number.isSafeInteger(end) && end > 0 && end <= source.length) maxEnd = Math.max(maxEnd, end);
       }
     }
     const nextOffset = current + 2 + entries * 12;
     // The declared entry count may describe an IFD that extends past EOF; guard
     // the next-IFD offset read so a truncated/crafted TIFF cannot throw.
-    if (nextOffset + 4 > bytes.length) break;
+    if (nextOffset + 4 > source.length) break;
+    maxEnd = Math.max(maxEnd, nextOffset + 4);
     const next = u32(nextOffset);
     if (!next) break;
     current = next;
   }
-  if (maxEnd <= offset + 8 || maxEnd > bytes.length) return null;
-  return { size: maxEnd - offset, extent: "structural", confidence: "medium", detail: "TIFF IFD chain + strip/tile data extents" } as const;
+  if (maxEnd <= 8 || maxEnd > source.length) return null;
+  return { size: maxEnd, extent: "structural", confidence: "medium", detail: "TIFF IFD chain + strip/tile data extents" } as const;
 }
 
 function mp4Extent(bytes: Uint8Array, offset: number) {
@@ -469,22 +465,30 @@ function mp4Extent(bytes: Uint8Array, offset: number) {
 }
 
 function oggExtent(bytes: Uint8Array, offset: number) {
+  const view = viewFor(bytes);
+  const activeStreams = new Set<number>();
   let cursor = offset;
   let lastEnd = offset;
   for (let guard = 0; guard < 100_000 && cursor + 27 <= bytes.length; guard += 1) {
     if (ascii(bytes, cursor, 4) !== "OggS") break;
-    if (bytes[cursor + 4] > 7) break;
+    if (bytes[cursor + 4] !== 0) break;
     const segments = bytes[cursor + 26];
     const tableStart = cursor + 27;
     if (tableStart + segments > bytes.length) break;
-    let pageBytes = 27 + 1 + segments;
+    let pageBytes = 27 + segments;
     for (let i = 0; i < segments; i += 1) pageBytes += bytes[tableStart + i];
     const pageEnd = cursor + pageBytes;
     // A page whose declared segment table extends past EOF is truncated; keep
     // the last fully-valid page instead of reporting a size beyond the buffer.
     if (pageEnd > bytes.length) break;
     lastEnd = pageEnd;
-    if ((bytes[cursor + 5] & 0x04) !== 0) break;
+    const serial = view.getUint32(cursor + 14, true);
+    if ((bytes[cursor + 5] & 0x04) !== 0) {
+      activeStreams.delete(serial);
+      if (!activeStreams.size) break;
+    } else {
+      activeStreams.add(serial);
+    }
     cursor = lastEnd;
   }
   if (lastEnd <= offset) return null;
@@ -612,6 +616,8 @@ export function scanCarvableObjects(bytes: Uint8Array, options: ScanCarverOption
   type Candidate = { format: CarverFormatDefinition; offset: number; preset?: { size: number; extent: CarverExtent; confidence: CarverConfidence; detail?: string; repaired?: boolean; repairNote?: string; repairedBytes?: Uint8Array } };
   const candidates: Candidate[] = [];
   const seen = new Set<string>();
+  let zipExtents: ReturnType<typeof indexZipExtents> | undefined;
+  let oggEnd = 0;
   for (let magicPosition = startOffset; magicPosition < bytes.length && candidates.length < maxHits; magicPosition += 1) {
     const rows = byFirstByte.get(bytes[magicPosition]);
     if (!rows) continue;
@@ -619,11 +625,21 @@ export function scanCarvableObjects(bytes: Uint8Array, options: ScanCarverOption
       const offset = magicPosition - (format.magicOffset ?? 0);
       if (offset < startOffset || !matchAt(bytes, magicPosition, format.magic)) continue;
       const key = `${format.label}:${offset}`;
-      if (seen.has(key) || (format.validate && !format.validate(bytes, offset))) continue;
+      if (seen.has(key)) continue;
+      let preset: Candidate["preset"];
+      if (format.label === "ZIP") {
+        zipExtents ??= indexZipExtents(bytes, startOffset);
+        preset = zipExtents.get(offset);
+        if (!preset) continue;
+      } else if (format.label === "Ogg") {
+        if (offset < oggEnd) continue;
+        preset = oggExtent(bytes, offset) ?? undefined;
+        if (preset) oggEnd = offset + preset.size;
+      } else if (format.validate && !format.validate(bytes, offset)) continue;
       // Defer to the tolerant PNG result for this offset.
       if (format.label === "PNG" && pngCovered.has(offset)) continue;
       seen.add(key);
-      candidates.push({ format, offset });
+      candidates.push({ format, offset, preset });
       if (candidates.length >= maxHits) break;
     }
   }

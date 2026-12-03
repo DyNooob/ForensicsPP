@@ -19,8 +19,8 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { gunzipSync } from "fflate";
-import { parseZipCentralDirectory, type ZipDirectoryEntry } from "./zipDirectory";
+import { inflateCompressedStream } from "./compressedStream";
+import { parseZipCentralDirectory, type ZipDirectory, type ZipDirectoryEntry } from "./zipDirectory";
 import { parseTar, detectTar } from "./tar";
 import { parseCpio, detectCpio } from "./cpio";
 
@@ -30,6 +30,7 @@ export type ArchiveParseResult = {
   format: ArchiveFormat;
   entries: ZipDirectoryEntry[];
   skipped: number;
+  directoryIssue?: ZipDirectory["issue"];
   contentBytes: Uint8Array;
   gzipped: boolean;
 };
@@ -56,11 +57,10 @@ export function parseArchive(bytes: Uint8Array, maxEntries = 2000): ArchiveParse
   let contentBytes = bytes;
   let gzipped = false;
   if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
-    contentBytes = gunzipSync(bytes);
+    const expanded = inflateCompressedStream(bytes, "gzip", DECOMPRESSED_CAP);
+    if (!expanded) throw new Error("Decompressed archive exceeds the 512 MiB safety limit.");
+    contentBytes = expanded;
     gzipped = true;
-    if (contentBytes.length > DECOMPRESSED_CAP) {
-      throw new Error("Decompressed archive exceeds the 512 MiB safety limit.");
-    }
   }
 
   if (detectCpio(contentBytes)) {
@@ -69,6 +69,7 @@ export function parseArchive(bytes: Uint8Array, maxEntries = 2000): ArchiveParse
       format: "cpio",
       entries: parsed.entries.map((entry) => toZipEntry(entry.name, entry.size, entry.dataOffset, entry.dataLength)),
       skipped: parsed.skipped,
+      directoryIssue: parsed.incomplete ? "malformed" : parsed.skipped ? "entry-limit" : undefined,
       contentBytes,
       gzipped
     };
@@ -76,11 +77,12 @@ export function parseArchive(bytes: Uint8Array, maxEntries = 2000): ArchiveParse
 
   if (detectTar(contentBytes)) {
     const parsed = parseTar(contentBytes, maxEntries);
-    if (parsed.entries.length > 0) {
+    if (parsed.entries.length || parsed.incomplete) {
       return {
         format: "tar",
         entries: parsed.entries.map((entry) => toZipEntry(entry.name, entry.size, entry.dataOffset, entry.dataLength)),
         skipped: parsed.skipped,
+        directoryIssue: parsed.incomplete ? "malformed" : parsed.skipped ? "entry-limit" : undefined,
         contentBytes,
         gzipped
       };
@@ -88,8 +90,11 @@ export function parseArchive(bytes: Uint8Array, maxEntries = 2000): ArchiveParse
   }
 
   const directory = parseZipCentralDirectory(contentBytes, maxEntries);
-  if (directory && directory.entries.length > 0) {
-    return { format: "zip", entries: directory.entries, skipped: directory.skipped, contentBytes, gzipped };
+  if (directory) {
+    return {
+      format: "zip", entries: directory.entries, skipped: directory.skipped,
+      directoryIssue: directory.issue, contentBytes, gzipped
+    };
   }
 
   return null;

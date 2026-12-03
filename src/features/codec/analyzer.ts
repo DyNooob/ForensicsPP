@@ -20,17 +20,34 @@
  */
 
 import { decodeWords } from "postal-mime";
+import { decodeHTML } from "entities";
 import type { IocRecord } from "../../models";
 import { base64UrlDecode } from "../../utils/base64";
 import { hexPreview } from "../../utils/binary";
 import { detectHashType } from "../../utils/hash";
 import { safeDecodeURIComponent } from "../../utils/url";
-import { chineseTelegraphMap, coreValues } from "./constants";
-import { caesar, morseDecode } from "../crypto/algorithms";
-import { base32Decode, base32Encode, base58Decode, base58Encode, decodeQuotedPrintableText, emailIocRecords, quotedPrintableEncode } from "../email/workbench";
+import { chineseTelegraphMap, CodecInputError, coreValues, isCodecLetterKey } from "./constants";
+import { base64ToBytes, decodeCodecCharset, encodeBytesAsBase64, isCodecByteFormat, readCodecBytes, type CodecCharset } from "./byteFormats";
+import { atbash, caesar, morseDecode, morseEncode, railFence, railFenceDecode, rot47, vigenere } from "../crypto/algorithms";
+import { base32Decode, base58Decode, base58Encode, decodeQuotedPrintableText, emailIocRecords, quotedPrintableEncode } from "../email/workbench";
+import { encodeBase45, encodeBase85, encodeCodecBase32, encodeRadixBytes } from "./radixFormats";
+import { encodeBase91, encodeEmojiBytes, encodeLineArmor } from "./armoredFormats";
+import { decodeCodePoints, decodeLetterCode, encodeCodePoints, encodeLetterCode, readTranspositionKey, scytale } from "./classicFormats";
+import { markCodecCharacters } from "./textInspection";
+
+const MAX_BASE58_INPUT = 32 * 1024;
 import { extractIocs } from "../ioc/analyzer";
 
-function transformText(operation: string, input: string) {
+function transformText(operation: string, input: string, key = "", charset?: CodecCharset) {
+  if ((operation === "base58d" || operation === "base58e") &&
+    (input.length > MAX_BASE58_INPUT || new TextEncoder().encode(input).byteLength > MAX_BASE58_INPUT)) {
+    throw new CodecInputError("codecBase58Limit");
+  }
+  if (isCodecByteFormat(operation)) {
+    const bytes = readCodecBytes(operation, input);
+    if (charset || operation === "b64ud") return decodeCodecCharset(bytes, charset ?? "utf-8");
+    return new TextDecoder().decode(bytes);
+  }
   if (operation === "autocodec") return autoDetectCodec(input);
   if (operation === "utf8hex") return encodedBytesReport(input, "utf-8");
   if (operation === "utf16lehex") return encodedBytesReport(input, "utf-16le");
@@ -45,9 +62,34 @@ function transformText(operation: string, input: string) {
   if (operation === "iso88591d") return decodeBytesWithEncoding(codecInputToBytes(input), "iso-8859-1");
   if (operation === "windows1252d") return decodeBytesWithEncoding(codecInputToBytes(input), "windows-1252");
   if (operation === "b64e") return base64EncodeText(input);
-  if (operation === "b64d") return base64DecodeLoose(input);
   if (operation === "b64ue") return base64EncodeText(input).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-  if (operation === "b64ud") return base64UrlDecode(input);
+  if (operation === "caesare" || operation === "caesard") {
+    const shift = Number(key.trim());
+    if (!/^\d{1,2}$/.test(key.trim()) || shift > 25) throw new CodecInputError("codecInvalidShift");
+    return caesar(input, operation === "caesard" ? -shift : shift);
+  }
+  if (operation === "vigeneree" || operation === "vigenered") {
+    if (!isCodecLetterKey(key)) throw new CodecInputError("codecInvalidKey");
+    return vigenere(input, key, operation === "vigenered");
+  }
+  if (operation === "atbash") return atbash(input);
+  if (operation === "rot47") return rot47(input);
+  if (operation === "rot5" || operation === "rot18") {
+    const text = operation === "rot18" ? caesar(input, 13) : input;
+    return text.replace(/[0-9]/g, (digit) => String((Number(digit) + 5) % 10));
+  }
+  if (operation === "railfencee" || operation === "railfenced") {
+    const rails = readTranspositionKey(key);
+    return operation === "railfencee" ? railFence(input, rails) : railFenceDecode(input, rails);
+  }
+  if (operation === "scytalee" || operation === "scytaled") return scytale(input, readTranspositionKey(key), operation === "scytaled");
+  const letterCode = /^(bacon|a1z26|polybius|tap|nato)(e|d)$/.exec(operation);
+  if (letterCode) {
+    const format = letterCode[1] as Parameters<typeof encodeLetterCode>[1];
+    return letterCode[2] === "e" ? encodeLetterCode(input, format) : decodeLetterCode(input, format);
+  }
+  if (operation === "morsee") return morseEncode(input);
+  if (operation === "morsed") return morseDecode(input);
   if (operation === "base100e") {
     return Array.from(new TextEncoder().encode(input))
       .map((byte) => String.fromCodePoint(0x1f300 + byte))
@@ -60,47 +102,46 @@ function transformText(operation: string, input: string) {
       .map((point) => point - 0x1f300);
     return new TextDecoder().decode(new Uint8Array(bytes));
   }
-  if (operation === "base32e") return base32Encode(input);
-  if (operation === "base32d") return base32Decode(input);
+  if (operation === "base32e" || operation === "base32hexe") return encodeCodecBase32(new TextEncoder().encode(input), operation === "base32hexe");
+  if (operation === "base45e") return encodeBase45(new TextEncoder().encode(input));
+  if (operation === "ascii85e" || operation === "z85e") return encodeBase85(new TextEncoder().encode(input), operation === "ascii85e" ? "ascii85" : "z85");
+  if (operation === "base91e") return encodeBase91(new TextEncoder().encode(input));
+  if (operation === "emoji100e") return encodeEmojiBytes(new TextEncoder().encode(input));
+  if (operation === "uue" || operation === "xxe") return encodeLineArmor(new TextEncoder().encode(input), operation === "uue" ? "uu" : "xx");
+  if (operation === "oct" || operation === "dec") return encodeRadixBytes(new TextEncoder().encode(input), operation === "oct" ? 8 : 10);
   if (operation === "base58e") return base58Encode(input);
-  if (operation === "base58d") return base58Decode(input);
   if (operation === "qpe") return quotedPrintableEncode(input);
-  if (operation === "qpd") return decodeQuotedPrintableText(input);
   if (operation === "urle") return encodeURIComponent(input);
-  if (operation === "urld") return safeDecodeURIComponent(input);
+  if (operation === "urlforme") return new URLSearchParams([["", input]]).toString().slice(1);
+  if (operation === "urld" || operation === "urlformd") {
+    try {
+      return decodeURIComponent(operation === "urlformd" ? input.replace(/\+/g, " ") : input);
+    } catch {
+      throw new CodecInputError("codecInvalidUrl");
+    }
+  }
   if (operation === "hex") {
     return Array.from(new TextEncoder().encode(input))
       .map((byte) => byte.toString(16).padStart(2, "0"))
       .join(" ");
   }
-  if (operation === "unhex") {
-    const bytes = input
-      .replace(/0x/gi, "")
-      .replace(/[^a-fA-F0-9]/g, "")
-      .match(/.{1,2}/g)
-      ?.map((chunk) => parseInt(chunk, 16));
-    return bytes ? new TextDecoder().decode(new Uint8Array(bytes)) : "";
-  }
   if (operation === "unicode") {
-    return Array.from(input)
-      .map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`)
-      .join("");
+    return input.replace(/[\s\S]/g, (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`);
   }
   if (operation === "ununicode") {
-    return input.replace(/\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    return input.replace(/\\u\{([0-9a-f]{1,6})\}|\\u([0-9a-f]{4})/gi, (_, scalar, unit) => {
+      if (unit) return String.fromCharCode(parseInt(unit, 16));
+      const point = parseInt(scalar, 16);
+      if (point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) throw new CodecInputError("codecInvalidCodePoint");
+      return String.fromCodePoint(point);
+    });
   }
+  if (operation === "codepointse") return encodeCodePoints(input);
+  if (operation === "codepointsd") return decodeCodePoints(input);
   if (operation === "bin") {
     return Array.from(new TextEncoder().encode(input))
       .map((byte) => byte.toString(2).padStart(8, "0"))
       .join(" ");
-  }
-  if (operation === "unbin") {
-    const bytes = input
-      .trim()
-      .split(/[^01]+/)
-      .filter(Boolean)
-      .map((chunk) => parseInt(chunk, 2));
-    return new TextDecoder().decode(new Uint8Array(bytes));
   }
   if (operation === "shell") {
     return Array.from(new TextEncoder().encode(input))
@@ -125,12 +166,13 @@ function transformText(operation: string, input: string) {
       )
       .join("\u200d");
   }
-  if (operation === "zwd") {
-    const binary = input
-      .split("\u200d")
-      .map((chunk) => chunk.replace(/\u200b/g, "0").replace(/\u200c/g, "1"))
-      .filter((chunk) => /^[01]{8}$/.test(chunk));
-    return new TextDecoder().decode(new Uint8Array(binary.map((chunk) => parseInt(chunk, 2))));
+  if (operation === "zwd" || operation === "zwdinv") {
+    const binary = input.replace(/[^\u200b\u200c\u200d]/gu, "")
+      .replace(/\u200b/g, operation === "zwdinv" ? "1" : "0")
+      .replace(/\u200c/g, operation === "zwdinv" ? "0" : "1");
+    const chunks = binary.includes("\u200d") ? binary.split("\u200d") : (binary.match(/.{1,8}/g) ?? []);
+    if (!chunks.length || chunks.some((chunk) => !/^[01]{8}$/.test(chunk))) return "";
+    return decodeCodecCharset(Uint8Array.from(chunks, (chunk) => parseInt(chunk, 2)), "utf-8");
   }
   if (operation === "coree") return coreValuesEncode(input);
   if (operation === "cored") return coreValuesDecode(input);
@@ -152,11 +194,18 @@ function transformText(operation: string, input: string) {
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
   }
-  if (operation === "unhtml") {
-    const textarea = document.createElement("textarea");
-    textarea.innerHTML = input;
-    return textarea.value;
+  if (operation === "unhtml") return decodeHTML(input);
+  if (operation === "htmlhexe" || operation === "htmldecimale") {
+    return Array.from(input, (char) => operation === "htmlhexe" ? `&#x${char.codePointAt(0)!.toString(16)};` : `&#${char.codePointAt(0)};`).join("");
   }
+  if (operation === "markchars") return markCodecCharacters(input);
+  if (operation === "stripzwsp") return input.replace(/\u200b/g, "");
+  if (operation === "stripspace") return input.replace(/\s+/g, "");
+  if (operation === "striplines") return input.replace(/[\r\n\u2028\u2029]/g, "");
+  if (operation === "newlineaspace") return input.replace(/\r\n|[\r\n\u2028\u2029]/g, " ");
+  if (operation === "uniquechars") return Array.from(new Set(input)).join("");
+  if (operation === "flipbits") return input.replace(/[01]/g, (bit) => bit === "0" ? "1" : "0");
+  if (operation === "nfkc") return input.normalize("NFKC");
   if (operation === "rot13") {
     return input.replace(/[a-zA-Z]/g, (char) => {
       const base = char <= "Z" ? 65 : 97;
@@ -310,22 +359,6 @@ function analyzeCodecChains(input: string, maxDepth = 3) {
     .slice(0, 16);
 }
 
-function bytesToBase64(bytes: Uint8Array) {
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-    binary += String.fromCharCode(...bytes.slice(offset, offset + chunkSize));
-  }
-  return btoa(binary);
-}
-
-function base64ToBytes(input: string) {
-  const clean = input.replace(/-/g, "+").replace(/_/g, "/").replace(/\s+/g, "");
-  const padded = clean.padEnd(Math.ceil(clean.length / 4) * 4, "=");
-  const binary = atob(padded);
-  return Uint8Array.from(binary, (char) => char.charCodeAt(0));
-}
-
 function codecInputToBytes(input: string) {
   const text = input.trim();
   if (!text) return new Uint8Array();
@@ -352,7 +385,7 @@ function codecInputToBytes(input: string) {
 }
 
 function base64EncodeText(input: string) {
-  return bytesToBase64(new TextEncoder().encode(input));
+  return encodeBytesAsBase64(new TextEncoder().encode(input));
 }
 
 function decodeBytesWithEncoding(bytes: Uint8Array, encoding: string) {
@@ -388,7 +421,7 @@ function encodedBytesReport(input: string, encoding: string) {
   return [
     `Encoding: ${encoding}`,
     `Bytes: ${bytes.length}`,
-    `Base64: ${bytesToBase64(bytes)}`,
+    `Base64: ${encodeBytesAsBase64(bytes)}`,
     `Hex: ${hexPreview(bytes, Math.min(bytes.length, 4096))}`
   ].join("\n");
 }
@@ -760,7 +793,7 @@ function qweTransform(text: string, decode = false) {
 }
 
 function escapeEncode(text: string) {
-  return Array.from(text)
+  return text.split("")
     .map((char) => {
       const code = char.charCodeAt(0);
       if (code <= 0xff) return `%${code.toString(16).padStart(2, "0")}`;

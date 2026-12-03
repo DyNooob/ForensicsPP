@@ -30,12 +30,18 @@ import { projectLinks } from "../../config/app";
 import { buildCasePackage, isCasePackageName, readCasePackageFile } from "./casePackage";
 import { fingerprintEvidenceFiles } from "./evidence";
 import { readCaseBundleFile } from "./importer";
+import { assertCaseBundleCounts, MAX_CASE_BUNDLE_BYTES, MAX_CASE_NOTES } from "./caseLimits";
 import { verifyEvidenceRegister, type EvidenceVerificationResult } from "./verification";
 import { copy, type Translation } from "../../i18n";
-import type { CaseNote, CaseReportMeta, CaseRiskLevel } from "../../models";
+import type { CaseNote, CaseReportMeta, CaseRiskLevel, CaseTimelineEvent } from "../../models";
 import { downloadBlob, downloadTextFile, formatBytes, limitReportText, markdownEscapeCell } from "../../utils/files";
 import { sha256Bytes } from "../../utils/hash";
 import { analysisResultSnapshots, restoreAnalysisResultSnapshots } from "../analysis/resultStore";
+import { analysisCoverageLabel } from "../analysis/result";
+
+const notesPageSize = 25;
+const timelinePageSize = 100;
+const noteDigests = new WeakMap<CaseNote, string>();
 
 function caseReportMetaRows(meta: CaseReportMeta) {
   return [
@@ -49,7 +55,11 @@ function caseReportMetaRows(meta: CaseReportMeta) {
 }
 
 function caseNoteDigest(note: CaseNote) {
-  return note.contentSha256 || sha256Bytes(new TextEncoder().encode(note.markdown || note.content));
+  const existing = noteDigests.get(note);
+  if (existing) return existing;
+  const digest = sha256Bytes(new TextEncoder().encode(note.markdown || note.content));
+  noteDigests.set(note, digest);
+  return digest;
 }
 
 export function caseNoteRiskLevel(note: CaseNote): CaseRiskLevel {
@@ -148,7 +158,7 @@ function caseReportIntegrityRows(notes: CaseNote[], meta: CaseReportMeta, markdo
   ];
 }
 
-function caseReportTimelineRows(notes: CaseNote[]) {
+function caseReportTimelineRows(notes: CaseNote[], includeDigests = true) {
   return notes.flatMap((note, index) => [
     {
       index: index + 1,
@@ -157,7 +167,7 @@ function caseReportTimelineRows(notes: CaseNote[]) {
       title: note.title,
       detail: "",
       risk: caseNoteRiskLevel(note),
-      digest: caseNoteDigest(note)
+      digest: includeDigests ? caseNoteDigest(note) : undefined
     },
     ...(note.timelineEvents ?? []).map((event, eventIndex) => ({
       index: index + 1,
@@ -166,7 +176,7 @@ function caseReportTimelineRows(notes: CaseNote[]) {
       title: event.context || event.raw || event.iso,
       detail: `${event.format} · ${event.source} · ${event.line}`,
       risk: "normal" as CaseRiskLevel,
-      digest: sha256Bytes(new TextEncoder().encode(`${note.id}:${event.iso}:${event.raw}:${event.context}:${eventIndex}`))
+      digest: includeDigests ? sha256Bytes(new TextEncoder().encode(`${note.id}:${event.iso}:${event.raw}:${event.context}:${eventIndex}`)) : undefined
     }))
   ])
     .sort((a, b) => a.at.localeCompare(b.at));
@@ -207,6 +217,7 @@ function caseReportBundle(notes: CaseNote[], meta: CaseReportMeta, markdown: str
       ...note,
       index: index + 1,
       riskLevel: caseNoteRiskLevel(note),
+      contentSha256: caseNoteDigest(note),
       digest: caseNoteDigest(note)
     })),
     markdown
@@ -236,6 +247,14 @@ function caseNotesToCsv(notes: CaseNote[]) {
       note.timelineEvents?.length ?? 0
     ].map(escape).join(","))
   ].join("\n");
+}
+
+function timelineReportFields(event: CaseTimelineEvent) {
+  return {
+    source: event.sourceId ? `${event.source} · ${event.sourceId}` : event.source,
+    location: event.column == null ? String(event.line) : `${event.line}:${event.column}`,
+    context: (event.context || event.raw) + (event.contextTruncated ? " […]" : "")
+  };
 }
 
 export function buildReportMarkdown(notes: CaseNote[], t: Translation, meta?: CaseReportMeta) {
@@ -296,7 +315,10 @@ export function buildReportMarkdown(notes: CaseNote[], t: Translation, meta?: Ca
       ? [
           "| Time | Tool | Format | Source | Line | Context |",
           "| --- | --- | --- | --- | --- | --- |",
-          ...notes.flatMap((note) => (note.timelineEvents ?? []).map((event) => `| ${event.iso} | ${markdownEscapeCell(note.tool)} | ${markdownEscapeCell(event.format)} | ${markdownEscapeCell(event.source)} | ${event.line} | ${markdownEscapeCell(event.context || event.raw)} |`))
+          ...notes.flatMap((note) => (note.timelineEvents ?? []).map((event) => {
+            const fields = timelineReportFields(event);
+            return `| ${event.iso} | ${markdownEscapeCell(note.tool)} | ${markdownEscapeCell(event.format)} | ${markdownEscapeCell(fields.source)} | ${fields.location} | ${markdownEscapeCell(fields.context)} |`;
+          }))
         ].join("\n")
       : "_No parsed timeline events were registered._",
     "",
@@ -455,7 +477,10 @@ export function buildReportHtml(notes: CaseNote[], t: Translation, meta?: CaseRe
     <section><h2>${reportHtmlEscape(t.reportSummary)}</h2><div class="metric-grid">${summaryCards.map((card) => `<div class="metric ${card.tone === "review" ? "review" : ""}"><span>${reportHtmlEscape(card.label)}</span><strong>${reportHtmlEscape(card.value)}</strong><span>${reportHtmlEscape(card.detail)}</span></div>`).join("")}</div></section>
     <section><h2>${reportHtmlEscape(t.reportIntegrity)}</h2><div class="table-wrap"><table><tbody>${integrityRows.map(([label, value]) => `<tr><th>${reportHtmlEscape(label)}</th>${reportHtmlCell(value)}</tr>`).join("")}</tbody></table></div></section>
     <section><h2>${reportHtmlEscape(t.reportItems)}</h2>${notes.length ? `<div class="table-wrap"><table><thead><tr><th>#</th><th>${reportHtmlEscape(t.sourceRole)}</th><th>${reportHtmlEscape(t.noteTitle)}</th><th>${reportHtmlEscape(t.lastUpdated)}</th><th>${reportHtmlEscape(t.noteContentHash)}</th></tr></thead><tbody>${notes.map((note, index) => `<tr>${reportHtmlCell(index + 1)}${reportHtmlCell(note.tool)}${reportHtmlCell(note.title)}${reportHtmlCell(note.createdAt)}${reportHtmlCell(caseNoteDigest(note))}</tr>`).join("")}</tbody></table></div>` : `<p class="muted">${reportHtmlEscape(t.noNotes)}</p>`}</section>
-    ${timelineEvents.length ? `<section><h2>${reportHtmlEscape(t.parsedTimelineEvents)}</h2><div class="table-wrap"><table><thead><tr><th>${reportHtmlEscape(t.timestamp)}</th><th>${reportHtmlEscape(t.sourceRole)}</th><th>Format</th><th>Source</th><th>Line</th><th>Context</th></tr></thead><tbody>${timelineEvents.map(({ note, event }) => `<tr>${reportHtmlCell(event.iso)}${reportHtmlCell(note.tool)}${reportHtmlCell(event.format)}${reportHtmlCell(event.source)}${reportHtmlCell(event.line)}${reportHtmlCell(event.context || event.raw)}</tr>`).join("")}</tbody></table></div></section>` : ""}
+    ${timelineEvents.length ? `<section><h2>${reportHtmlEscape(t.parsedTimelineEvents)}</h2><div class="table-wrap"><table><thead><tr><th>${reportHtmlEscape(t.timestamp)}</th><th>${reportHtmlEscape(t.sourceRole)}</th><th>Format</th><th>Source</th><th>Line</th><th>Context</th></tr></thead><tbody>${timelineEvents.map(({ note, event }) => {
+      const fields = timelineReportFields(event);
+      return `<tr>${reportHtmlCell(event.iso)}${reportHtmlCell(note.tool)}${reportHtmlCell(event.format)}${reportHtmlCell(fields.source)}${reportHtmlCell(fields.location)}${reportHtmlCell(fields.context)}</tr>`;
+    }).join("")}</tbody></table></div></section>` : ""}
     ${sourceFiles.length ? `<section><h2>${reportHtmlEscape(t.evidenceRegister)}</h2><div class="table-wrap"><table><thead><tr><th>${reportHtmlEscape(t.sourceFile)}</th><th>${reportHtmlEscape(t.sourceBytes)}</th><th>Type</th><th>SHA256</th><th>${reportHtmlEscape(t.sourceRole)}</th></tr></thead><tbody>${sourceFiles.map(({ file, note }) => `<tr>${reportHtmlCell(file.name)}${reportHtmlCell(formatBytes(file.size))}${reportHtmlCell(file.type)}${reportHtmlCell(file.sha256)}${reportHtmlCell(note.tool)}</tr>`).join("")}</tbody></table></div></section>` : ""}
     <section><h2>${reportHtmlEscape(t.reportItems)}</h2>${noteSections || `<p class="muted">${reportHtmlEscape(t.noNotes)}</p>`}</section>
     <footer>${reportHtmlEscape(projectLinks.repo)} · ${reportHtmlEscape(t.reportSha256)}: ${reportHtmlEscape(sha256Bytes(new TextEncoder().encode(markdown)))}</footer>
@@ -481,6 +506,7 @@ function reportBaseName(meta: CaseReportMeta) {
 
 export function CaseReporter({
   notes,
+  unreadableNoteCount = 0,
   meta,
   t,
   defaultExportFormat,
@@ -492,6 +518,7 @@ export function CaseReporter({
   onImport
 }: {
   notes: CaseNote[];
+  unreadableNoteCount?: number;
   meta: CaseReportMeta;
   t: Translation;
   defaultExportFormat: string;
@@ -505,27 +532,46 @@ export function CaseReporter({
   const [query, setQuery] = React.useState("");
   const [selectedId, setSelectedId] = React.useState(notes[0]?.id ?? "");
   const [importError, setImportError] = React.useState("");
-  const [verification, setVerification] = React.useState<EvidenceVerificationResult | null>(null);
+  const [skippedAnalysisRuns, setSkippedAnalysisRuns] = React.useState(0);
+  const [exportError, setExportError] = React.useState("");
+  const [notePage, setNotePage] = React.useState(0);
+  const [timelinePage, setTimelinePage] = React.useState(0);
+  const registeredSources = React.useMemo(() => caseReportSourceFiles(notes), [notes]);
+  const [verificationCheck, setVerificationCheck] = React.useState<{
+    sources: typeof registeredSources;
+    result: EvidenceVerificationResult;
+  } | null>(null);
+  const verification = verificationCheck?.sources === registeredSources ? verificationCheck.result : null;
   const [verificationBusy, setVerificationBusy] = React.useState(false);
   const [verificationError, setVerificationError] = React.useState("");
   const importInputRef = React.useRef<HTMLInputElement | null>(null);
+  const importRequestRef = React.useRef(0);
+  const importConfirmRef = React.useRef<{ destroy: () => void } | null>(null);
   const verificationInputRef = React.useRef<HTMLInputElement | null>(null);
   const verificationAbortRef = React.useRef<AbortController | null>(null);
   const [previewMode, setPreviewMode] = React.useState<"html" | "markdown">("html");
   const [tab, setTab] = React.useState<"evidence" | "report" | "integrity">("evidence");
   const [caseInfoOpen, setCaseInfoOpen] = React.useState(!notes.length);
-  const markdown = buildReportMarkdown(notes, t, meta);
-  const htmlReport = React.useMemo(() => buildReportHtml(notes, t, meta), [meta, notes, t]);
+  const markdown = React.useMemo(() => tab === "integrity" || (tab === "report" && previewMode === "markdown")
+    ? buildReportMarkdown(notes, t, meta) : null, [meta, notes, previewMode, t, tab]);
+  const htmlPreview = React.useMemo(() => tab === "report" && previewMode === "html" ? buildReportHtml(notes, t, meta) : "",
+    [meta, notes, previewMode, t, tab]);
   const summaryCards = React.useMemo(() => caseReportSummaryCards(notes, t), [notes, t]);
-  const integrityRows = React.useMemo(() => caseReportIntegrityRows(notes, meta, markdown, t), [notes, meta, markdown, t]);
-  const timelineRows = React.useMemo(() => caseReportTimelineRows(notes), [notes]);
-  const reportBundle = React.useMemo(() => caseReportBundle(notes, meta, markdown), [notes, meta, markdown]);
+  const integrityRows = React.useMemo(() => tab === "integrity" && markdown !== null
+    ? caseReportIntegrityRows(notes, meta, markdown, t) : [], [notes, meta, markdown, t, tab]);
+  const timelineRows = React.useMemo(() => tab === "integrity" ? caseReportTimelineRows(notes, false) : [], [notes, tab]);
+  const currentTimelinePage = Math.min(timelinePage, Math.max(0, Math.ceil(timelineRows.length / timelinePageSize) - 1));
+  const timelineStart = currentTimelinePage * timelinePageSize;
+  const timelineEnd = Math.min(timelineStart + timelinePageSize, timelineRows.length);
   const visibleNotes = React.useMemo(() => {
     const value = query.trim().toLowerCase();
     if (!value) return notes;
     return notes.filter((note) => [note.title, note.tool, note.description, note.route, note.sourceUrl, note.summary, note.content, note.markdown, caseNoteDigest(note)].join(" ").toLowerCase().includes(value));
   }, [notes, query]);
-  const selectedNote = notes.find((note) => note.id === selectedId) ?? visibleNotes[0] ?? notes[0] ?? null;
+  const currentPage = Math.min(notePage, Math.max(0, Math.ceil(visibleNotes.length / notesPageSize) - 1));
+  const pageStart = currentPage * notesPageSize;
+  const pageNotes = visibleNotes.slice(pageStart, pageStart + notesPageSize);
+  const selectedNote = pageNotes.find((note) => note.id === selectedId) ?? pageNotes[0] ?? null;
   const selectedDigest = selectedNote ? caseNoteDigest(selectedNote) : "";
 
   React.useEffect(() => {
@@ -534,6 +580,10 @@ export function CaseReporter({
 
   React.useEffect(() => () => {
     verificationAbortRef.current?.abort();
+  }, [registeredSources]);
+  React.useEffect(() => () => {
+    importRequestRef.current++;
+    importConfirmRef.current?.destroy();
   }, []);
 
   const updateMetaField = (field: keyof CaseReportMeta, value: string) => {
@@ -542,11 +592,10 @@ export function CaseReporter({
 
   const openPrintReport = () => {
     if (!notes.length) return;
-    const blob = new Blob([htmlReport], { type: "text/html;charset=utf-8" });
+    const blob = new Blob([buildReportHtml(notes, t, meta)], { type: "text/html;charset=utf-8" });
     const url = URL.createObjectURL(blob);
-    const win = window.open(url, "_blank");
-    if (!win) return;
     setTimeout(() => URL.revokeObjectURL(url), 60000);
+    window.open(url, "_blank", "noopener");
   };
 
   const clearAll = () => {
@@ -562,42 +611,50 @@ export function CaseReporter({
 
   const importBundle = async (file: File | undefined) => {
     if (!file) return;
+    const request = ++importRequestRef.current;
+    importConfirmRef.current?.destroy();
+    importConfirmRef.current = null;
     setImportError("");
+    setSkippedAnalysisRuns(0);
     try {
       const bundle = isCasePackageName(file.name) ? await readCasePackageFile(file) : await readCaseBundleFile(file);
-      Modal.confirm({
+      if (request !== importRequestRef.current) return;
+      importConfirmRef.current = Modal.confirm({
         title: t.importReportConfirmTitle,
         content: `${t.importReportConfirmText} (${bundle.notes.length} ${t.reportItems})`,
         okText: t.importReport,
         cancelText: t.cancelEdit,
         onOk: () => {
+          if (request !== importRequestRef.current) return;
           onImport(bundle);
-          restoreAnalysisResultSnapshots(bundle.analysisResults ?? []);
+          const runs = bundle.analysisResults ?? [];
+          const restored = restoreAnalysisResultSnapshots(runs, { replaceArchive: true });
+          setSkippedAnalysisRuns(runs.length - restored);
           setQuery("");
+          setNotePage(0);
+          setTimelinePage(0);
           setSelectedId(bundle.notes[0]?.id ?? "");
         }
       });
     } catch (error) {
-      setImportError(error instanceof Error ? error.message : String(error));
-    } finally {
-      if (importInputRef.current) importInputRef.current.value = "";
+      if (request === importRequestRef.current) setImportError(error instanceof Error ? error.message : String(error));
     }
   };
 
-  const verifySourceFiles = async (files: FileList | File[] | null | undefined) => {
-    const selected = Array.from(files ?? []);
+  const verifySourceFiles = async (selected: File[]) => {
     if (!selected.length) return;
-    const registered = caseReportSourceFiles(notes).map(({ file }) => file);
+    const registered = registeredSources.map(({ file }) => file);
     if (!registered.length) return;
     verificationAbortRef.current?.abort();
     const controller = new AbortController();
     verificationAbortRef.current = controller;
     setVerificationBusy(true);
     setVerificationError("");
+    setVerificationCheck(null);
     try {
       const uploaded = await fingerprintEvidenceFiles(selected, { signal: controller.signal });
       if (controller.signal.aborted) return;
-      setVerification(verifyEvidenceRegister(registered, uploaded));
+      setVerificationCheck({ sources: registeredSources, result: verifyEvidenceRegister(registered, uploaded) });
     } catch (error) {
       if (!(error instanceof DOMException && error.name === "AbortError")) {
         setVerificationError(error instanceof Error ? error.message : String(error));
@@ -607,7 +664,6 @@ export function CaseReporter({
         verificationAbortRef.current = null;
         setVerificationBusy(false);
       }
-      if (verificationInputRef.current) verificationInputRef.current.value = "";
     }
   };
 
@@ -619,21 +675,35 @@ export function CaseReporter({
     { type: "divider" },
     { key: "json", label: t.exportReportJson },
     { key: "bundle", label: t.exportReportBundle },
-    { key: "fppcase", label: t.exportCasePackage },
+    { key: "fppcase", className: "reporter-case-package-action", label: t.exportCasePackage },
     { key: "csv", label: t.exportNotesCsv }
   ];
 
   const onExportClick: MenuProps["onClick"] = ({ key }) => runExport(key);
 
   const runExport = (key: string) => {
-    if (key === "md") downloadTextFile(`${reportBaseName(meta)}.md`, markdown);
-    else if (key === "html") downloadTextFile(`${reportBaseName(meta)}.html`, htmlReport, "text/html;charset=utf-8");
-    else if (key === "print") openPrintReport();
-    else if (key === "copy") void copyText(markdown);
-    else if (key === "json") downloadTextFile(`${reportBaseName(meta)}.json`, JSON.stringify(reportBundle, null, 2), "application/json;charset=utf-8");
-    else if (key === "bundle") downloadTextFile(`${reportBaseName(meta)}-bundle.json`, JSON.stringify(reportBundle, null, 2), "application/json;charset=utf-8");
-    else if (key === "fppcase") downloadBlob(`${reportBaseName(meta)}.fppcase`, new Blob([buildCasePackage(reportBundle)], { type: "application/vnd.forensicspp.case+zip" }));
-    else if (key === "csv") downloadTextFile(`${reportBaseName(meta)}-notes.csv`, caseNotesToCsv(notes), "text/csv;charset=utf-8");
+    setExportError("");
+    const name = reportBaseName(meta);
+    try {
+      if (key === "md") downloadTextFile(`${name}.md`, markdown ?? buildReportMarkdown(notes, t, meta));
+      else if (key === "html") downloadTextFile(`${name}.html`, buildReportHtml(notes, t, meta), "text/html;charset=utf-8");
+      else if (key === "print") openPrintReport();
+      else if (key === "copy") void copyText(markdown ?? buildReportMarkdown(notes, t, meta));
+      else if (key === "csv") downloadTextFile(`${name}-notes.csv`, caseNotesToCsv(notes), "text/csv;charset=utf-8");
+      else if (key === "fppcase" || key === "json" || key === "bundle") {
+        const bundle = caseReportBundle(notes, meta, markdown ?? buildReportMarkdown(notes, t, meta));
+        assertCaseBundleCounts(notes.length, bundle.analysisResults.length);
+        if (key === "fppcase") {
+          downloadBlob(`${name}.fppcase`, new Blob([buildCasePackage(bundle)], { type: "application/vnd.forensicspp.case+zip" }));
+        } else {
+          const text = JSON.stringify(bundle, null, 2);
+          if (new Blob([text]).size > MAX_CASE_BUNDLE_BYTES) throw new Error("The report Bundle JSON exceeds the 32 MiB limit.");
+          downloadTextFile(`${name}${key === "bundle" ? "-bundle" : ""}.json`, text, "application/json;charset=utf-8");
+        }
+      }
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : String(error));
+    }
   };
 
   const primaryExportLabel = defaultExportFormat === "html" ? t.exportReportHtml
@@ -659,15 +729,23 @@ export function CaseReporter({
           <div className="reporter-toolbar-left">
             <input ref={importInputRef} className="hidden-file-input" type="file" accept="application/json,.json,.fppcase,application/vnd.forensicspp.case+zip" aria-hidden="true" tabIndex={-1} onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; void importBundle(file); }} />
             <AButton variant="outlined" onClick={() => importInputRef.current?.click()}>{t.importReport}</AButton>
-            <AButton variant="outlined" disabled={!notes.length} onClick={clearAll}>{t.clearNotes}</AButton>
+            <AButton variant="outlined" disabled={!notes.length && !unreadableNoteCount} onClick={clearAll}>{t.clearNotes}</AButton>
           </div>
           <AButton variant="filled" disabled={!notes.length} onClick={() => runExport(defaultExportFormat)}>{primaryExportLabel}</AButton>
-          <Dropdown menu={{ items: exportMenuItems, onClick: onExportClick }} trigger={["click"]} disabled={!notes.length}>
+          <Dropdown placement="bottomRight" menu={{ items: exportMenuItems, onClick: onExportClick }} trigger={["click"]} disabled={!notes.length}>
             <AButton variant="outlined" icon={<MoreOutlined aria-hidden="true" />} aria-label={t.exportMenu} title={t.exportMenu} />
           </Dropdown>
         </div>
 
-        {importError && <div className="empty-state error-state reporter-import-error">{importError}</div>}
+        {importError && <div className="empty-state error-state reporter-import-error" role="alert">{importError}</div>}
+        {skippedAnalysisRuns > 0 && <div className="empty-state reporter-import-notice" role="status">
+          {t.reportSkippedAnalysisRuns.replace("{count}", String(skippedAnalysisRuns))}
+        </div>}
+        {exportError && <div className="empty-state error-state reporter-import-error" role="alert">{t.reportExportFailed} · {exportError}</div>}
+        {unreadableNoteCount > 0 && <div className="empty-state reporter-recovery-notice" role="status">
+          {t.reportUnreadableNotes.replace("{count}", String(unreadableNoteCount))}
+        </div>}
+        {notes.length >= MAX_CASE_NOTES && <div className="empty-state" role="status">{t.reportCapacityReached.replace("{limit}", String(MAX_CASE_NOTES))}</div>}
 
         <div className="reporter-caseinfo">
           <button type="button" className="reporter-caseinfo-toggle" aria-expanded={caseInfoOpen} onClick={() => setCaseInfoOpen((open) => !open)}>
@@ -713,10 +791,10 @@ export function CaseReporter({
                 <div className="reporter-notes-panel">
                   <div className="reporter-section-head">
                     <PanelTitle title={t.reportItems} />
-                    <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t.searchNotes} aria-label={t.searchNotes} />
+                    <input value={query} onChange={(event) => { setQuery(event.target.value); setNotePage(0); }} placeholder={t.searchNotes} aria-label={t.searchNotes} />
                   </div>
                   <div className="reporter-notes">
-                    {visibleNotes.map((note) => {
+                    {pageNotes.map((note) => {
                       const risk = caseNoteRiskLevel(note);
                       return (
                         <button
@@ -736,6 +814,11 @@ export function CaseReporter({
                     })}
                     {!visibleNotes.length && <div className="empty-state">{t.noNotes}</div>}
                   </div>
+                  {visibleNotes.length > notesPageSize && <div className="button-row reporter-note-pages">
+                    <span role="status">{pageStart + 1}–{pageStart + pageNotes.length} / {visibleNotes.length}</span>
+                    <AButton disabled={currentPage === 0} onClick={() => setNotePage(currentPage - 1)}>{t.previous}</AButton>
+                    <AButton disabled={pageStart + pageNotes.length >= visibleNotes.length} onClick={() => setNotePage(currentPage + 1)}>{t.next}</AButton>
+                  </div>}
                 </div>
                 <div className="reporter-detail-panel">
                   <div className="reporter-section-head">
@@ -759,6 +842,7 @@ export function CaseReporter({
                         ["Source URL", selectedNote.sourceUrl ?? "--"],
                         [t.sourceFiles, selectedNote.evidenceFiles?.map((file) => file.name).join(", ") || "--"],
                         [t.timelineEvents, String(selectedNote.timelineEvents?.length ?? 0)],
+                        ...(selectedNote.coverage ? [[t.analysisCoverage, analysisCoverageLabel(selectedNote.coverage, t)] as [string, string]] : []),
                         [t.noteContentHash, selectedDigest]
                       ]} />
                       <AutoTextarea
@@ -770,7 +854,7 @@ export function CaseReporter({
                             markdown: value,
                             content: value,
                             summary: limitReportText(value.replace(/\s+/g, " "), 420),
-                            contentSha256: sha256Bytes(new TextEncoder().encode(value))
+                            contentSha256: undefined
                           });
                         }}
                         aria-label={t.selectedNote}
@@ -793,9 +877,9 @@ export function CaseReporter({
                   <AButton variant="outlined" onClick={openPrintReport}>{t.printReport}</AButton>
                 </div>
                 {previewMode === "html" ? (
-                  <iframe className="reporter-preview-frame" title={t.reportPreview} srcDoc={htmlReport} sandbox="allow-same-origin" />
+                  <iframe className="reporter-preview-frame" title={t.reportPreview} srcDoc={htmlPreview} sandbox="allow-same-origin" />
                 ) : (
-                  <AutoTextarea className="reporter-markdown" value={markdown} readOnly aria-label="Evidence report markdown" />
+                  <AutoTextarea className="reporter-markdown" value={markdown ?? ""} readOnly aria-label="Evidence report markdown" />
                 )}
               </div>
             )}
@@ -810,31 +894,40 @@ export function CaseReporter({
                   <div className="reporter-timeline-box">
                     <PanelTitle title={t.reportTimeline} />
                     <div className="reporter-timeline-list">
-                      {timelineRows.map((row) => (
-                        <div className={`reporter-timeline-row ${row.risk}`} key={`${row.at}-${row.digest}`}>
+                      {timelineRows.slice(timelineStart, timelineEnd).map((row, index) => (
+                        <div className={`reporter-timeline-row ${row.risk}`} key={timelineStart + index}>
                           <span>{row.at}</span>
                           <strong>{row.title}</strong>
                           <em>{row.detail || row.tool}</em>
                         </div>
                       ))}
                     </div>
+                    {timelineRows.length > timelinePageSize && <div className="button-row reporter-note-pages">
+                      <span role="status">{timelineStart + 1}–{timelineEnd} / {timelineRows.length}</span>
+                      <AButton disabled={currentTimelinePage === 0} onClick={() => setTimelinePage(currentTimelinePage - 1)}>{t.previous}</AButton>
+                      <AButton disabled={timelineEnd === timelineRows.length} onClick={() => setTimelinePage(currentTimelinePage + 1)}>{t.next}</AButton>
+                    </div>}
                   </div>
                 </div>
                 <div className="reporter-evidence-box">
                   <div className="reporter-section-head">
                     <PanelTitle title={t.evidenceRegister} />
-                    <input ref={verificationInputRef} className="hidden-file-input" type="file" multiple aria-hidden="true" tabIndex={-1} onChange={(event) => { const files = event.currentTarget.files; event.currentTarget.value = ""; void verifySourceFiles(files); }} />
-                    <AButton variant="outlined" disabled={!caseReportSourceFiles(notes).length || verificationBusy} onClick={() => verificationInputRef.current?.click()} aria-busy={verificationBusy}>
+                    <input ref={verificationInputRef} className="hidden-file-input" type="file" multiple aria-hidden="true" tabIndex={-1} onChange={(event) => {
+                      const files = Array.from(event.currentTarget.files ?? []);
+                      event.currentTarget.value = "";
+                      void verifySourceFiles(files);
+                    }} />
+                    <AButton variant="outlined" disabled={!registeredSources.length || verificationBusy} onClick={() => verificationInputRef.current?.click()} aria-busy={verificationBusy}>
                       {verificationBusy ? t.verifyingEvidence : t.verifyEvidence}
                     </AButton>
                   </div>
-                  {caseReportSourceFiles(notes).length ? (
+                  {registeredSources.length ? (
                     <div className="table-scroll reporter-evidence-table">
                       <table className="data-table">
                         <thead><tr><th>{t.sourceFile}</th><th>{t.sourceBytes}</th><th>{t.sourceHash}</th><th>{t.sourceRole}</th><th>{t.evidenceVerification}</th></tr></thead>
                         <tbody>
-                          {caseReportSourceFiles(notes).map(({ file, note }, index) => (
-                            <tr key={`${file.name}:${file.size}:${file.sha256 ?? index}`}>
+                          {registeredSources.map(({ file, note }, index) => (
+                            <tr key={`${note.id}:${index}`}>
                               <td title={file.name}>{file.name}</td>
                               <td>{formatBytes(file.size)}</td>
                               <td><code>{file.sha256 || "--"}</code></td>
@@ -850,6 +943,7 @@ export function CaseReporter({
                     <span>{t.evidenceVerified}: {verification.matchedCount}</span>
                     <span>{t.evidenceMismatch}: {verification.mismatchCount}</span>
                     <span>{t.evidenceMissing}: {verification.missingCount}</span>
+                    {verification.unverifiedCount > 0 && <span>{t.evidenceUnverified}: {verification.unverifiedCount}</span>}
                     {verification.unregisteredCount > 0 && <span>{t.evidenceUnregistered}: {verification.unregisteredCount}</span>}
                   </div>}
                   {verificationError && <div className="empty-state error-state">{verificationError}</div>}

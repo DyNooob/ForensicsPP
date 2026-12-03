@@ -37,19 +37,21 @@ export type TarEntry = {
 export type TarParseResult = {
   entries: TarEntry[];
   skipped: number;
+  incomplete?: true;
 };
 
 const BLOCK = 512;
+const decoder = new TextDecoder();
 
 function readOctalOrBase256(bytes: Uint8Array, start: number, length: number): number | null {
   if (length <= 0) return 0;
   const high = bytes[start];
   if (high & 0x80) {
-    let value = 0;
-    for (let index = 0; index < length; index += 1) {
+    let value = (high & 0x7f) - (high & 0x40 ? 128 : 0);
+    for (let index = 1; index < length; index += 1) {
       value = value * 256 + bytes[start + index];
     }
-    return value;
+    return Number.isSafeInteger(value) ? value : null;
   }
   let acc = 0;
   let foundDigit = false;
@@ -70,27 +72,27 @@ function readString(bytes: Uint8Array, start: number, length: number): string {
   let end = start;
   const limit = start + length;
   while (end < limit && bytes[end] !== 0) end += 1;
-  return new TextDecoder().decode(bytes.subarray(start, end));
+  return decoder.decode(bytes.subarray(start, end));
 }
 
 function readPaxRecords(block: Uint8Array): Record<string, string> {
-  const text = new TextDecoder().decode(block);
-  const records: Record<string, string> = {};
+  const records: Record<string, string> = Object.create(null);
   let index = 0;
-  while (index < text.length) {
-    const space = text.indexOf(" ", index);
+  while (index < block.length) {
+    const space = block.indexOf(0x20, index);
     if (space < 0) break;
-    const length = Number.parseInt(text.slice(index, space), 10);
-    if (!Number.isFinite(length) || length <= 0) break;
-    const entry = text.slice(space + 1, index + length - 1);
+    const length = Number(decoder.decode(block.subarray(index, space)));
+    const end = index + length;
+    if (!Number.isSafeInteger(length) || end <= space + 1 || end > block.length || block[end - 1] !== 0x0a) break;
+    const entry = decoder.decode(block.subarray(space + 1, end - 1));
     const eq = entry.indexOf("=");
     if (eq > 0) records[entry.slice(0, eq)] = entry.slice(eq + 1);
-    index += length;
+    index = end;
   }
   return records;
 }
 
-function classify(typeFlag: string, mode: number): TarEntryKind {
+function classify(typeFlag: string): TarEntryKind {
   if (typeFlag === "5") return "directory";
   if (typeFlag === "2") return "symlink";
   if (typeFlag === "1") return "hardlink";
@@ -119,10 +121,10 @@ function isTarBlock(bytes: Uint8Array, offset: number): boolean {
   const checksum = computeChecksum(header);
   if (checksum === null) return false;
   const typeFlag = String.fromCharCode(header[156] || 0);
-  const kind = classify(typeFlag, 0);
+  const kind = classify(typeFlag);
   if (kind === "other" && typeFlag !== "L" && typeFlag !== "K" && typeFlag !== "x" && typeFlag !== "g" && typeFlag !== "V") return false;
   const size = readOctalOrBase256(header, 124, 12);
-  if (size === null) return false;
+  if (size === null || size < 0) return false;
   return true;
 }
 
@@ -137,56 +139,59 @@ export function parseTar(bytes: Uint8Array, maxEntries = 2000): TarParseResult {
   let offset = 0;
   let pendingLongName: string | null = null;
   let pendingLongLink: string | null = null;
-  let pendingPax: Record<string, string> | null = null;
+  let pendingPax: Record<string, string> = {};
+  let globalPax: Record<string, string> = {};
 
   while (offset + BLOCK <= bytes.length) {
     const header = bytes.subarray(offset, offset + BLOCK);
     const nameRaw = readString(header, 0, 100);
     if (nameRaw.length === 0 && header[0] === 0) {
       const allZero = header.every((value) => value === 0);
-      if (allZero) break;
+      if (allZero) return { entries, skipped };
     }
-    if (!isTarBlock(bytes, offset)) break;
+    if (!isTarBlock(bytes, offset)) return { entries, skipped, incomplete: true };
 
     const typeFlag = String.fromCharCode(header[156] || 0);
     const size = readOctalOrBase256(header, 124, 12) ?? 0;
     const dataStart = offset + BLOCK;
-    const dataLength = Number.isFinite(size) ? size : 0;
-    const blocks = Math.ceil(dataLength / BLOCK) || 0;
-    const nextOffset = dataStart + blocks * BLOCK;
+    const extendedHeader = typeFlag === "L" || typeFlag === "K" || typeFlag === "x" || typeFlag === "g";
+    const pax = { ...globalPax, ...pendingPax };
+    const dataLength = !extendedHeader && pax.size ? Number(pax.size) : size;
+    const nextOffset = dataStart + Math.ceil(dataLength / BLOCK) * BLOCK;
+    if (!Number.isSafeInteger(dataLength) || dataLength < 0 ||
+        dataStart + dataLength > bytes.length || nextOffset > bytes.length) {
+      return { entries, skipped: skipped + (extendedHeader ? 0 : 1), incomplete: true };
+    }
 
     if (typeFlag === "L") {
-      pendingLongName = new TextDecoder().decode(bytes.subarray(dataStart, dataStart + dataLength)).replace(/\0+$/, "");
+      pendingLongName = decoder.decode(bytes.subarray(dataStart, dataStart + dataLength)).replace(/\0+$/, "");
       offset = nextOffset;
       continue;
     }
     if (typeFlag === "K") {
-      pendingLongLink = new TextDecoder().decode(bytes.subarray(dataStart, dataStart + dataLength)).replace(/\0+$/, "");
+      pendingLongLink = decoder.decode(bytes.subarray(dataStart, dataStart + dataLength)).replace(/\0+$/, "");
       offset = nextOffset;
       continue;
     }
     if (typeFlag === "x" || typeFlag === "g") {
-      pendingPax = readPaxRecords(bytes.subarray(dataStart, dataStart + dataLength));
+      const records = readPaxRecords(bytes.subarray(dataStart, dataStart + dataLength));
+      if (typeFlag === "g") globalPax = { ...globalPax, ...records };
+      else pendingPax = { ...pendingPax, ...records };
       offset = nextOffset;
       continue;
     }
 
-    let name = pendingLongName ?? nameRaw;
-    let entrySize = dataLength;
-    let entryMode = readOctalOrBase256(header, 100, 8) ?? 0;
-    let entryMtime = readOctalOrBase256(header, 136, 12) ?? 0;
-    if (pendingPax) {
-      if (pendingPax.path) name = pendingPax.path;
-      if (pendingPax.size) entrySize = Number.parseInt(pendingPax.size, 10) || entrySize;
-      if (pendingPax.mtime) entryMtime = Number.parseInt(pendingPax.mtime, 10) || entryMtime;
-      if (pendingPax.mode) entryMode = Number.parseInt(pendingPax.mode, 8) || entryMode;
-    }
-
-    const kind = classify(typeFlag, entryMode);
-    const linkTarget = pendingLongLink ?? readString(header, 157, 100);
+    const prefix = readString(header, 257, 6) === "ustar" ? readString(header, 345, 155) : "";
+    const name = pax.path || pendingLongName || (prefix ? `${prefix}/${nameRaw}` : nameRaw);
+    const paxMode = Number.parseInt(pax.mode ?? "", 8);
+    const paxTime = Number(pax.mtime);
+    const entryMode = Number.isFinite(paxMode) ? paxMode : readOctalOrBase256(header, 100, 8) ?? 0;
+    const entryMtime = Number.isFinite(paxTime) ? paxTime : readOctalOrBase256(header, 136, 12) ?? 0;
+    const kind = classify(typeFlag);
+    const linkTarget = pax.linkpath || pendingLongLink || readString(header, 157, 100);
     pendingLongName = null;
     pendingLongLink = null;
-    pendingPax = null;
+    pendingPax = {};
 
     if (kind === "other") {
       skipped += 1;
@@ -195,16 +200,16 @@ export function parseTar(bytes: Uint8Array, maxEntries = 2000): TarParseResult {
     }
     if (entries.length < maxEntries) {
       entries.push({
-        name,
+        name: kind === "directory" && !name.endsWith("/") ? `${name}/` : name,
         mode: entryMode,
         uid: readOctalOrBase256(header, 108, 8) ?? 0,
         gid: readOctalOrBase256(header, 116, 8) ?? 0,
         mtime: entryMtime,
-        size: entrySize,
+        size: dataLength,
         kind,
         linkTarget,
         dataOffset: dataStart,
-        dataLength: entrySize
+        dataLength
       });
     } else {
       skipped += 1;
@@ -212,7 +217,7 @@ export function parseTar(bytes: Uint8Array, maxEntries = 2000): TarParseResult {
     offset = nextOffset;
   }
 
-  return { entries, skipped };
+  return { entries, skipped, ...(offset === bytes.length ? {} : { incomplete: true as const }) };
 }
 
 export function detectTar(bytes: Uint8Array): boolean {

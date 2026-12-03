@@ -20,13 +20,15 @@
  */
 
 import { File } from "node:buffer";
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { buildReportHtml, buildReportMarkdown, caseNoteRiskLevel } from "../src/features/reporter/CaseReporter";
 import { rememberedTimelineEvents, rememberTimelineEvents, timelineBounds } from "../src/features/reporter/timeline";
-import { normalizeCaseBundle } from "../src/features/reporter/importer";
+import { normalizeCaseBundle, recoverStoredCaseNotes } from "../src/features/reporter/importer";
 import { verifyEvidenceRegister } from "../src/features/reporter/verification";
 import { copy } from "../src/i18n";
-import { evidenceFileKey, fingerprintEvidenceFiles } from "../src/features/reporter/evidence";
+import { fingerprintEvidenceFiles } from "../src/features/reporter/evidence";
+import { evidenceIdForFile } from "../src/core/evidence/identity";
 import type { CaseNote } from "../src/models";
 import { envelopeReportMarkdown, type AnalysisEnvelope } from "../src/features/analysis/result";
 
@@ -44,21 +46,23 @@ describe("report evidence registration", () => {
     expect(caseNoteRiskLevel({ ...note, content: "DKIM=fail; DMARC=fail" })).toBe("review");
   });
 
-  it("deduplicates selected files and records a deliberate SHA-256 fingerprint", async () => {
+  it("fingerprints separate acquisitions with identical metadata and deduplicates repeated references", async () => {
     const first = new File([new TextEncoder().encode("evidence")], "sample.bin", { type: "application/octet-stream", lastModified: 1_700_000_000_000 });
-    const duplicate = new File([new TextEncoder().encode("evidence")], "sample.bin", { type: "application/octet-stream", lastModified: 1_700_000_000_000 });
+    const second = new File([new TextEncoder().encode("EVIDENCE")], "sample.bin", { type: "application/octet-stream", lastModified: 1_700_000_000_000 });
 
-    expect(evidenceFileKey(first)).toBe(evidenceFileKey(duplicate));
-    const records = await fingerprintEvidenceFiles([first, duplicate]);
+    const records = await fingerprintEvidenceFiles([first, first, second]);
 
-    expect(records).toHaveLength(1);
+    expect(records.map((record) => record.id)).toEqual([evidenceIdForFile(first), evidenceIdForFile(second)]);
+    expect(records[0].id).not.toBe(records[1].id);
     expect(records[0]).toMatchObject({
       name: "sample.bin",
       size: 8,
       type: "application/octet-stream",
       lastModified: "2023-11-14T22:13:20.000Z"
     });
-    expect(records[0].sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(records.map((record) => record.sha256)).toEqual(
+      ["evidence", "EVIDENCE"].map((value) => createHash("sha256").update(value).digest("hex"))
+    );
   });
 
   it("stops fingerprinting when the report flow is cancelled", async () => {
@@ -114,15 +118,21 @@ describe("report evidence registration", () => {
       raw: "1720952430",
       format: "Unix seconds",
       line: 4,
+      column: 7,
       source: "auth.log",
+      sourceId: "evid:06fb8002-29cf-46e0-9f24-3bd5c017d04d",
       context: "user login from 192.0.2.10",
+      contextTruncated: true,
       epochMs: 1_752_503_230_000
     }]);
 
     expect(rememberedTimelineEvents(target)).toEqual([expect.objectContaining({
       iso: "2026-07-14T10:20:30.000Z",
       source: "auth.log",
-      context: "user login from 192.0.2.10"
+      sourceId: "evid:06fb8002-29cf-46e0-9f24-3bd5c017d04d",
+      column: 7,
+      context: "user login from 192.0.2.10",
+      contextTruncated: true
     })]);
 
     const markdown = buildReportMarkdown([{
@@ -135,7 +145,7 @@ describe("report evidence registration", () => {
     }], copy.zh);
 
     expect(markdown).toContain("## Parsed Timeline Events");
-    expect(markdown).toContain("user login from 192.0.2.10");
+    expect(markdown).toContain("auth.log · evid:06fb8002-29cf-46e0-9f24-3bd5c017d04d | 4:7 | user login from 192.0.2.10 […]");
   });
 
   it("calculates timeline bounds by event time rather than source order", () => {
@@ -164,8 +174,11 @@ describe("report evidence registration", () => {
           raw: "1752487140",
           format: "Unix seconds",
           line: 3,
+          column: 15,
           source: "auth.log",
-          context: "login event"
+          sourceId: "evid:06fb8002-29cf-46e0-9f24-3bd5c017d04d",
+          context: "login event",
+          contextTruncated: true
         }],
         digest: "ignored"
       }]
@@ -174,13 +187,44 @@ describe("report evidence registration", () => {
     expect(bundle.meta.caseName).toBe("Case 001");
     expect(bundle.notes).toHaveLength(1);
     expect(bundle.notes[0].evidenceFiles?.[0].sha256).toBe("b".repeat(64));
-    expect(bundle.notes[0].timelineEvents?.[0].context).toBe("login event");
+    expect(bundle.notes[0].timelineEvents?.[0]).toMatchObject({
+      context: "login event", contextTruncated: true, column: 15,
+      sourceId: "evid:06fb8002-29cf-46e0-9f24-3bd5c017d04d"
+    });
     expect(bundle.notes[0]).not.toHaveProperty("digest");
   });
 
   it("rejects a non-bundle JSON value", () => {
     expect(() => normalizeCaseBundle({ notes: [{ id: "only-id" }] })).toThrow("no content");
     expect(() => normalizeCaseBundle({})).toThrow("Bundle JSON");
+  });
+
+  it("recovers legacy notes beside a damaged record without discarding valid provenance", () => {
+    const bad = { id: "broken", content: "no timestamp" };
+    const evidence = { name: "logs/a.log", size: 14, type: "text/plain", sha256: "a".repeat(64) };
+    const coverage = { status: "partial", bytesProcessed: 10, totalBytes: 14 };
+    const legacy = {
+      id: "old", tool: "Timeline", createdAt: "2026-12-01T00:00:00.000Z", markdown: "legacy body",
+      evidenceFiles: [null, evidence], coverage, indicators: [{ type: "label", value: "local", source: { invalid: true } }],
+    };
+    const empty = { ...legacy, id: "empty", title: "", content: "", markdown: "" };
+    const recovered = recoverStoredCaseNotes([bad, legacy, empty]);
+    expect(recovered.unreadable).toEqual([bad]);
+    expect(recovered.notes[0]).toMatchObject({ title: "Timeline", content: "legacy body", evidenceFiles: [evidence], coverage });
+    expect(recovered.notes[0].indicators).toEqual([{ type: "label", value: "local" }]);
+    expect(normalizeCaseBundle({ notes: [empty] }).notes[0]).toMatchObject({ title: "", content: "" });
+    expect(() => buildReportMarkdown(recovered.notes, copy.en)).not.toThrow();
+  });
+
+  it("reports the actual note content digest after importing an outdated digest field", () => {
+    const note: CaseNote = {
+      id: "n1", tool: "SQLite", title: "Result", content: "new text",
+      createdAt: "2026-12-01T00:00:00.000Z", contentSha256: "e".repeat(64),
+    };
+    const expected = createHash("sha256").update(note.content).digest("hex");
+    const markdown = buildReportMarkdown([note], copy.en);
+    expect(markdown).toContain(`Content SHA256: ${expected}`);
+    expect(markdown).not.toContain(note.contentSha256);
   });
 
   it("verifies registered source files by name, size, and SHA-256", () => {
@@ -198,6 +242,37 @@ describe("report evidence registration", () => {
     expect(result.mismatchCount).toBe(1);
     expect(result.unregisteredCount).toBe(1);
     expect(result.rows.map((row) => row.status)).toEqual(["match", "mismatch"]);
+  });
+
+  it("reserves SHA-256 matches for same-name and same-size evidence before assigning weaker rows", () => {
+    const unverified = { name: "report.bin", size: 4, type: "application/octet-stream" };
+    const first = { ...unverified, name: "one/report.bin", sha256: "a".repeat(64) };
+    const second = { ...unverified, name: "Two/REPORT.bin", sha256: "B".repeat(64) };
+    const uploadA = { ...unverified, sha256: first.sha256 };
+    const uploadB = { ...unverified, sha256: second.sha256.toLowerCase() };
+    const result = verifyEvidenceRegister([unverified, first, second], [uploadB, uploadA]);
+    expect(result.rows.map((row) => row.status)).toEqual(["missing", "match", "match"]);
+    expect(result.rows.map((row) => row.uploaded)).toEqual([undefined, uploadA, uploadB]);
+    expect(result.unregisteredCount).toBe(0);
+  });
+
+  it("verifies repeated references to the same acquisition while counting extra copies separately", () => {
+    const file = new File(["abcd"], "evidence.bin");
+    const registered = { name: file.name, size: file.size, type: file.type, id: evidenceIdForFile(file), sha256: "a".repeat(64) };
+    const uploaded = { name: file.name, size: file.size, type: file.type, sha256: "a".repeat(64) };
+    const result = verifyEvidenceRegister([registered, { ...registered }], [uploaded, { ...uploaded }]);
+    expect(result.rows.map((row) => row.status)).toEqual(["match", "match"]);
+    expect(result.unregisteredCount).toBe(1);
+    const distinct = { ...registered, id: evidenceIdForFile(new File(["abcd"], file.name)) };
+    expect(verifyEvidenceRegister([registered, distinct], [uploaded, { ...uploaded }]).matchedCount).toBe(2);
+  });
+
+  it("reports differing byte counts and leaves metadata-only comparisons unverified when sizes agree", () => {
+    const file = { name: "evidence.bin", size: 4, type: "application/octet-stream" };
+    expect(verifyEvidenceRegister([file], [{ ...file, size: 5 }]).rows[0].status).toBe("mismatch");
+    expect(verifyEvidenceRegister([file], [file]).rows[0].status).toBe("unverified");
+    const invalid = { ...file, sha256: "not-a-hash" };
+    expect(verifyEvidenceRegister([invalid], [invalid]).rows[0].status).toBe("unverified");
   });
 });
 

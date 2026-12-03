@@ -23,6 +23,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
+import cyberChef from "../src/config/cyberchef.json";
 
 const projectRoot = join(__dirname, "..");
 const serviceWorkerSource = readFileSync(join(projectRoot, "public/sw.js"), "utf8");
@@ -148,12 +149,18 @@ describe("service worker cache version contract", () => {
 });
 
 describe("service worker offline shell fallback", () => {
+  it("leaves query-busted clock requests to the network without caching them", async () => {
+    const { dispatchFetch } = loadServiceWorker();
+    await expect(dispatchFetch({ ...navigateRequest, url: `${SCOPE}clock-probe.json?_=sample`, mode: "same-origin" }))
+      .rejects.toThrow("did not respond");
+  });
+
   it("replays an embedded CyberChef document and never substitutes the workbench", async () => {
     const { cache, dispatchFetch } = loadServiceWorker();
     cache.seed("./index.html", "<title>Forensics++</title>");
-    const request = { ...navigateRequest, url: `${SCOPE}cyberchef/CyberChef_v11.5.0.html` };
+    const request = { ...navigateRequest, url: new URL(cyberChef.entry, SCOPE).href };
     expect((await dispatchFetch(request)).status).toBe(504);
-    cache.seed("./cyberchef/CyberChef_v11.5.0.html", "<title>CyberChef</title>");
+    cache.seed(cyberChef.entry, "<title>CyberChef</title>");
     expect(await (await dispatchFetch(request)).text()).toBe("<title>CyberChef</title>");
   });
   it("serves the cached shell offline when every asset it references is replayable", async () => {

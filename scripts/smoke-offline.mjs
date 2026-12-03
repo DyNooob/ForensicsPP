@@ -23,7 +23,8 @@ import assert from 'node:assert/strict';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { launchSmokeBrowser, prepareSmokePage, serveSmokeDist } from './browser-smoke.mjs';
+import { strFromU8, unzipSync } from 'fflate';
+import { downloadLookupResults, launchSmokeBrowser, prepareSmokePage, serveSmokeDist, verifyAndroidApkEntries, verifyAndroidComponentExposure, verifyAndroidComponentsDirectory, verifyAndroidInputSource, verifyAndroidInputTransactions, verifyAndroidPermissionReview, verifyAndroidSigningLayout, verifyHomeTextActions, verifyCodecWorkflow, verifyEvidenceWorkflow, verifyFileIntakeWorkflow, verifyFrameInspectorKeyboard, verifyHttpFraming, verifyPcapExtractedFiles, verifyPcapFrameNavigation, verifyPcapIpv6Endpoints, verifyPcapProtocolPagination, verifyPcapPublicEndpoints, verifyPcapTlsDetails, verifyPcapUdpConversations, verifyTcpDns, verifyTcpStreamSelection, verifySqliteInputWorkflow } from './browser-smoke.mjs';
 import { verifyOfflineDistribution } from './verify-offline.mjs';
 
 const root = resolve(process.env.OFFLINE_ROOT || 'dist');
@@ -36,9 +37,11 @@ const entry = server ? server.base + '/' : pathToFileURL(resolve(root, 'index.ht
 // All HTTP(S) traffic except loopback is forced into a closed proxy, including Worker traffic.
 const browser = await launchSmokeBrowser({ blockExternal: true });
 const page = await prepareSmokePage(browser);
-const errors = [], external = [], policy = [], checks = [];
+const errors = [], external = [], policy = [], checks = [], clockRequests = [], lookupAssets = [];
 page.on('pageerror', error => errors.push(error.message));
 page.on('request', request => { if (/^https?:/.test(request.url()) && (!server || new URL(request.url()).origin !== server.base)) external.push(request.url()); });
+page.on('request', request => { if (new URL(request.url()).pathname.endsWith('/clock-probe.json')) clockRequests.push(request.url()); });
+page.on('request', request => { if (/\/lookup\/[^/]+\.js$/.test(new URL(request.url()).pathname)) lookupAssets.push(request.url()); });
 await page.evaluateOnNewDocument(() => document.addEventListener('securitypolicyviolation', event => {
   if (/^https?:/.test(event.blockedURI)) console.error('OFFLINE_POLICY_VIOLATION:' + event.blockedURI);
 }));
@@ -51,6 +54,23 @@ const goto = async id => { await page.goto(entry + '#' + id, { waitUntil: 'netwo
 const setText = async (selector, text) => page.$eval(selector, (el, text) => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, text); el.dispatchEvent(new Event('input', { bubbles: true })); }, text);
 try {
   await page.setViewport({ width: 1440, height: 1000 });
+  await goto('lookup');
+  await page.locator('.top-clock').click();
+  await page.waitForFunction(() => document.querySelector('.clock-details-modal .clock-details'), { polling: 100 });
+  assert.match(await page.$eval('.clock-details-modal', node => node.textContent), /offline edition uses the computer clock/i);
+  assert.equal(await page.$eval('.top-clock__source', node => node.textContent), 'LOCAL');
+  await page.locator('.clock-details-modal .ant-modal-close').click();
+  await page.waitForSelector('.clock-details-modal', { hidden: true });
+  const desktopSettings = await page.$eval('.settings-toggle', node => getComputedStyle(node).display !== 'none');
+  await page.locator(desktopSettings ? '.settings-toggle' : '.tool-sidebar button[aria-label="Settings"]').click();
+  const localData = await page.waitForFunction(() => [...document.querySelectorAll('.settings-sidebar .ant-menu-item')].find(node => node.textContent.trim() === 'Local Data'));
+  await localData.asElement().click();
+  await page.waitForFunction(() => document.querySelectorAll('.settings-data-pack-row .settings-pack-cached').length === 4);
+  assert.deepEqual(await page.$$eval('.settings-data-pack-row .settings-pack-cached', nodes => nodes.map(node => node.textContent.trim())), Array(4).fill('Included offline'));
+  assert.equal(await page.$('.settings-data-pack-row button'), null);
+  await page.locator('.settings-modal .ant-modal-close').click();
+  await page.waitForSelector('.settings-modal', { hidden: true });
+  console.log('Offline clock stays local and all four reference packs appear as included in Settings.');
   for (const id of ids) {
     await goto(id);
     assert.equal(await page.$('.tool-error-state'), null, id + ' must initialize');
@@ -58,17 +78,81 @@ try {
     checks.push({ tool: id, initialized: true });
     console.log('Offline tool initialized:', id);
   }
+  assert.equal(lookupAssets.length, 0, 'tool initialization must leave bundled lookup data unloaded');
   await goto('lookup');
-  for (const input of ['13800138000', '11010519491231002X', '8.8.8.8']) {
+  for (const [input, expected, normalized = input] of [
+    ['192.0.2.1', /Documentation \(TEST-NET-1\)/],
+    ['192.0.0.9', /globally reachable anycast address/i],
+    ['13800138000'], ['11010519491231002X'], ['8.8.8.8'],
+    ['::1', /Loopback/], ['2001:db8::1', /Documentation/],
+    ['[2001:4860:4860::8888]', /United States/, '2001:4860:4860::8888'],
+    ['::ffff:8.8.8.8', /maps to IPv4/, '::ffff:808:808'],
+  ]) {
     await page.$eval('.lookup-input', (el, text) => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, text); el.dispatchEvent(new Event('input', { bubbles: true })); }, input);
     await click('[data-tool-id="lookup"]', 'Run lookup');
     await page.waitForFunction(() => Boolean(document.querySelector('.lookup-result-table tbody tr') || document.querySelector('.lookup-results-panel tbody tr')), { timeout: 60000 });
     const body = await page.$eval('[data-tool-id="lookup"]', el => el.innerText);
     assert(!/download failed|invalid data|lookup data pack:|查询失败/i.test(body), input + ' must use bundled data');
-    assert(body.includes(input));
+    assert.equal(await page.$eval('.lookup-result-table tbody tr code', node => node.textContent.trim()), normalized);
+    assert.equal(await page.$eval('.lookup-result-table .lookup-status', el => el.textContent.trim()), 'Pass');
+    if (expected) assert.match(body, expected);
     await click('[data-tool-id="lookup"]', 'Clear');
     console.log('Cold offline lookup passed:', input);
   }
+  assert.equal(lookupAssets.length, 4, 'editing and clearing completed queries must reuse the four loaded packs');
+  await page.setViewport({ width: 390, height: 900 });
+  await setText('.lookup-input', '378282246310005\n130503670401001\n379999670401013\n110105194912310021');
+  await click('[data-tool-id="lookup"]', 'Run lookup');
+  await page.waitForFunction(() => document.querySelectorAll('.lookup-result-table tbody tr').length === 4);
+  const mixedLookup = await page.$$eval('.lookup-result-table tbody tr', rows => rows.map(row => ({
+    kind: row.querySelector('.lookup-kind-chip').textContent,
+    summary: row.querySelector('.lookup-result-summary').textContent
+  })));
+  assert.deepEqual(mixedLookup.map(row => row.kind), ['Bank card', 'Chinese ID', 'Chinese ID', 'Chinese ID']);
+  assert.match(mixedLookup[0].summary, /Luhn check passed/);
+  assert.match(mixedLookup[1].summary, /Legacy 15-digit ID converted/);
+  assert.match(mixedLookup[2].summary, /Matches both ID structure and bank card rules/);
+  assert.match(mixedLookup[3].summary, /ID check digit does not match/);
+  assert(await page.$eval('.lookup-result-scroll', node => node.scrollWidth <= node.clientWidth + 1));
+  console.log('Offline mixed lookup passed: Amex, legacy and ambiguous IDs, and invalid checksum.');
+  await setText('.lookup-input', '110103198001010013\n110105198001010016\n000000000000123');
+  await click('[data-tool-id="lookup"]', 'Run lookup');
+  await page.waitForFunction(() => document.querySelectorAll('.lookup-result-table tbody tr').length === 3);
+  await page.locator('.lookup-row-details summary').click();
+  assert.match(await page.$eval('.lookup-row-details[open]', node => node.innerText), /Division record years\s+1981–2010/);
+  const exports = await downloadLookupResults(page);
+  const sheet = strFromU8(unzipSync(exports.xlsx)['xl/worksheets/sheet1.xml']);
+  assert.match(sheet, /r="A2" s="1" t="inlineStr"><is><t xml:space="preserve">110103198001010013<\/t>/);
+  assert.match(sheet, /r="A4" s="1" t="inlineStr"><is><t xml:space="preserve">000000000000123<\/t>/);
+  assert.match(exports.csv.toString('utf8'), /000000000000123/);
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+  console.log('Offline export passed: division years, 18-digit ID, leading zeros, and raw CSV.');
+  await setText('.lookup-input', '622202000007\n6222020000000000001\n6221620000000000006\n6224980400000000006\n622305000000000004');
+  await click('[data-tool-id="lookup"]', 'Run lookup');
+  await page.waitForFunction(() => document.querySelectorAll('.lookup-result-table tbody tr').length === 5);
+  const bankRows = await page.$$eval('.lookup-result-table tbody tr', rows => rows.map(row => ({
+    kind: row.querySelector('.lookup-kind-chip').textContent,
+    status: row.querySelector('.lookup-status').textContent,
+    summary: row.querySelector('.lookup-result-summary').textContent,
+  })));
+  assert.deepEqual(bankRows.map(row => row.status), ['Failed', 'Unconfirmed', 'Pass', 'Pass', 'Unconfirmed']);
+  assert.match(bankRows[0].summary, /Number length conflicts with the BIN record/);
+  assert.match(bankRows[2].summary, /九江银行/);
+  assert.match(bankRows[3].summary, /沧州银行/);
+  assert.equal(bankRows[4].kind, 'Bank card');
+  assert.match(bankRows[4].summary, /Local BIN and length match/);
+  await page.locator('[data-tool-id="lookup"] .analysis-scope-panel summary').click();
+  assert.match(await page.$eval('[data-tool-id="lookup"] .analysis-scope-body', node => node.innerText), /Unconfirmed/);
+  await page.locator('.lookup-result-controls .ant-select').click();
+  await page.locator('.ant-select-item-option[title="Unconfirmed"]').click();
+  await page.waitForFunction(() => document.querySelectorAll('.lookup-result-table tbody tr').length === 2);
+  const bankExport = await downloadLookupResults(page);
+  const bankCsv = bankExport.csv.toString('utf8');
+  assert.match(bankCsv, /6222020000000000001.*unconfirmed/);
+  assert.match(bankCsv, /622305000000000004.*unconfirmed/);
+  assert(!bankCsv.includes('622202000007'));
+  console.log('Offline bank lookup passed: BIN length mismatch, unconfirmed checks, issuer selection, auto mode, and export filter.');
+  await page.setViewport({ width: 1440, height: 1000 });
   await goto('chinese');
   await setText('.chinese-converter textarea:not([readonly])', '头发与发展，后台与皇后。');
   await page.focus('.chinese-converter textarea');
@@ -95,6 +179,7 @@ try {
   await click('[data-tool-id="binary"]', 'Scan current file');
   await page.waitForFunction(() => document.querySelector('.binary-yara-panel .finding-item strong')?.textContent === 'portable_file', { timeout: 60000 });
   console.log('Direct offline YARA WASM match passed');
+  await verifyEvidenceWorkflow(page);
   await goto('documentforensics');
   await page.evaluate(() => {
     const objects = ['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>', '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>', '<< /Length 0 >>\nstream\n\nendstream', '<< /Title (Portable PDF) /Author (Forensics++) >>'];
@@ -117,6 +202,37 @@ try {
   const frame = await (await page.$('.cyberchef-stage iframe')).contentFrame();
   await frame.goto(frame.url() + "#recipe=To_Base64('A-Za-z0-9%2B/%3D')&input=Rm9yZW5zaWNzKys", { waitUntil: 'networkidle2' });
   await frame.waitForFunction(() => document.querySelector('#output-text')?.textContent.includes('Rm9yZW5zaWNzKys='), { timeout: 30000 });
+  await goto('home');
+  await verifyFileIntakeWorkflow(page);
+  await verifySqliteInputWorkflow(page, () => goto('home'));
+  // The multi-file paste notice persists until dismissed and can cover later controls.
+  const dismissClipboardNotice = await page.$('.clipboard-notice button[aria-label]');
+  if (dismissClipboardNotice) {
+    await dismissClipboardNotice.click();
+    await page.waitForSelector('.clipboard-notice', { hidden: true });
+  }
+  await verifyFrameInspectorKeyboard(page, () => goto('pcap'));
+  await verifyTcpStreamSelection(page, () => goto('pcap'));
+  await verifyPcapFrameNavigation(page, () => goto('pcap'));
+  await verifyPcapIpv6Endpoints(page, () => goto('pcap'));
+  await verifyPcapPublicEndpoints(page, () => goto('pcap'));
+  await verifyPcapUdpConversations(page, () => goto('pcap'));
+  await verifyTcpDns(page, () => goto('pcap'));
+  await verifyPcapExtractedFiles(page, () => goto('pcap'));
+  await verifyPcapProtocolPagination(page, () => goto('pcap'));
+  await verifyPcapTlsDetails(page, () => goto('pcap'));
+  await verifyAndroidSigningLayout(page, () => goto('android'));
+  await verifyAndroidApkEntries(page, () => goto('android'));
+  await verifyAndroidComponentsDirectory(page, () => goto('android'));
+  await verifyAndroidComponentExposure(page, () => goto('android'));
+  await verifyAndroidPermissionReview(page, () => goto('android'));
+  await verifyAndroidInputSource(page, () => goto('android'));
+  await verifyAndroidInputTransactions(page, () => goto('android'));
+  await goto('http');
+  await verifyHttpFraming(page);
+  await goto('codec');
+  await verifyCodecWorkflow(page);
+  await verifyHomeTextActions(page, () => goto("home"));
   if (process.env.HEIC_FIXTURE) {
     await goto('image');
     await (await page.$('[data-tool-id="image"] input[type=file]')).uploadFile(resolve(process.env.HEIC_FIXTURE));
@@ -128,15 +244,16 @@ try {
     await page.screenshot({ path: resolve('tmp/offline-heic-desktop.png'), fullPage: true });
   }
   assert.deepEqual(errors, [], 'No uncaught browser errors');
+  assert.deepEqual(clockRequests, [], 'Portable clock never probes the host');
   assert.deepEqual(external, [], 'No remote runtime requests');
   assert.deepEqual(policy, [], 'No blocked remote resource attempts');
   // Prove the policy rejects an explicit external connection, without allowing any egress.
   assert.equal(await page.evaluate(async () => { try { await fetch('https://offline-must-block.invalid/'); return false; } catch { return true; } }), true);
   await mkdir('tmp', { recursive: true });
-  await writeFile('tmp/offline-smoke-report.json', JSON.stringify({ protocol: new URL(entry).protocol, tools: checks, external, errors, coldLookupPacks: 3, chineseShortcut: true, hashWorker: true, sqliteWasm: true, yaraWasm: true, pdfWorker: true, cyberchefRecipe: true, heic: Boolean(process.env.HEIC_FIXTURE), externalPolicyBlocked: true }, null, 2));
+  await writeFile('tmp/offline-smoke-report.json', JSON.stringify({ protocol: new URL(entry).protocol, tools: checks, external, errors, fileIntake: true, coldLookupPacks: lookupAssets.length, chineseShortcut: true, hashWorker: true, sqliteWasm: true, yaraWasm: true, evidenceVerification: true, pdfWorker: true, cyberchefRecipe: true, httpFraming: true, pcapExtractedFiles: true, pcapProtocolPagination: true, pcapTlsDetails: true, androidSigningLayout: true, androidApkEntries: true, androidComponentsDirectory: true, androidComponentExposure: true, androidPermissionReview: true, androidInputSource: true, androidInputTransactions: true, heic: Boolean(process.env.HEIC_FIXTURE), externalPolicyBlocked: true }, null, 2));
   console.log(`Offline smoke passed: ${ids.length} tools, cold lookup data, Chinese, hash, SQLite WASM, CyberChef${process.env.HEIC_FIXTURE ? ', HEIC' : ''}; zero remote requests.`);
 } catch (error) {
   await mkdir('tmp', { recursive: true });
   await writeFile('tmp/offline-smoke-failure.txt', JSON.stringify({ url: page.url(), errors, external, policy, text: await page.$eval('body', el => el.innerText) }, null, 2));
   throw error;
-} finally { await browser.close(); if (server) await server.close(); }
+} finally { await page.close(); await browser.close(); if (server) await server.close(); }

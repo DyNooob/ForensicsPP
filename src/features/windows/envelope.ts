@@ -47,12 +47,12 @@ function isValidIpv4(value: string): boolean {
 }
 
 const ARTIFACT_RELEVANCE: Record<string, string> = {
-  "NTFS $MFT": "Filesystem master file table — created / modified / accessed / MFT-write timestamps per file record; the primary filesystem timeline source.",
-  "NTFS $UsnJrnl:$J": "Update Sequence Number change journal — file create / rename / delete activity with reason flags.",
-  "Windows Shell Link (.lnk)": "Shell shortcut — reveals the accessed target file, local and network paths, and (often) execution context.",
-  "Windows Prefetch (.pf)": "Prefetch file — execution evidence: last-run times, run count, and files accessed by an executable.",
-  "Zone.Identifier ADS": "Mark-of-the-Web alternate data stream — download source (HostUrl) and trust zone for the file.",
-  "Registry Export (.reg)": "Registry hive export — persistence-related keys and risky value data are highlighted."
+  "NTFS $MFT": "File table records and timestamps from their filename attributes.",
+  "NTFS $UsnJrnl:$J": "Change journal records with file IDs, names, timestamps, and reason flags.",
+  "Windows Shell Link (.lnk)": "Shortcut target metadata, stored paths, and available StringData fields.",
+  "Windows Prefetch (.pf)": "Executable metadata and the run history stored in supported Prefetch layouts.",
+  "Zone.Identifier ADS": "Zone and source metadata recorded in the alternate data stream.",
+  "Registry Export (.reg)": "Exported registry keys, value counts, and matching path or command text."
 };
 
 function toCaseTimeline(event: TimelineEvent, fallbackSource: string): CaseTimelineEvent {
@@ -109,7 +109,8 @@ function extractIndicators(strings: ExtractedStringRow[]): AnalysisIndicator[] {
 export function buildWindowsEnvelope(analysis: WindowsArtifactAnalysis, meta: WindowsEnvelopeMeta = {}): AnalysisEnvelope {
   const startedAt = meta.startedAt ?? new Date().toISOString();
   const completedAt = meta.completedAt ?? new Date().toISOString();
-  const timeline = (analysis.timeline ?? []).slice(0, TIMELINE_CAP).map((event) => toCaseTimeline(event, analysis.name));
+  const sourceTimeline = analysis.timeline ?? [];
+  const timeline = sourceTimeline.slice(0, TIMELINE_CAP).map((event) => toCaseTimeline(event, analysis.name));
   const records = analysis.records ?? [];
   const strings = analysis.strings ?? [];
 
@@ -118,7 +119,10 @@ export function buildWindowsEnvelope(analysis: WindowsArtifactAnalysis, meta: Wi
   if (relevance) {
     findings.push({ level: "info", title: `Artifact: ${analysis.artifactType}`, detail: relevance, category: "windows-artifact", confidence: "high" });
   } else {
-    findings.push({ level: "info", title: "Unrecognized Windows artifact", detail: `No specific parser matched ${analysis.artifactType}; only generic strings and structure were extracted.`, category: "windows-artifact", confidence: "medium" });
+    findings.push({ level: "info", title: "Unrecognized Windows artifact", detail: "The generic preview contains header bytes and extracted path strings.", category: "windows-artifact", confidence: "medium" });
+  }
+  for (const finding of analysis.findings ?? []) {
+    findings.push({ ...finding, category: "windows-parser", confidence: "medium" });
   }
   if (timeline.length > 0) {
     findings.push({ level: "info", title: "Timeline parsed", detail: `${timeline.length.toLocaleString()} timestamped event(s) contributed to the case timeline.`, category: "windows-timeline", confidence: "high" });
@@ -139,14 +143,21 @@ export function buildWindowsEnvelope(analysis: WindowsArtifactAnalysis, meta: Wi
       id: `record-${index}`,
       label: `${record.kind} · ${record.id}`,
       kind: "windows-record",
+      offset: /^0x[\da-f]+$/i.test(record.fields.Offset ?? "") ? Number(record.fields.Offset) : undefined,
       confidence: "high" as const
     }));
 
   const limitations: AnalysisLimitation[] = [
-    { code: "WINDOWS_TRIAGE_SCOPE", detail: "Parsing covers the recognized artifact type only; it does not reconstruct full filesystem state or decode encrypted record content." }
+    { code: "WINDOWS_TRIAGE_SCOPE", detail: "Analysis covers the supported structures and fields of the detected artifact type." }
   ];
-  if (timeline.length >= TIMELINE_CAP) {
-    limitations.push({ code: "WINDOWS_TIMELINE_TRIM", detail: `Timeline capped at ${TIMELINE_CAP.toLocaleString()} events for this analysis; the full set remains in the artifact view.` });
+  if (timeline.length < sourceTimeline.length) {
+    limitations.push({ code: "WINDOWS_TIMELINE_TRIM", detail: `The case timeline includes ${timeline.length} of the ${sourceTimeline.length} events available in the artifact view.` });
+  }
+  if (artifacts.length < records.length) {
+    limitations.push({ code: "WINDOWS_RECORD_TRIM", detail: `The case report includes ${artifacts.length} of the ${records.length} records available in the artifact view.` });
+  }
+  if (analysis.coverage?.status === "partial") {
+    limitations.push({ code: "WINDOWS_PARTIAL", detail: "The source was read in part. Parser findings describe unavailable fields or records." });
   }
 
   const source: CaseEvidenceFile = {
@@ -179,6 +190,10 @@ export function buildWindowsEnvelope(analysis: WindowsArtifactAnalysis, meta: Wi
     indicators,
     artifacts,
     timeline,
+    coverage: {
+      status: analysis.coverage?.status ?? "structural",
+      ...(analysis.coverage?.bytesProcessed == null ? {} : { bytesProcessed: analysis.coverage.bytesProcessed, totalBytes: analysis.size }),
+    },
     limitations,
     data: {
       name: analysis.name,

@@ -32,6 +32,7 @@ import {
   ASegmentedGroup,
   AChip,
   ASelect,
+  InfoTable,
   ToolFactGrid,
   ToolPanelHeader
 } from "../components/ui";
@@ -133,9 +134,16 @@ export function JwtTool({ t, services, active = true }: { t: (typeof copy)["zh"]
   });
 
   const verificationRequestRef = React.useRef(0);
+  const signRequestRef = React.useRef(0);
+  const invalidateSignature = () => {
+    signRequestRef.current += 1;
+    setGeneratedToken("");
+    setSignError("");
+  };
 
   React.useEffect(() => {
     if (active) return;
+    signRequestRef.current += 1;
     verificationRequestRef.current += 1;
     setVerification({ status: "idle", detail: "" });
   }, [active]);
@@ -212,6 +220,7 @@ export function JwtTool({ t, services, active = true }: { t: (typeof copy)["zh"]
       setDecodeError(t.jwt_err_invalid_json);
       return;
     }
+    invalidateSignature();
     setSignHeader(decodeHeader);
     setSignPayload(decodePayload);
     setSignAlg(algFamily(activeAlg) === "none" ? "HS256" : activeAlg);
@@ -219,7 +228,8 @@ export function JwtTool({ t, services, active = true }: { t: (typeof copy)["zh"]
   };
 
   const doSign = async () => {
-    setSignError("");
+    invalidateSignature();
+    const request = signRequestRef.current;
     try {
       JSON.parse(signHeader);
       JSON.parse(signPayload);
@@ -233,14 +243,15 @@ export function JwtTool({ t, services, active = true }: { t: (typeof copy)["zh"]
         if (!signKey.trim()) throw new Error(t.jwt_err_private_key);
         token = await signAsym(signAlg, signHeader, signPayload, signKey);
       }
-      setGeneratedToken(token);
+      if (request === signRequestRef.current) setGeneratedToken(token);
     } catch (caught) {
-      setGeneratedToken("");
-      setSignError(caught instanceof Error ? caught.message : String(caught));
+      if (request === signRequestRef.current) setSignError(caught instanceof Error ? caught.message : String(caught));
     }
   };
 
   const clear = () => {
+    invalidateSignature();
+    verificationRequestRef.current += 1;
     setTokenInput("");
     setSecret("");
     setVerifyKey("");
@@ -343,29 +354,29 @@ export function JwtTool({ t, services, active = true }: { t: (typeof copy)["zh"]
               <ASelect
                 className="jwt-alg-select"
                 value={signAlg}
-                onChange={(value: string) => setSignAlg(value)}
+                onChange={(value: string) => { setSignAlg(value); invalidateSignature(); }}
                 options={ALG_OPTIONS}
               />
             </label>
             {algFamily(signAlg) === "none" && <p className="inline-note jwt-none-hint">{t.jwt_sign_none_hint}</p>}
             <div className="text-panel jwt-text-panel">
               <div className="text-panel-title"><strong>Header</strong></div>
-              <AutoTextarea className="compact-textarea jwt-json" value={signHeader} onChange={(event) => { setSignHeader(event.currentTarget.value); setGeneratedToken(""); }} />
+              <AutoTextarea className="compact-textarea jwt-json" aria-label="JWT Header" value={signHeader} onChange={(event) => { setSignHeader(event.currentTarget.value); invalidateSignature(); }} />
             </div>
             <div className="text-panel jwt-text-panel">
               <div className="text-panel-title"><strong>Payload</strong></div>
-              <AutoTextarea className="single-textarea jwt-json" value={signPayload} onChange={(event) => { setSignPayload(event.currentTarget.value); setGeneratedToken(""); }} />
+              <AutoTextarea className="single-textarea jwt-json" aria-label="JWT Payload" value={signPayload} onChange={(event) => { setSignPayload(event.currentTarget.value); invalidateSignature(); }} />
             </div>
             {algFamily(signAlg) === "HS" && (
               <label className="stack-label">
                 {t.shared_secret}
-                <APasswordField className="text-input full-input" value={signSecret} onChange={(event) => { setSignSecret(event.currentTarget.value); setGeneratedToken(""); }} placeholder={t.jwt_sign_secret_ph} />
+                <APasswordField className="text-input full-input" value={signSecret} onChange={(event) => { setSignSecret(event.currentTarget.value); invalidateSignature(); }} placeholder={t.jwt_sign_secret_ph} />
               </label>
             )}
             {["RS", "ES", "PS"].includes(algFamily(signAlg)) && (
               <label className="stack-label">
                 {t.jwt_sign_key}
-                <AutoTextarea className="compact-textarea jwt-key-input" value={signKey} onChange={(event) => { setSignKey(event.currentTarget.value); setGeneratedToken(""); }} placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----" />
+                <AutoTextarea className="compact-textarea jwt-key-input" value={signKey} onChange={(event) => { setSignKey(event.currentTarget.value); invalidateSignature(); }} placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----" />
               </label>
             )}
             <div className="button-row">
@@ -392,7 +403,7 @@ export function JwtTool({ t, services, active = true }: { t: (typeof copy)["zh"]
         <>
           <div className="tool-panel wide-panel jwt-overview-panel">
             <ToolPanelHeader title={t.jwt_overview} />
-            <ToolFactGrid items={factItems} />
+            <ToolFactGrid copyLabel={t.copy} items={factItems} />
           </div>
 
           <div className="tool-panel wide-panel jwt-decoded-panel">
@@ -415,6 +426,7 @@ export function JwtTool({ t, services, active = true }: { t: (typeof copy)["zh"]
               </div>
               <AutoTextarea className="single-textarea jwt-json" aria-label="JWT Payload" value={decodePayload} onChange={(event) => setDecodePayload(event.currentTarget.value)} />
             </div>
+            {activeInspection.claimRows.length > 0 && <InfoTable rows={activeInspection.claimRows} />}
             {decodeError && <ErrorNotice message={decodeError} />}
             <div className="button-row">
               <AButton variant="filled" onClick={forgeToSign}>{t.jwt_forge_to_sign}</AButton>

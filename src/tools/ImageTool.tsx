@@ -38,8 +38,8 @@ import type { ImageInfo } from "../models";
 import { buildImageEnvelope } from "../features/image/envelope";
 import { scanQrRobust } from "../features/qr/scan";
 import { useStaleRunGuard } from "../core/runtime";
-import { publishAnalysisResult } from "../features/analysis/resultStore";
-import { downloadBlob, formatBytes } from "../utils/files";
+import { clearAnalysisResult, publishAnalysisResult } from "../features/analysis/resultStore";
+import { downloadBlob, downloadJsonFile, formatBytes } from "../utils/files";
 import { useToolWorkspace } from "../utils/useToolWorkspace";
 import { runWorkerTask } from "../utils/workerTask";
 import type { ImageAnalysisResult, ImageBasicsWorkerResult, ImageRepairWorkerResult, ImageWorkerRequest } from "../features/image/image.worker";
@@ -195,7 +195,12 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
   const channelTimerRef = React.useRef<number | null>(null);
   const autoHiddenAnalysisRef = React.useRef<number | null>(null);
   const restoreStartedRef = React.useRef(false);
-  const sourceRef = React.useRef<{ file: File; bytes: Uint8Array; image: HTMLImageElement | null; exif: Record<string, unknown>; rawDataUrl: string; format: string } | null>(null);
+  const sourceRef = React.useRef<{ file: File; bytes: Uint8Array; image: HTMLImageElement | null; exif: Record<string, unknown>; format: string } | null>(null);
+  const originalUrlRef = React.useRef("");
+  const releaseOriginalUrl = React.useCallback(() => {
+    if (originalUrlRef.current) URL.revokeObjectURL(originalUrlRef.current);
+    originalUrlRef.current = "";
+  }, []);
   const workspace = useToolWorkspace<ImageWorkspace>({
     id: "image",
     version: 2,
@@ -208,7 +213,8 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
     abortRef.current?.abort();
     if (channelTimerRef.current !== null) window.clearTimeout(channelTimerRef.current);
     revokeImageObjectUrls();
-  }, [revokeImageObjectUrls]);
+    releaseOriginalUrl();
+  }, [revokeImageObjectUrls, releaseOriginalUrl]);
 
   React.useEffect(() => {
     if (active) return;
@@ -250,12 +256,15 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
       channelTimerRef.current = null;
     }
     services.revokeImageObjectUrls();
+    releaseOriginalUrl();
     sourceRef.current = null;
     setImageInfo(null);
+    clearAnalysisResult("image");
     updateAdvancedTask("");
     setQrResult(null);
     setQrScanning(false);
     setImagePage("overview");
+    setImageFormatLayer("container");
     setLoading(false);
     autoHiddenAnalysisRef.current = null;
     if (file.size > MAX_IMAGE_FILE_BYTES) {
@@ -278,7 +287,8 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
       const guessedDimensions = guessImageDimensions(bytes, detectedFormat);
       const oversizedHeader = guessedDimensions.width * guessedDimensions.height > 50_000_000 || guessedDimensions.width > 65535 || guessedDimensions.height > 65535;
       const sourceMime = /^image\//i.test(file.type) ? file.type : imageMimeForFormat(detectedFormat, file.type || "application/octet-stream");
-      const rawDataUrl = await bytesToDataUrl(bytes, sourceMime);
+      const rawDataUrl = oversizedHeader ? "" : URL.createObjectURL(file.type === sourceMime ? file : file.slice(0, file.size, sourceMime));
+      originalUrlRef.current = rawDataUrl;
       if (!active || controller.signal.aborted || analysisId !== analysisIdRef.current) return;
       let image: HTMLImageElement | null = null;
       let displayDataUrl = rawDataUrl;
@@ -322,7 +332,7 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
       }, [workerBytes.buffer], controller.signal);
       if (!active || controller.signal.aborted || analysisId !== analysisIdRef.current) return;
       const { analysis, exif } = workerResult;
-      sourceRef.current = { file, bytes, image, exif, rawDataUrl, format: detectedFormat };
+      sourceRef.current = { file, bytes, image, exif, format: detectedFormat };
       if (analysisId !== analysisIdRef.current) return;
       const nextImageInfo: ImageInfo = {
         name: file.name,
@@ -356,7 +366,7 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
       };
       guard.commit(requestId, () => {
         setImageInfo(nextImageInfo);
-        publishAnalysisResult("image", buildImageEnvelope(nextImageInfo));
+        publishAnalysisResult("image", buildImageEnvelope(nextImageInfo), [file]);
       });
       if (persist) {
         if (file.size <= MAX_PERSISTED_IMAGE_BYTES) {
@@ -373,6 +383,7 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
       if (analysisId !== analysisIdRef.current) return;
       if (caught instanceof DOMException && caught.name === "AbortError") return;
       services.revokeImageObjectUrls();
+      releaseOriginalUrl();
       sourceRef.current = null;
       setImageInfo(null);
       setError(caught instanceof Error ? caught.message : String(caught));
@@ -437,7 +448,7 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
       setImageInfo((current) => {
         if (!current) return current;
         const next = { ...current, hiddenFindings: analysis.findings, hiddenRows: analysis.hiddenRows, trailerBytes: analysis.trailerBytes, trailerPreview: analysis.trailerPreview, trailerText: analysis.trailerText, lsbCandidates: analysis.lsbCandidates, hiddenPayloads: analysis.hiddenPayloads, pngTextEntries: analysis.pngTextEntries, pngChunks: analysis.pngChunks };
-        publishAnalysisResult("image", buildImageEnvelope(next));
+        publishAnalysisResult("image", buildImageEnvelope(next), [source.file]);
         return next;
       });
     } catch (caught) {
@@ -630,8 +641,10 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
       channelTimerRef.current = null;
     }
     services.revokeImageObjectUrls();
+    releaseOriginalUrl();
     sourceRef.current = null;
     setImageInfo(null);
+    clearAnalysisResult("image");
     setStorageNotice("");
     setError("");
     setLoading(false);
@@ -640,6 +653,7 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
     setQrScanning(false);
     setIsImageDropActive(false);
     setImagePage("overview");
+    setImageFormatLayer("container");
     if (inputRef.current) inputRef.current.value = "";
   };
   const downloadTrailer = () => {
@@ -769,7 +783,17 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
         </div>}
 
         {imagePage === "structure" && <div className="tool-panel wide-panel image-simple-structure-panel">
-          <PanelTitle title={t.imageStructure} />
+          <div className="panel-heading-row">
+            <PanelTitle title={t.imageStructure} />
+            <AButton variant="outlined" onClick={() => {
+              const layer = imageInfo.formatLayers.find((item) => item.format === imageFormatLayer);
+              const data = layer?.format === "PNG"
+                ? { ...layer, chunks: imageInfo.pngChunks, text: imageInfo.pngTextEntries }
+                : layer ?? { rows: imageInfo.structureRows, findings: imageInfo.containerFindings,
+                    metadata: Object.fromEntries(Object.entries(imageInfo.exif).map(([key, value]) => [key, formatExifValue(value)])) };
+              downloadJsonFile("image-structure.json", { source: imageInfo.name, layer: imageFormatLayer, data });
+            }}>{t.exportJson}</AButton>
+          </div>
           <ASegmentedGroup className="image-format-layer-tabs" value={imageFormatLayer} selects="single" aria-label={isEnglish ? "Format analysis layers" : "格式分析层"}>
             <ASegmentedButton value="container" onClick={() => setImageFormatLayer("container")}>{isEnglish ? "Container" : "容器"}</ASegmentedButton>
             {imageInfo.formatLayers.map((layer) => (
@@ -922,7 +946,7 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
           {imageInfo.hiddenPayloads.length > 0 && <><PanelTitle title={t.extractedPayloads} /><div className="table-scroll compact-scroll"><table className="data-table"><thead><tr><th>{isEnglish ? "Source" : "来源"}</th><th>{isEnglish ? "Offset" : "偏移"}</th><th>{isEnglish ? "Type" : "类型"}</th><th>{t.fileSize}</th><th>{t.preview}</th><th></th></tr></thead><tbody>{imageInfo.hiddenPayloads.map((payload, index) => <tr key={`${payload.offset}-${index}`}><td>{payload.source}</td><td>{payload.offset}</td><td>{payload.label}</td><td>{formatBytes(payload.size)}</td><td>{payload.preview.slice(0, 160) || "--"}</td><td><AButton variant="outlined" onClick={() => downloadHiddenPayload(payload, index)}>{t.download}</AButton></td></tr>)}</tbody></table></div></>}
           {imageInfo.pngTextEntries.length > 0 && <><PanelTitle title={t.pngTextMetadata} /><div className="image-text-result-list">{imageInfo.pngTextEntries.map((entry) => <label key={`${entry.offset}-${entry.keyword}`}>{entry.keyword || entry.chunk}<AutoTextarea className="single-textarea compact-textarea" value={entry.text} readOnly /></label>)}</div></>}
           {imageInfo.lsbCandidates.length > 0 && <><PanelTitle title={t.lsbCandidates} /><div className="image-text-result-list">{imageInfo.lsbCandidates.map((candidate) => <label key={`${candidate.mode}-${candidate.text.slice(0, 20)}`}>{candidate.mode}<AutoTextarea className="single-textarea compact-textarea" value={candidate.text} readOnly /></label>)}</div></>}
-          {imageInfo.trailerBytes.length > 0 && <><PanelTitle title={t.trailerData} /><AutoTextarea className="single-textarea image-trailer-preview" value={`${imageInfo.trailerPreview || "--"}\n\n${imageInfo.trailerText || ""}`} readOnly /></>}
+          {imageInfo.trailerBytes.length > 0 && <><PanelTitle title={t.trailerData} /><AutoTextarea className="single-textarea image-trailer-preview" aria-label={t.trailerData} value={`${imageInfo.trailerPreview || "--"}\n\n${imageInfo.trailerText || ""}`} readOnly /></>}
           {!imageInfo.hiddenPayloads.length && !imageInfo.pngTextEntries.length && !imageInfo.lsbCandidates.length && !imageInfo.trailerBytes.length && <div className="empty-state">{t.noHiddenCandidate}</div>}
         </div>}
 
@@ -947,6 +971,7 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
             ]} />
             {!qrResult.payload && <div className="tool-storage-note" role="status">{isEnglish ? "No QR code detected. Multiple resolutions and binarization strategies were tried. Common causes: low resolution, QR too small in the frame, oversized center logo, or a non-standard code (e.g. a WeChat mini-program circular code)." : "未识别到二维码。已按多分辨率与二值化策略重试。常见原因：图片分辨率过低、二维码占比过小、中央 logo 过大，或为非标准码（如微信小程序圆形码）。"}</div>}
             {qrResult.payload && <><PanelTitle title={isEnglish ? "Payload" : "二维码内容"} /><AutoTextarea className="single-textarea compact-textarea" value={qrResult.payload} readOnly /><div className="action-row"><AButton variant="outlined" onClick={() => void copyText(qrResult.payload)}>{t.copy}</AButton></div></>}
+            {qrResult.payload && <AButton variant="outlined" onClick={() => downloadJsonFile("image-qr.json", qrResult)}>{t.exportJson}</AButton>}
             {qrResult.payloadRows.length > 0 && <><PanelTitle title={isEnglish ? "Parsed payload" : "内容解析"} /><InfoTable rows={qrResult.payloadRows} /></>}
             {qrResult.cornerRows.length > 0 && <><PanelTitle title={isEnglish ? "Corners" : "定位点"} /><InfoTable rows={qrResult.cornerRows} /></>}
             {qrResult.geometryRows.length > 0 && <><PanelTitle title={isEnglish ? "Geometry" : "几何信息"} /><InfoTable rows={qrResult.geometryRows} /></>}

@@ -27,9 +27,11 @@ export function filesFromClipboard(data: Pick<DataTransfer, "files" | "items"> |
 
 export function acceptsClipboardFile(accept: string, file: Pick<File, "name" | "type">): boolean {
   if (!accept.trim()) return true;
-  return accept.toLowerCase().split(",").map((part) => part.trim()).some((part) =>
-    part === "*/*" || part.startsWith(".") && file.name.toLowerCase().endsWith(part) ||
-    part.endsWith("/*") && file.type.toLowerCase().startsWith(part.slice(0, -1)) || part === file.type.toLowerCase()
+  const name = file.name.toLowerCase();
+  const type = file.type.toLowerCase();
+  return accept.toLowerCase().split(",").map((part) => part.trim()).filter(Boolean).some((part) =>
+    part === "*/*" || part.startsWith(".") && name.endsWith(part) ||
+    part.endsWith("/*") && type.startsWith(part.slice(0, -1)) || part === type
   );
 }
 

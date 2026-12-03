@@ -24,26 +24,41 @@ import type { CaseTimelineEvent, TimelineEvent } from "../../models";
 const timelineRegistry = new WeakMap<object, CaseTimelineEvent[]>();
 
 export function timelineBounds(events: TimelineEvent[]) {
-  const dated = events
-    .filter((event) => event.epochMs != null)
-    .slice()
-    .sort((left, right) => (left.epochMs ?? 0) - (right.epochMs ?? 0));
+  let first: TimelineEvent | undefined;
+  let last: TimelineEvent | undefined;
+  let earliest = Infinity;
+  let latest = -Infinity;
+  for (const event of events) {
+    const time = event.epochMs;
+    if (time == null || !Number.isFinite(time)) continue;
+    if (time < earliest) {
+      earliest = time;
+      first = event;
+    }
+    if (time >= latest) {
+      latest = time;
+      last = event;
+    }
+  }
   return {
-    first: dated[0] ?? events[0],
-    last: dated[dated.length - 1] ?? events[events.length - 1]
+    first: first ?? events[0],
+    last: last ?? events[events.length - 1]
   };
 }
 
 export function rememberTimelineEvents(target: object | null | undefined, events: TimelineEvent[]) {
   if (!target) return;
-  timelineRegistry.set(target, events.map(({ iso, local, raw, format, line, source, context, epochMs }) => ({
+  timelineRegistry.set(target, events.map(({ iso, local, raw, format, line, column, source, sourceId, context, contextTruncated, epochMs }) => ({
     iso,
     local,
     raw,
     format,
     line,
+    ...(column == null ? {} : { column }),
     source,
+    ...(sourceId ? { sourceId } : {}),
     context,
+    ...(contextTruncated ? { contextTruncated } : {}),
     ...(epochMs == null ? {} : { epochMs })
   })));
 }

@@ -37,12 +37,37 @@ describe("buildBulkEnvelope", () => {
     expect(envelope.limitations.some((limitation) => limitation.code === "BULK_PATTERN_SCAN")).toBe(true);
   });
 
-  it("flags PEM blocks as high-confidence and network indicators as medium", async () => {
-    const ascii = new TextEncoder().encode("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n");
+  it("records exact spans for PEM headers and keeps case-sensitive network values", async () => {
+    const header = "-----BEGIN CERTIFICATE-----";
+    const url = "https://example.org/CaseSensitive";
+    const ascii = new TextEncoder().encode(`${header}\n${url}`);
     const scan = await scanBulkArtifacts(new Blob([ascii]), "cert.bin", { chunkSize: 64, maxItems: 100 });
     const envelope = buildBulkEnvelope(scan, {});
     const pem = envelope.artifacts.find((artifact) => artifact.label.startsWith("PEM:"));
-    expect(pem?.confidence).toBe("high");
+    expect(pem).toMatchObject({ confidence: "high", offset: 0, size: header.length });
+    expect(envelope.indicators).toContainEqual(expect.objectContaining({ value: url, normalized: url }));
+  });
+
+  it("shows both possible ranges without asserting one offset in a report artifact", async () => {
+    const ascii = "https://example.org/path";
+    const source = Buffer.concat([Buffer.of(0), Buffer.from(ascii, "utf16le")]);
+    const scan = await scanBulkArtifacts(new Blob([source]), "ambiguous.bin");
+    const envelope = buildBulkEnvelope(scan);
+    const url = envelope.artifacts.find((artifact) => artifact.label.startsWith("URL:"));
+    expect(url?.label).toMatch(/UTF-16BE.*UTF-16LE/);
+    expect(url?.offset).toBeUndefined();
+    expect(envelope.limitations).toContainEqual(expect.objectContaining({ code: "BULK_AMBIGUOUS_ENCODING" }));
+  });
+
+  it("carries coverage and report retention counts into a partial result", async () => {
+    const file = new Blob(["203.0.113.9\n".repeat(503)]);
+    const result = await scanBulkArtifacts(file, "limited.log", { maxItems: 501 });
+    const envelope = buildBulkEnvelope(result);
+    expect(envelope.coverage).toEqual({ status: "partial", bytesProcessed: 501 * "203.0.113.9\n".length, totalBytes: file.size });
+    expect(envelope.data.itemLimit).toBe(501);
+    expect(envelope.artifacts).toHaveLength(500);
+    expect(envelope.indicators).toHaveLength(200);
+    expect(envelope.limitations).toContainEqual(expect.objectContaining({ code: "BULK_REPORT_LIMIT" }));
   });
 
   it("does not fabricate indicators from benign text (negative)", async () => {

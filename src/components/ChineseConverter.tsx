@@ -24,6 +24,7 @@ import { AButton, ASelect, ToolPanelHeader } from "./ui";
 import { AutoTextarea } from "./AutoTextarea";
 import { useStoredState } from "../utils/storage";
 import { copyText } from "../utils/clipboard";
+import { decodeTextWithBom } from "../utils/textEncoding";
 import { downloadTextFile } from "../utils/files";
 import { runWorkerTask } from "../utils/workerTask";
 import type { ChineseRegion, ChineseRequest } from "../features/codec/chinese";
@@ -54,7 +55,14 @@ export function ChineseConverter({ english, active }: { english: boolean; active
       });
       if (id !== request.current) return;
       setOutput(result);
-      setStatus(english ? `${direction === "toSimplified" ? "Converted to Simplified" : "Converted to Traditional"} · ${result.length.toLocaleString()} UTF-16 units${result === input ? " · No changes needed" : ""}` : `${direction === "toSimplified" ? "已转为简体" : "已转为繁体"} · ${result.length.toLocaleString()} 字符${result === input ? " · 内容无需变化" : ""}`);
+      let count = 0;
+      for (let index = 0; index < result.length; index += 1) {
+        const code = result.codePointAt(index) ?? 0;
+        count += 1;
+        if (code > 0xffff) index += 1;
+      }
+      const codePoints = count.toLocaleString();
+      setStatus(english ? `${direction === "toSimplified" ? "Converted to Simplified" : "Converted to Traditional"} · ${codePoints} characters${result === input ? " · No changes needed" : ""}` : `${direction === "toSimplified" ? "已转为简体" : "已转为繁体"} · ${codePoints} 字符${result === input ? " · 内容无需变化" : ""}`);
     } catch (error) {
       if (id === request.current && !abort.signal.aborted) setError(error instanceof Error ? error.message : String(error));
     } finally { if (id === request.current) { setBusy(false); controller.current = null; } }
@@ -63,11 +71,11 @@ export function ChineseConverter({ english, active }: { english: boolean; active
     if (!file || !active) return;
     stop(); const id = request.current;
     if (file.size > 2 * 1024 * 1024) { setError(english ? "Text files must be under 2 MiB." : "文本文件不能超过 2 MiB。"); return; }
-    try { const text = await file.text(); if (id === request.current) change(text); }
+    try { const text = decodeTextWithBom(new Uint8Array(await file.arrayBuffer())); if (id === request.current) change(text); }
     catch (error) { if (id === request.current) setError(String(error)); }
   };
   return <section className="tool-panel wide-panel chinese-converter" onKeyDown={(event) => {
-    if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); void run(event.shiftKey ? "toTraditional" : "toSimplified"); }
+    if (!busy && (event.ctrlKey || event.metaKey) && event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); void run(event.shiftKey ? "toTraditional" : "toSimplified"); }
   }}>
     <ToolPanelHeader title={english ? "Simplified / Traditional Chinese" : "简繁转换"} actions={<>
       <AButton onClick={() => fileInput.current?.click()}>{english ? "Open text file" : "打开文本文件"}</AButton>
@@ -87,7 +95,7 @@ export function ChineseConverter({ english, active }: { english: boolean; active
       <AButton disabled={!input || busy} onClick={() => void run("toTraditional")}>{english ? "Simplified → Traditional" : "简体 → 繁体"}</AButton>
       {busy && <AButton onClick={stop}>{english ? "Cancel" : "取消"}</AButton>}
     </div>
-    <p className="inline-note">{english ? "Keyboard: Ctrl / ⌘ + Enter → Simplified; add Shift → Traditional. Text import uses UTF-8 (up to 2 MiB)." : "键盘快捷转换：Ctrl / ⌘ + Enter 转简体，加 Shift 转繁体。文本文件按 UTF-8 读取，上限 2 MiB。"}</p>
+    <p className="inline-note">{english ? "Ctrl / ⌘ + Enter converts to Simplified. Add Shift for Traditional. Import UTF-8 or UTF-16 with a BOM, up to 2 MiB." : "Ctrl / ⌘ + Enter 转简体，加 Shift 转繁体。支持 UTF-8 和带 BOM 的 UTF-16 文本，最大 2 MiB。"}</p>
     <div className="chinese-text-columns">
       <div className="text-panel"><div className="text-panel-title"><strong>{english ? "Original text" : "原文"}</strong><AButton variant="text" onClick={() => change("头发与发展，后台与皇后。软件、鼠标和计算机。\n頭髮與發展，後臺與皇后。軟體、滑鼠和電腦。")}>{english ? "Try example" : "载入示例"}</AButton></div>
         <AutoTextarea aria-label={english ? "Chinese input text" : "简繁转换原文"} value={input} onChange={(event) => change(event.currentTarget.value)} placeholder={english ? "Type or paste Chinese text…" : "输入或粘贴中文，选择上方方向开始转换…"} />

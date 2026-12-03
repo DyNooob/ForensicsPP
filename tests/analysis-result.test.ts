@@ -22,6 +22,7 @@
 import { describe, expect, it } from "vitest";
 import { analysisResultText, type AnalysisEnvelope } from "../src/features/analysis/result";
 import { clearAnalysisResult, currentAnalysisResult, publishAnalysisResult } from "../src/features/analysis/resultStore";
+import { analysisSummaryForExport, serializeAnalysisSnapshot } from "../src/features/analysis/snapshot";
 
 describe("structured analysis result", () => {
   it("publishes a result independently from the rendered DOM", () => {
@@ -44,5 +45,19 @@ describe("structured analysis result", () => {
     expect(analysisResultText(result)).toContain("ZIP @ 0x20");
     clearAnalysisResult("binary");
     expect(currentAnalysisResult("binary")).toBeNull();
+    const archived = {
+      ...result,
+      run: { ...result.run, runId: "binary#4", sequence: 4, parameters: { mode: "full" } },
+      coverage: { status: "partial" as const, bytesProcessed: 24, totalBytes: 40 },
+      data: { typed: new Uint16Array([23, 45]), blob: new Blob(["data"]) },
+    };
+    const summary = analysisSummaryForExport(archived);
+    expect(summary.run).toMatchObject({ runId: "binary#4", sequence: 4, parameters: { mode: "full" } });
+    expect(summary.coverage).toEqual(archived.coverage);
+    expect(summary).not.toHaveProperty("data");
+    expect(serializeAnalysisSnapshot(archived).data).toEqual({
+      typed: { type: "Uint16Array", byteLength: 4, retained: false },
+      blob: { type: "Blob", byteLength: 4, retained: false },
+    });
   });
 });

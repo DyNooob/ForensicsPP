@@ -22,22 +22,68 @@
 import type { SqlColumn, SqlFinding, SqlParseResult, SqlTable } from "../../models";
 import { detectHashType } from "../../utils/hash";
 
+function sqlLayout(source: string, compact: boolean) {
+  const chunks: string[] = [];
+  let cursor = 0;
+  let plainStart = 0;
+  let lineStartsWithWhitespace = true;
+  const appendPlain = (end: number) => {
+    const part = source.slice(plainStart, end);
+    if (part) chunks.push(compact ? part.replace(/\s+/g, " ") : part);
+  };
+  while (cursor < source.length) {
+    const char = source[cursor];
+    let end = cursor;
+    let keep = true;
+    if (char === "'" || char === '"' || char === "`" || char === "[") {
+      const close = char === "[" ? "]" : char;
+      end += 1;
+      while (end < source.length) {
+        if (source[end] === "\\" && char !== "[") end += 2;
+        else if (source[end] === close) {
+          end += 1;
+          if (source[end] !== close) break;
+          end += 1;
+        } else end += 1;
+      }
+    } else if (char === "$" && (cursor === 0 || !/[\w$]/.test(source[cursor - 1]))) {
+      const tag = /^\$(?:[A-Za-z_][\w]*)?\$/.exec(source.slice(cursor, cursor + 256))?.[0];
+      if (tag) {
+        const closing = source.indexOf(tag, cursor + tag.length);
+        end = closing < 0 ? source.length : closing + tag.length;
+      }
+    } else if (source.startsWith("/*", cursor)) {
+      const close = source.indexOf("*/", cursor + 2);
+      end = close < 0 ? source.length : close + 2;
+      keep = compact && ["!", "+"].includes(source[cursor + 2]);
+    } else if ((source.startsWith("--", cursor) && (cursor + 2 === source.length || /\s/.test(source[cursor + 2])))
+      || (char === "#" && lineStartsWithWhitespace)) {
+      const close = source.indexOf("\n", cursor);
+      end = close < 0 ? source.length : close;
+      keep = false;
+    }
+    if (end > cursor) {
+      appendPlain(cursor);
+      chunks.push(keep ? source.slice(cursor, end) : " ");
+      cursor = end;
+      plainStart = end;
+      lineStartsWithWhitespace = false;
+    } else {
+      if (char === "\n" || char === "\r") lineStartsWithWhitespace = true;
+      else if (lineStartsWithWhitespace && !/\s/.test(char)) lineStartsWithWhitespace = false;
+      cursor += 1;
+    }
+  }
+  appendPlain(source.length);
+  return chunks.join("");
+}
+
 export function stripSqlComments(sql: string) {
-  return sql
-    .replace(/\/\*![\s\S]*?\*\//g, "")
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/^\s*--.*$/gm, "")
-    .replace(/^\s*#.*$/gm, "");
+  return sqlLayout(sql, false);
 }
 
 export function minifySqlText(value: string) {
-  return stripSqlComments(value)
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .join(" ")
-    .replace(/\s*;\s*/g, "; ")
-    .trim();
+  return sqlLayout(value, true).trim();
 }
 
 function splitSqlStatements(sql: string) {

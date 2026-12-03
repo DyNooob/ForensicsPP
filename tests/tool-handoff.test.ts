@@ -24,6 +24,7 @@ import { clearToolHandoff, dispatchToolHandoff, pendingToolHandoffCount, subscri
 
 afterEach(() => {
   for (const id of ["sqlite", "archive", "image", "android", "documentforensics", "binary"] as const) clearToolHandoff(id);
+  vi.useRealTimers();
 });
 
 describe("inter-tool artifact handoff", () => {
@@ -46,5 +47,35 @@ describe("inter-tool artifact handoff", () => {
     expect(pendingToolHandoffCount("sqlite")).toBe(2);
     expect(takeToolHandoff("sqlite")?.file.name).toBe("first.sqlite");
     expect(takeToolHandoff("sqlite")?.file.name).toBe("second.sqlite");
+  });
+
+  it("releases expired handoffs even when the target has never been opened", () => {
+    vi.useFakeTimers();
+    const file = new File(["queue fixture"], "source.bin");
+    dispatchToolHandoff({ sourceTool: "home", targetTool: "binary", label: file.name, file });
+    vi.advanceTimersByTime(60_000);
+    dispatchToolHandoff({ sourceTool: "home", targetTool: "binary", label: file.name, file });
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(4 * 60_000 + 1);
+    expect(vi.getTimerCount()).toBe(1);
+    expect(pendingToolHandoffCount("binary")).toBe(1);
+    vi.advanceTimersByTime(60_000);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(takeToolHandoff("binary")).toBeNull();
+  });
+
+  it("keeps new subscribers when an old unsubscribe function is used twice", () => {
+    const unsubscribeOld = subscribeToolHandoff("binary", vi.fn());
+    unsubscribeOld();
+    const onHandoff = vi.fn();
+    const unsubscribeNew = subscribeToolHandoff("binary", onHandoff);
+    try {
+      unsubscribeOld();
+      const file = new File(["queue fixture"], "source.bin");
+      dispatchToolHandoff({ sourceTool: "home", targetTool: "binary", label: file.name, file });
+      expect(onHandoff).toHaveBeenCalledOnce();
+    } finally {
+      unsubscribeNew();
+    }
   });
 });

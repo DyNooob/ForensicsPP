@@ -138,6 +138,7 @@ export function buildSqliteEnvelope(analysis: SqliteForensicAnalysis, meta: Sqli
     indicators: [],
     artifacts,
     timeline: [],
+    coverage: { status: "structural" },
     limitations,
     data: {
       header,

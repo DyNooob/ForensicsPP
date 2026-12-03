@@ -23,7 +23,6 @@ import { describe, expect, it } from "vitest";
 import {
   calculateChineseIdCheckCode,
   cardNetwork,
-  classifySpecialIpv4,
   detectLookupKind,
   luhnCheck,
   parseIpv4,
@@ -31,6 +30,7 @@ import {
   validateChineseId,
   validatePhone
 } from "../src/features/lookup/rules";
+import { findIpv4SpecialUse } from "../src/utils/ipv4";
 
 describe("lookup rules", () => {
   it("validates GB 11643 checksums and dates", () => {
@@ -59,13 +59,36 @@ describe("lookup rules", () => {
   });
 
   it("detects lookup kinds and special IPv4 ranges", () => {
-    expect(detectLookupKind("192.168.1.1")).toBe("ip");
-    expect(detectLookupKind("13800138000")).toBe("phone");
-    expect(detectLookupKind("11010519491231002X")).toBe("id");
-    expect(detectLookupKind("4111111111111111")).toBe("bank");
+    expect(detectLookupKind("192.168.1.1").kind).toBe("ip");
+    expect(detectLookupKind("13800138000").kind).toBe("phone");
+    expect(detectLookupKind("11010519491231002X").kind).toBe("id");
+    expect(detectLookupKind("4111111111111111").kind).toBe("bank");
     const privateIp = parseIpv4("192.168.1.1");
-    expect(privateIp && classifySpecialIpv4(privateIp)).toContain("Private");
+    expect(privateIp && findIpv4SpecialUse(privateIp)?.name).toContain("Private");
+    const anycast = parseIpv4(" \u200B192.0.0.9 ");
+    expect(anycast && findIpv4SpecialUse(anycast)).toEqual({ name: "Port Control Protocol Anycast", globallyReachable: true });
+    const documentation = parseIpv4("203.0.113.8");
+    expect(documentation && findIpv4SpecialUse(documentation)).toEqual({ name: "Documentation (TEST-NET-3)", globallyReachable: false });
     expect(parseIpv4("01.2.3.4")).toBeNull();
+  });
+
+  it("recognizes card numbers that share an ID length", () => {
+    expect(detectLookupKind(" \u200B378282246310005 ")).toEqual({ kind: "bank", reason: "card-checksum" });
+    expect(detectLookupKind("3782 822463 10005")).toEqual({ kind: "bank" });
+    expect(detectLookupKind("620000000000000005")).toEqual({ kind: "bank", reason: "card-checksum" });
+    expect(detectLookupKind("622305000000000004")).toEqual({ kind: "id", reason: "check-card-bin" });
+    expect(cardNetwork("8100000000000000")).toBe("UnionPay");
+  });
+
+  it("keeps ID diagnostics and reports ambiguous card evidence", () => {
+    for (const value of ["130503670401001", "11010519491231002x", "110105194912310021", "130503673301001"]) {
+      expect(detectLookupKind(value)).toEqual({ kind: "id" });
+    }
+    // Synthetic overlap with an unassigned division code.
+    const overlapping = "379999670401013";
+    expect(validateChineseId(overlapping).valid).toBe(true);
+    expect(luhnCheck(overlapping).valid).toBe(true);
+    expect(detectLookupKind(overlapping)).toEqual({ kind: "id", reason: "both-rules" });
   });
 
   it("deduplicates batch input", () => {

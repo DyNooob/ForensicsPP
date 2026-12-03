@@ -46,8 +46,35 @@ const EVID_RE = /^evid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
  * The caller is responsible for retaining this identity across re-runs so that
  * repeated analysis of the same file groups under one evidence key.
  */
-export function deriveEvidenceId(file: { name: string; size: number; sha256?: string }): string {
-  return `evid:${crypto.randomUUID()}`;
+export function deriveEvidenceId(_file: { name: string; size: number; sha256?: string }): string {
+  if (typeof crypto.randomUUID === "function") return `evid:${crypto.randomUUID()}`;
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `evid:${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+const fileIds = new WeakMap<File, string>();
+
+/** Reuse an acquisition identity only when the workbench still has the same File object. */
+export function evidenceIdForFile(file: File): string {
+  const existing = fileIds.get(file);
+  if (existing) return existing;
+  const id = deriveEvidenceId(file);
+  fileIds.set(file, id);
+  return id;
+}
+
+export function describeEvidenceFile(file: File): CaseEvidenceFile {
+  const modified = new Date(file.lastModified);
+  return {
+    id: evidenceIdForFile(file),
+    name: file.webkitRelativePath || file.name,
+    size: file.size,
+    type: file.type || "application/octet-stream",
+    lastModified: file.lastModified && Number.isFinite(modified.getTime()) ? modified.toISOString() : ""
+  };
 }
 
 /** True only for a workbench-assigned object identity (`evid:<uuid>`). */
@@ -57,7 +84,7 @@ export function isResolvedEvidenceId(id: string | undefined): boolean {
 
 /**
  * Augment a (possibly metadata-only) evidence record with a proper forensic
- * identity: a SHA-256-derived `id`, an explicit `source`, and a `verification`
+ * identity: an acquisition `id`, an explicit `source`, and a `verification`
  * status. Never mutates the input.
  */
 export function buildEvidenceIdentity(
@@ -76,20 +103,17 @@ export function buildEvidenceIdentity(
 /**
  * Stable store key for an analysis result, derived from its evidence sources.
  *
- * Priority: resolved SHA-256 identities → raw sha256 values → the legacy
- * `name:size:lastModified` dedup key (so pre-identity results still group
- * correctly). An empty source list falls back to a single shared key so the
- * behavior of transform-style results is unchanged.
+ * Each source contributes its acquisition id, SHA-256 or legacy metadata.
+ * Keep the original key shape when all sources have the same identity type.
  */
 export function evidenceKeyFromSources(sources: CaseEvidenceFile[]): string {
   if (!sources.length) return "__unkeyed__";
-  const resolved = sources
-    .map((source) => (isResolvedEvidenceId(source.id) ? source.id : null))
-    .filter((value): value is string => value !== null);
-  if (resolved.length) return resolved.join("|");
-  const hashes = sources.map((source) => source.sha256).filter((value): value is string => Boolean(value));
-  if (hashes.length) return hashes.map((hash) => `sha256:${hash.toLowerCase()}`).join("|");
-  return sources
-    .map((source) => `${source.name}:${source.size}:${source.lastModified ?? ""}`)
-    .join("|");
+  const parts = sources.map((source) => {
+    if (source.id && isResolvedEvidenceId(source.id)) return ["id", source.id];
+    if (source.sha256) return ["sha256", `sha256:${source.sha256.toLowerCase()}`];
+    return ["metadata", `${source.name}:${source.size}:${source.lastModified ?? ""}`];
+  });
+  return parts.every(([type]) => type === parts[0][0])
+    ? parts.map(([, value]) => value).join("|")
+    : `sources:${JSON.stringify(parts)}`;
 }

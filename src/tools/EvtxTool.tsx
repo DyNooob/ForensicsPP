@@ -86,17 +86,17 @@ export function EvtxTool({ t, active = true }: { t: (typeof copy)["zh"]; active?
   const deferredFilter = React.useDeferredValue(filter);
   const filteredEvents = React.useMemo(() => {
     const query = deferredFilter.trim().toLowerCase();
-    const wantedEventId = eventIdFilter.trim();
+    const wantedEventIds = new Set(eventIdFilter.split(/[\s,]+/).filter(Boolean).map((value) => Number(value)));
     return events.filter((event) => {
-      if (wantedEventId && String(event.eventId ?? "") !== wantedEventId) return false;
+      if (wantedEventIds.size && (event.eventId == null || !wantedEventIds.has(event.eventId))) return false;
       if (levelFilter !== "all" && String(event.level ?? "") !== levelFilter) return false;
       if (!query) return true;
-      return [event.timestamp, event.provider, event.channel, event.computer, event.recordId, event.message, ...Object.entries(event.data).flat()].join(" ").toLowerCase().includes(query);
+      return [event.timestamp, event.provider, event.channel, event.computer, event.source, event.recordId, event.message, ...Object.entries(event.data).flat()].join(" ").toLowerCase().includes(query);
     });
   }, [deferredFilter, eventIdFilter, events, levelFilter]);
   const pageCount = Math.max(1, Math.ceil(filteredEvents.length / PAGE_SIZE));
   const visibleEvents = filteredEvents.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
-  const selectedEvent = events.find((event) => event.id === selectedEventId) ?? null;
+  const selectedEvent = filteredEvents.find((event) => event.id === selectedEventId) ?? null;
   const providers = new Set(events.map((event) => event.provider).filter(Boolean));
   const channels = new Set(events.map((event) => event.channel).filter(Boolean));
   const firstEvent = events[0];
@@ -139,6 +139,7 @@ export function EvtxTool({ t, active = true }: { t: (typeof copy)["zh"]; active?
     }
     setSelectedFiles(next);
     setParsedFiles([]);
+    clearAnalysisResult("evtx");
     setSigmaMatches([]);
     setSelectedEventId("");
     setView("overview");
@@ -156,6 +157,7 @@ export function EvtxTool({ t, active = true }: { t: (typeof copy)["zh"]; active?
     parseAbortRef.current = controller;
     setLoading(true);
     setParsedFiles([]);
+    clearAnalysisResult("evtx");
     setError("");
     const results: ParsedFile[] = [];
     for (let index = 0; index < files.length; index += 1) {
@@ -184,9 +186,9 @@ export function EvtxTool({ t, active = true }: { t: (typeof copy)["zh"]; active?
       setView(results.some(isAnalysis) ? "overview" : "files");
       if (results.length) workspace.save(persistableEvtxResults(results));
       const completedAt = new Date().toISOString();
-      for (const file of results) {
-        if (!("events" in file)) continue;
-        publishAnalysisResult("evtx", buildEvtxEnvelope(file, { startedAt, completedAt }));
+      for (const [index, result] of results.entries()) {
+        if (!("events" in result)) continue;
+        publishAnalysisResult("evtx", buildEvtxEnvelope(result, { startedAt, completedAt }), [files[index]]);
       }
     }
     if (parseAbortRef.current === controller) parseAbortRef.current = null;
@@ -342,8 +344,8 @@ export function EvtxTool({ t, active = true }: { t: (typeof copy)["zh"]; active?
         {view === "events" && <>
           <div className="evtx-filter-row">
             <input className="text-input" value={filter} onChange={(event) => setFilter(event.currentTarget.value)} placeholder={t.filter_provider_message_computer_or_event_data} aria-label={t.filter_events} />
-            <input className="text-input evtx-event-id-filter" value={eventIdFilter} onChange={(event) => setEventIdFilter(event.currentTarget.value.replace(/\D/g, ""))} placeholder="Event ID" aria-label="Event ID" />
-            <ASelect value={levelFilter} onChange={(value) => setLevelFilter(String(value))} options={[{ value: "all", label: t.all_levels }, ...[1, 2, 3, 4, 5].map((level) => ({ value: String(level), label: `${level} · ${["", "Critical", "Error", "Warning", "Information", "Verbose"][level]}` }))]} />
+            <input className="text-input evtx-event-id-filter" title="4624, 4625" value={eventIdFilter} onChange={(event) => setEventIdFilter(event.currentTarget.value.replace(/[^\d,\s]/g, ""))} placeholder="Event ID" aria-label="Event ID" />
+            <ASelect aria-label={t.level} value={levelFilter} onChange={(value) => setLevelFilter(String(value))} options={[{ value: "all", label: t.all_levels }, ...[1, 2, 3, 4, 5].map((level) => ({ value: String(level), label: `${level} · ${["", "Critical", "Error", "Warning", "Information", "Verbose"][level]}` }))]} />
             <span>{filteredEvents.length.toLocaleString()}/{events.length.toLocaleString()}</span>
           </div>
           <div className="table-scroll evtx-event-table-scroll"><table className="data-table evtx-event-table"><thead><tr><th>{t.time}</th><th>Event ID</th><th>{t.provider}</th><th>{t.level}</th><th>{t.computer}</th><th>{t.summary}</th></tr></thead><tbody>{visibleEvents.map((event) => <tr key={event.id} className={selectedEventId === event.id ? "selected-row" : ""} onClick={() => setSelectedEventId(event.id)}><td>{event.timestamp || "--"}</td><td>{event.eventId ?? "--"}</td><td title={event.provider}>{event.provider || "--"}</td><td>{event.levelName}</td><td>{event.computer || "--"}</td><td title={event.message}>{event.message || "--"}</td></tr>)}</tbody></table></div>
@@ -355,7 +357,7 @@ export function EvtxTool({ t, active = true }: { t: (typeof copy)["zh"]; active?
           <input className="hidden-file-input" ref={sigmaInputRef} type="file" accept=".yml,.yaml,text/yaml" aria-hidden="true" tabIndex={-1} onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; void openSigmaFile(file); }} />
           <ToolPanelHeader title={t.local_sigma_matcher} subtitle={sigmaRules.length ? `${sigmaRules.length} ${t.rule_s_loaded}` : undefined} actions={<><AButton variant="outlined" onClick={() => sigmaInputRef.current?.click()}>{t.open_rules}</AButton><AButton variant="outlined" disabled={!sigmaText.trim() || sigmaLoading} onClick={loadSigma}>{t.validate}</AButton><AButton variant="filled" disabled={!sigmaText.trim() || !events.length || sigmaLoading} onClick={runSigma}>{sigmaLoading ? (t.running) : (t.run_rules)}</AButton></>} />
           {sigmaLoading && <ALinearProgress />}
-          <AutoTextarea className="single-textarea mono-textarea evtx-sigma-editor" value={sigmaText} onChange={(event) => { sigmaFileRef.current += 1; setSigmaText(event.currentTarget.value); }} placeholder={t.paste_one_or_more_sigma_yaml_rules} />
+          <AutoTextarea className="single-textarea mono-textarea evtx-sigma-editor" aria-label={t.local_sigma_matcher} value={sigmaText} onChange={(event) => { sigmaFileRef.current += 1; setSigmaText(event.currentTarget.value); }} placeholder={t.paste_one_or_more_sigma_yaml_rules} />
           {sigmaErrors.length > 0 && <ErrorNotice message={sigmaErrors.join("\n")} />}
           {sigmaMatches.length > 0 ? <div className="table-scroll evtx-sigma-matches"><table className="data-table"><thead><tr><th>{t.rule}</th><th>{t.level}</th><th>{t.time}</th><th>Event ID</th><th>{t.provider}</th><th>{t.summary}</th></tr></thead><tbody>{sigmaMatches.slice(0, 10_000).map((match, index) => <tr key={`${match.ruleId}:${match.event.id}:${index}`}><td>{match.ruleTitle}</td><td>{match.level || "--"}</td><td>{match.event.timestamp}</td><td>{match.event.eventId ?? "--"}</td><td>{match.event.provider}</td><td>{match.event.message || "--"}</td></tr>)}</tbody></table></div> : sigmaRules.length > 0 && <div className="empty-state">{t.no_rule_matches}</div>}
         </div>}

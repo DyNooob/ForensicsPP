@@ -33,8 +33,8 @@ import {
 import { buildBrowserArtifactEnvelope } from "../features/browserArtifacts/envelope";
 import { useStaleRunGuard } from "../core/runtime";
 import { subscribeToolHandoff, takeToolHandoff } from "../core/toolHandoff";
-import { publishAnalysisResult } from "../features/analysis/resultStore";
-import { downloadTextFile, formatBytes } from "../utils/files";
+import { clearAnalysisResult, publishAnalysisResult } from "../features/analysis/resultStore";
+import { downloadJsonFile, downloadTextFile, formatBytes } from "../utils/files";
 import { useToolWorkspace } from "../utils/useToolWorkspace";
 import { runWorkerTask } from "../utils/workerTask";
 
@@ -90,6 +90,7 @@ export function BrowserArtifactTool({ t, active = true }: { t: (typeof copy)["zh
     if (!active) return [];
     cancel();
     workspace.clear();
+    clearAnalysisResult("browserartifacts");
     const next = Array.from(files ?? []).filter((file) => {
       const name = file.name.toLowerCase();
       return file.size > 0 && (
@@ -169,13 +170,14 @@ export function BrowserArtifactTool({ t, active = true }: { t: (typeof copy)["zh
       guard.commit(requestId, () => {
         setAnalysis(result);
         workspace.save(persistableBrowserArtifactAnalysis(result));
-        publishAnalysisResult("browserartifacts", buildBrowserArtifactEnvelope(result));
+        publishAnalysisResult("browserartifacts", buildBrowserArtifactEnvelope(result), sourceFiles);
         if (!result.records.length) setError(t.files_opened_but_no_supported_browser_records_were_found);
       });
     } catch (caught) {
       if (caught instanceof DOMException && caught.name === "AbortError") return;
       if (abortRef.current === controller && active) {
         setAnalysis(null);
+        clearAnalysisResult("browserartifacts");
         setError(caught instanceof Error ? caught.message : String(caught));
       }
     } finally {
@@ -197,6 +199,7 @@ export function BrowserArtifactTool({ t, active = true }: { t: (typeof copy)["zh
   const clear = () => {
     guard.next();
     workspace.clear();
+    clearAnalysisResult("browserartifacts");
     cancel();
     setSelectedFiles([]);
     setAnalysis(null);
@@ -245,7 +248,7 @@ export function BrowserArtifactTool({ t, active = true }: { t: (typeof copy)["zh
   const pageCount = Math.max(1, Math.ceil(filteredRecords.length / PAGE_SIZE));
   const visibleRecords = filteredRecords.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
   const selectedBytes = selectedFiles.reduce((sum, file) => sum + file.size, 0);
-  const selectedRecord = categoryRecords.find((record) => record.id === selectedRecordId) ?? null;
+  const selectedRecord = visibleRecords.find((record) => record.id === selectedRecordId) ?? null;
 
   React.useEffect(() => setPage(0), [filter, view]);
   React.useEffect(() => { if (page >= pageCount) setPage(pageCount - 1); }, [page, pageCount]);
@@ -289,12 +292,13 @@ export function BrowserArtifactTool({ t, active = true }: { t: (typeof copy)["zh
           <ToolPanelHeader
             title={t.parsed_browser_data}
             subtitle={`${analysis.records.length.toLocaleString()} ${t.records}`}
-            actions={view !== "overview" && view !== "files" ? <AButton variant="outlined" disabled={!filteredRecords.length} onClick={() => downloadTextFile(`browser-${view}-${Date.now()}.csv`, browserArtifactRecordsToCsv(filteredRecords), "text/csv;charset=utf-8")}>{t.exportCsv}</AButton> : undefined}
+            actions={view === "files" ? <AButton variant="outlined" disabled={!analysis.files.length}
+              onClick={() => downloadJsonFile("browser-artifact-sources.json", analysis.files)}>{t.exportJson}</AButton> : view !== "overview" ? <AButton variant="outlined" disabled={!filteredRecords.length} onClick={() => downloadTextFile(`browser-${view}-${Date.now()}.csv`, browserArtifactRecordsToCsv(filteredRecords), "text/csv;charset=utf-8")}>{t.exportCsv}</AButton> : undefined}
           />
           <ASegmentedGroup className="browser-artifact-tabs" value={view} selects="single">
             {views.map((item) => {
               const count = item === "files" ? analysis.files.length : item === "overview" ? analysis.records.length : analysis.counts[item];
-              return <ASegmentedButton key={item} value={item} onClick={() => { setView(item); setSelectedRecordId(""); }}>{viewLabel(item, english)} ({count})</ASegmentedButton>;
+              return <ASegmentedButton key={item} value={item} onClick={() => { if (view !== item) { setView(item); setFilter(""); setSelectedRecordId(""); } }}>{viewLabel(item, english)} ({count})</ASegmentedButton>;
             })}
           </ASegmentedGroup>
           {analysis.files.some((file) => file.truncated) && <div className="pcap-stream-notice" role="status">{t.at_least_one_source_file_reached_the_50_000_record_limit_use_the_original_database_for_a_complete_export}</div>}

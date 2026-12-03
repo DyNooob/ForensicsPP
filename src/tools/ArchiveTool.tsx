@@ -27,47 +27,62 @@ import { subscribeToolHandoff, takeToolHandoff } from "../core/toolHandoff";
 import { useStaleRunGuard } from "../core/runtime";
 import { AButton, ALinearProgress, ASelect, InfoTable, PanelTitle } from "../components/ui";
 import { copy } from "../i18n";
-import type { ArchiveWorkerRequest } from "../features/archive/archive.worker";
-import { downloadBlob, formatBytes } from "../utils/files";
+import type { ArchiveWorkerListing, ArchiveWorkerRequest } from "../features/archive/archive.worker";
+import { downloadBlob, downloadJsonFile, formatBytes } from "../utils/files";
 import { hexPreview, previewText } from "../utils/binary";
 import { hashBytesInWorker } from "../features/hash/task";
 import { useToolWorkspace } from "../utils/useToolWorkspace";
 import { runWorkerTask } from "../utils/workerTask";
 import { clearAnalysisResult, publishAnalysisResult } from "../features/analysis/resultStore";
 import { buildArchiveEnvelope } from "../features/archive/envelope";
-import { parseArchive, type ArchiveFormat } from "../features/archive/archiveParse";
-import type { ZipDirectoryEntry } from "../features/archive/zipDirectory";
+import { parseArchive, type ArchiveFormat, type ArchiveParseResult } from "../features/archive/archiveParse";
+import { readZipDirectory, readZipEntryPayload, type ZipDirectory, type ZipDirectoryEntry } from "../features/archive/zipDirectory";
 
 type EntryMeta = ZipDirectoryEntry;
 
-type ArchiveEntry = EntryMeta & {
-  data?: Uint8Array;
-};
+type ArchiveEntry = EntryMeta & { index: number };
 
 type ArchiveState = {
   name: string;
   size: number;
   kind: string;
   format: ArchiveFormat;
-  entries: ArchiveEntry[];
+  entries: EntryMeta[];
   skipped: number;
+  directoryIssue?: ZipDirectory["issue"];
 };
 
 type ArchiveWorkspace = {
-  archive: Omit<ArchiveState, "entries"> & { entries: EntryMeta[] };
+  archive: ArchiveState;
   selectedName: string;
+  selectedIndex?: number;
   query: string;
   entryType: "all" | "files" | "directories" | "encrypted";
   sortBy: "path" | "size";
 };
 
 function isArchiveWorkspace(value: unknown): value is ArchiveWorkspace {
-  return Boolean(value && typeof value === "object" && "archive" in value && "selectedName" in value && "entryType" in value && "sortBy" in value);
+  if (!value || typeof value !== "object" || !("archive" in value) || !value.archive || typeof value.archive !== "object") return false;
+  const snapshot = value as Partial<ArchiveWorkspace>;
+  return typeof snapshot.archive?.name === "string" && Number.isFinite(snapshot.archive.size) &&
+    Array.isArray(snapshot.archive.entries) &&
+    snapshot.archive.entries.every(entry => entry && typeof entry.name === "string" && Number.isFinite(entry.uncompressed)) &&
+    typeof snapshot.selectedName === "string" &&
+    (snapshot.entryType === "all" || snapshot.entryType === "files" || snapshot.entryType === "directories" || snapshot.entryType === "encrypted") &&
+    (snapshot.sortBy === "path" || snapshot.sortBy === "size");
 }
 
-const MAX_ARCHIVE_BYTES = 256 * 1024 * 1024;
+const MAX_BUFFERED_ARCHIVE_BYTES = 256 * 1024 * 1024;
 const MAX_ENTRY_BYTES = 64 * 1024 * 1024;
 const MAX_ENTRIES = 2000;
+const EMPTY_ENTRIES: EntryMeta[] = [];
+
+function archiveTask<Result>(request: ArchiveWorkerRequest, signal: AbortSignal) {
+  return runWorkerTask<ArchiveWorkerRequest, Result>({
+    createWorker: () => new Worker(new URL("../features/archive/archive.worker.ts", import.meta.url), { type: "module" }),
+    request, transfer: [request.bytes], signal, timeoutMs: 120_000
+  });
+}
 
 export function parseArchiveEntries(bytes: Uint8Array): { entries: EntryMeta[]; skipped: number } {
   const parsed = parseArchive(bytes, MAX_ENTRIES);
@@ -103,34 +118,40 @@ function mimeForName(name: string) {
   return ({ png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp" } as Record<string, string>)[extension ?? ""] ?? "application/octet-stream";
 }
 
-export function ArchiveTool({ t, active = true }: { t: (typeof copy)["zh"]; active?: boolean }) {  const [archive, setArchive] = React.useState<ArchiveState | null>(null);
-  const [selectedName, setSelectedName] = React.useState("");
+export function ArchiveTool({ t, active = true }: { t: (typeof copy)["zh"]; active?: boolean }) {
+  const [archive, setArchive] = React.useState<ArchiveState | null>(null);
+  const [selectedIndex, setSelectedIndex] = React.useState(-1);
   const [query, setQuery] = React.useState("");
   const [entryType, setEntryType] = React.useState<"all" | "files" | "directories" | "encrypted">("all");
   const [sortBy, setSortBy] = React.useState<"path" | "size">("path");
   const [loading, setLoading] = React.useState(false);
-  const [loadingEntry, setLoadingEntry] = React.useState("");
-  const [entryHashes, setEntryHashes] = React.useState<Record<string, string>>({});
-  const [entryHashingKey, setEntryHashingKey] = React.useState("");
-  const [entryHashError, setEntryHashError] = React.useState("");
+  const [loadingEntry, setLoadingEntry] = React.useState(false);
+  const [loadedEntry, setLoadedEntry] = React.useState<{ index: number; data: Uint8Array } | null>(null);
+  const [entryHashes, setEntryHashes] = React.useState<Record<number, string>>({});
+  const [entryHashing, setEntryHashing] = React.useState(false);
+  const [entryError, setEntryError] = React.useState("");
   const [error, setError] = React.useState("");
   const [dropActive, setDropActive] = React.useState(false);
   const inputRef = React.useRef<HTMLInputElement | null>(null);
-  const archiveBytesRef = React.useRef<Uint8Array | null>(null);
+  const archiveSource = React.useRef<Blob | null>(null);
+  const previewRef = React.useRef<HTMLDivElement>(null);
   const guard = useStaleRunGuard(active);
   const entryAbortRef = React.useRef<AbortController | null>(null);
   const entryHashAbortRef = React.useRef<AbortController | null>(null);
+  const archiveAbortRef = React.useRef<AbortController | null>(null);
   const workspace = useToolWorkspace<ArchiveWorkspace>({
     id: "archive",
     version: 1,
     isValid: isArchiveWorkspace,
     onRestore: (restored) => {
       setArchive(restored.archive);
-      setSelectedName(restored.selectedName);
-      setQuery(restored.query);
+      const index = restored.selectedIndex;
+      setSelectedIndex(index !== undefined && restored.archive.entries[index]?.name === restored.selectedName
+        ? index : restored.archive.entries.findIndex(entry => entry.name === restored.selectedName));
+      setQuery(typeof restored.query === "string" ? restored.query : "");
       setEntryType(restored.entryType);
       setSortBy(restored.sortBy);
-      archiveBytesRef.current = null;
+      archiveSource.current = null;
       setError("");
     }
   });
@@ -138,22 +159,27 @@ export function ArchiveTool({ t, active = true }: { t: (typeof copy)["zh"]; acti
     guard.next();
     entryAbortRef.current?.abort();
     entryHashAbortRef.current?.abort();
-    archiveBytesRef.current = null;
+    archiveAbortRef.current?.abort();
+    archiveSource.current = null;
   }, []);
 
   React.useEffect(() => {
     if (active) return;
     guard.next();
+    archiveAbortRef.current?.abort();
     entryAbortRef.current?.abort();
     entryAbortRef.current = null;
     entryHashAbortRef.current?.abort();
     entryHashAbortRef.current = null;
     setLoading(false);
-    setLoadingEntry("");
-    setEntryHashingKey("");
+    setLoadingEntry(false);
+    setEntryHashing(false);
   }, [active]);
 
-  const entries = archive?.entries ?? [];
+  const [entryPage, setEntryPage] = React.useState(0);
+  React.useEffect(() => setEntryPage(0), [archive?.name, query, entryType, sortBy]);
+  const archiveEntries = archive?.entries ?? EMPTY_ENTRIES;
+  const entries = React.useMemo(() => archiveEntries.map((entry, index) => ({ ...entry, index })), [archiveEntries]);
   const visibleEntries = React.useMemo(() => {
     const value = query.trim().toLowerCase();
     return entries
@@ -166,67 +192,78 @@ export function ArchiveTool({ t, active = true }: { t: (typeof copy)["zh"]; acti
       })
       .sort((left, right) => sortBy === "size" ? right.uncompressed - left.uncompressed || left.name.localeCompare(right.name) : left.name.localeCompare(right.name));
   }, [entries, entryType, query, sortBy]);
-  const selected = entries.find((entry) => entry.name === selectedName) ?? null;
+  const pageCount = Math.max(1, Math.ceil(visibleEntries.length / 100));
+  const currentPage = Math.min(entryPage, pageCount - 1);
+  const pageEntries = visibleEntries.slice(currentPage * 100, (currentPage + 1) * 100);
+  const selected = entries[selectedIndex] ?? null;
+  const selectedData = loadedEntry?.index === selectedIndex ? loadedEntry.data : undefined;
   const imageUrl = React.useMemo(() => {
-    if (!selected?.data || !isImage(selected.name)) return "";
-    const bytes = new Uint8Array(selected.data.length);
-    bytes.set(selected.data);
+    if (!selected || !selectedData || !isImage(selected.name)) return "";
+    const bytes = new Uint8Array(selectedData);
     return URL.createObjectURL(new Blob([bytes.buffer], { type: mimeForName(selected.name) }));
-  }, [selected]);
+  }, [selected, selectedData]);
 
   React.useEffect(() => () => { if (imageUrl) URL.revokeObjectURL(imageUrl); }, [imageUrl]);
+
+  const stopEntryTasks = () => {
+    entryAbortRef.current?.abort();
+    entryAbortRef.current = null;
+    entryHashAbortRef.current?.abort();
+    entryHashAbortRef.current = null;
+    setLoadingEntry(false);
+    setEntryHashing(false);
+    setEntryError("");
+    setLoadedEntry(null);
+  };
 
   const loadFile = async (file?: File) => {
     if (!file || !active) return;
     const requestId = guard.next();
-    entryAbortRef.current?.abort();
-    entryHashAbortRef.current?.abort();
-    entryHashAbortRef.current = null;
+    resetArchive();
     setDropActive(false);
-    setError("");
-    workspace.clear();
-    archiveBytesRef.current = null;
-    setArchive(null);
-    setSelectedName("");
-    setQuery("");
-    setEntryType("all");
-    setSortBy("path");
-    setLoadingEntry("");
-    setEntryHashes({});
-    setEntryHashingKey("");
-    setEntryHashError("");
-    setLoading(false);
-    if (file.size > MAX_ARCHIVE_BYTES) {
-      setError(t.the_archive_exceeds_the_256_mib_limit);
-      return;
-    }
     setLoading(true);
+    const controller = new AbortController();
+    archiveAbortRef.current = controller;
     const startedAt = new Date().toISOString();
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
+      const directory = await readZipDirectory(file, { maxEntries: MAX_ENTRIES });
       if (!guard.isCurrent(requestId)) return;
-      const parsed = parseArchive(bytes, MAX_ENTRIES);
-      if (!parsed || !parsed.entries.length) throw new Error(t.no_archive_entries_were_found);
-      archiveBytesRef.current = parsed.contentBytes;
-      const nextEntries = parsed.entries.map((entry) => ({ ...entry, data: undefined }));
-      const firstFile = nextEntries.find((entry) => !entry.name.endsWith("/"));
-      const nextArchive = { name: file.name, size: file.size, kind: inferKind(file.name, parsed.entries, parsed.format, parsed.gzipped), format: parsed.format, entries: nextEntries, skipped: parsed.skipped } satisfies ArchiveState;
+      let parsed: Omit<ArchiveParseResult, "contentBytes"> | null;
+      let source: Blob = file;
+      if (directory) {
+        parsed = {
+          format: "zip", gzipped: false, entries: directory.entries, skipped: directory.skipped, directoryIssue: directory.issue
+        };
+      } else {
+        if (file.size > MAX_BUFFERED_ARCHIVE_BYTES) throw new Error(t.archive_large_file_requires_zip_directory);
+        const bytes = await file.arrayBuffer();
+        if (!guard.isCurrent(requestId)) return;
+        const result = await archiveTask<ArchiveWorkerListing | null>({ action: "list", bytes, maxEntries: MAX_ENTRIES }, controller.signal);
+        parsed = result;
+        if (result?.contentBytes) source = new Blob([result.contentBytes as Uint8Array<ArrayBuffer>]);
+      }
+      if (!parsed) throw new Error(t.no_archive_entries_were_found);
+      const { format, entries, skipped, directoryIssue, gzipped } = parsed;
+      const firstFile = entries.findIndex(entry => !entry.name.endsWith("/"));
+      const selection = firstFile >= 0 ? firstFile : entries.length ? 0 : -1;
+      const nextArchive: ArchiveState = {
+        name: file.name, size: file.size, kind: inferKind(file.name, entries, format, gzipped), format, entries, skipped, directoryIssue
+      };
       guard.commit(requestId, () => {
+        archiveSource.current = source;
         setArchive(nextArchive);
-        setSelectedName(firstFile?.name ?? "");
-        setQuery("");
-        setEntryType("all");
-        setSortBy("path");
-        workspace.save({ archive: nextArchive, selectedName: firstFile?.name ?? "", query: "", entryType: "all", sortBy: "path" });
-        publishAnalysisResult("archive", buildArchiveEnvelope(nextArchive, { startedAt, completedAt: new Date().toISOString() }));
+        setSelectedIndex(selection);
+        workspace.save({ archive: nextArchive, selectedName: entries[selection]?.name ?? "", selectedIndex: selection, query: "", entryType: "all", sortBy: "path" });
+        publishAnalysisResult("archive", buildArchiveEnvelope(nextArchive, { startedAt, completedAt: new Date().toISOString() }), [file]);
       });
     } catch (caught) {
       if (guard.isCurrent(requestId)) {
         setArchive(null);
-        archiveBytesRef.current = null;
+        archiveSource.current = null;
         setError(caught instanceof Error ? caught.message : String(caught));
       }
     } finally {
+      if (archiveAbortRef.current === controller) archiveAbortRef.current = null;
       if (guard.isCurrent(requestId)) setLoading(false);
     }
   };
@@ -243,69 +280,76 @@ export function ArchiveTool({ t, active = true }: { t: (typeof copy)["zh"]; acti
     return subscribeToolHandoff("archive", consume);
   }, [active]);
 
-  const clear = () => {
-    guard.next();
-    entryAbortRef.current?.abort();
-    entryAbortRef.current = null;
-    entryHashAbortRef.current?.abort();
-    entryHashAbortRef.current = null;
+  const resetArchive = () => {
+    archiveAbortRef.current?.abort();
+    archiveAbortRef.current = null;
+    stopEntryTasks();
     workspace.clear();
-    archiveBytesRef.current = null;
+    archiveSource.current = null;
     setArchive(null);
-    setSelectedName("");
+    clearAnalysisResult("archive");
+    setSelectedIndex(-1);
+    setEntryPage(0);
     setQuery("");
     setEntryType("all");
     setSortBy("path");
     setError("");
     setLoading(false);
-    setLoadingEntry("");
     setEntryHashes({});
-    setEntryHashingKey("");
-    setEntryHashError("");
+  };
+
+  const clear = () => {
+    guard.next();
+    resetArchive();
     if (inputRef.current) inputRef.current.value = "";
-    clearAnalysisResult("archive");
   };
 
   const loadEntry = async (entry: ArchiveEntry) => {
-    if (!active) return null;
-    const bytes = archiveBytesRef.current;
-    if (entry.data) return entry.data;
-    if (!bytes || entry.name.endsWith("/") || entry.encrypted || loadingEntry) return null;
-    const ratio = entry.compressed > 0 ? entry.uncompressed / entry.compressed : 0;
-    if (entry.uncompressed > MAX_ENTRY_BYTES || (ratio > 500 && entry.uncompressed > 16 * 1024 * 1024)) {
-      setError(t.this_entry_is_too_large_or_expands_too_aggressively_for_browser_preview);
+    const source = archiveSource.current;
+    if (!active || !source || entry.name.endsWith("/") || entry.encrypted || entryAbortRef.current) return null;
+    if (loadedEntry?.index === entry.index) return loadedEntry.data;
+    const ratio = entry.compressed > 0 ? entry.uncompressed / entry.compressed : entry.uncompressed ? Infinity : 0;
+    if (entry.uncompressed > MAX_ENTRY_BYTES || entry.compressed > MAX_ENTRY_BYTES + 1024 * 1024 ||
+        (ratio > 500 && entry.uncompressed > 16 * 1024 * 1024)) {
+      setEntryError(t.this_entry_is_too_large_or_expands_too_aggressively_for_browser_preview);
       return null;
     }
-    setLoadingEntry(entry.name);
-    setError("");
+    setLoadingEntry(true);
+    setEntryError("");
     const requestId = guard.current();
     const controller = new AbortController();
     entryAbortRef.current = controller;
     try {
-      const workerBytes = bytes.slice();
-      const extracted = await runWorkerTask<ArchiveWorkerRequest, ArrayBuffer>({
-        createWorker: () => new Worker(new URL("../features/archive/archive.worker.ts", import.meta.url), { type: "module" }),
-        request: { bytes: workerBytes.buffer, entryName: entry.name, format: archive?.format ?? "zip", dataOffset: entry.dataOffset, dataLength: entry.dataLength },
-        transfer: [workerBytes.buffer],
-        signal: controller.signal,
-        timeoutMs: 120_000
-      });
+      const { zip, dataOffset, dataLength } = entry;
+      let extracted: ArrayBuffer;
+      if (zip) {
+        const bytes = await readZipEntryPayload(source, entry);
+        extracted = await archiveTask<ArrayBuffer>({
+          action: "zip-entry", bytes, method: entry.method, size: entry.uncompressed, checksum: zip.crc32
+        }, controller.signal);
+      } else if (dataOffset !== undefined && dataLength !== undefined) {
+        extracted = await source.slice(dataOffset, dataOffset + dataLength).arrayBuffer();
+      } else {
+        throw new Error(t.this_entry_was_not_extracted_for_preview);
+      }
       if (!guard.isCurrent(requestId) || controller.signal.aborted) return null;
       const data = new Uint8Array(extracted);
-      setArchive((current) => current ? { ...current, entries: current.entries.map((item) => item.name === entry.name ? { ...item, data } : item) } : current);
+      setLoadedEntry({ index: entry.index, data });
       return data;
     } catch (caught) {
-      if (guard.isCurrent(requestId) && !(caught instanceof DOMException && caught.name === "AbortError")) setError(caught instanceof Error ? caught.message : String(caught));
+      if (guard.isCurrent(requestId) && !controller.signal.aborted) setEntryError(caught instanceof Error ? caught.message : String(caught));
       return null;
     } finally {
-      if (entryAbortRef.current === controller) entryAbortRef.current = null;
-      setLoadingEntry("");
+      if (entryAbortRef.current === controller) {
+        entryAbortRef.current = null;
+        setLoadingEntry(false);
+      }
     }
   };
 
   const downloadEntry = async () => {
     if (!selected) return;
-    const data = selected.data ?? await loadEntry(selected);
+    const data = selectedData ?? await loadEntry(selected);
     if (!data) return;
     const bytes = new Uint8Array(data.length);
     bytes.set(data);
@@ -313,17 +357,16 @@ export function ArchiveTool({ t, active = true }: { t: (typeof copy)["zh"]; acti
   };
 
   const hashSelectedEntry = async () => {
-    if (!active || !selected || selected.name.endsWith("/") || selected.encrypted || entryHashingKey) return;
-    const key = selected.name;
+    if (!active || !selected || selected.name.endsWith("/") || selected.encrypted || entryHashAbortRef.current) return;
+    const key = selected.index;
     if (entryHashes[key]) return;
     const requestId = guard.current();
-    setEntryHashingKey(key);
-    setEntryHashError("");
+    setEntryHashing(true);
+    setEntryError("");
     const controller = new AbortController();
-    entryHashAbortRef.current?.abort();
     entryHashAbortRef.current = controller;
     try {
-      const data = selected.data ?? await loadEntry(selected);
+      const data = selectedData ?? await loadEntry(selected);
       if (!data) return;
       const dataCopy = new Uint8Array(data.length);
       dataCopy.set(data);
@@ -332,10 +375,12 @@ export function ArchiveTool({ t, active = true }: { t: (typeof copy)["zh"]; acti
       if (!result.sha256) throw new Error(t.sha_256_calculation_returned_no_result);
       setEntryHashes((current) => ({ ...current, [key]: result.sha256 ?? "" }));
     } catch (caught) {
-      if (guard.isCurrent(requestId) && !(caught instanceof DOMException && caught.name === "AbortError")) setEntryHashError(caught instanceof Error ? caught.message : String(caught));
+      if (guard.isCurrent(requestId) && !controller.signal.aborted) setEntryError(caught instanceof Error ? caught.message : String(caught));
     } finally {
-      if (entryHashAbortRef.current === controller) entryHashAbortRef.current = null;
-      if (guard.isCurrent(requestId)) setEntryHashingKey("");
+      if (entryHashAbortRef.current === controller) {
+        entryHashAbortRef.current = null;
+        setEntryHashing(false);
+      }
     }
   };
 
@@ -343,8 +388,10 @@ export function ArchiveTool({ t, active = true }: { t: (typeof copy)["zh"]; acti
   const fileCount = entries.filter((entry) => !entry.name.endsWith("/")).length;
   const directoryCount = entries.filter((entry) => entry.name.endsWith("/")).length;
   const encryptedCount = entries.filter((entry) => entry.encrypted).length;
-  const selectedPreview = selected?.data ? previewText(selected.data, 12000) : "";
-  const selectedHex = selected?.data ? hexPreview(selected.data, 256) : "";
+  const selectedPreview = selectedData ? previewText(selectedData, 12000) : "";
+  const selectedHex = selectedData && !selectedPreview ? hexPreview(selectedData, 256) : "";
+  const sourceAvailable = Boolean(archiveSource.current);
+  const canExtract = selected && sourceAvailable && !selected.encrypted && !selected.name.endsWith("/");
 
   return (
     <div className={`tool-grid archive-workbench ${archive ? "has-archive" : "empty-archive"}`}>
@@ -379,13 +426,23 @@ export function ArchiveTool({ t, active = true }: { t: (typeof copy)["zh"]; acti
             [t.encrypted_entries, String(encryptedCount)],
             ...(archive.skipped ? [[t.not_listed, String(archive.skipped)] as [string, string]] : [])
           ]} />
+          {archive.directoryIssue && <WarningNotice text={
+            archive.directoryIssue === "malformed" ? t.archive_directory_incomplete : t.archive_listing_limit
+          } />}
         </div>
 
         <div className="archive-browser-layout wide-panel">
           <div className="tool-panel archive-entry-panel">
             <div className="panel-heading-row">
-              <PanelTitle title={t.totalFiles} />
-              <span className="status-pill">{visibleEntries.length}/{entries.length}</span>
+              <PanelTitle title={t.archive_entries} />
+              <div className="button-row compact-buttons">
+                <span className="status-pill">{visibleEntries.length}/{entries.length}</span>
+                <AButton variant="outlined" disabled={!visibleEntries.length} onClick={() => downloadJsonFile("archive-entries.json", {
+                  kind: archive.kind, listed: entries.length, skipped: archive.skipped,
+                  directoryIssue: archive.directoryIssue,
+                  entries: visibleEntries.map(({ index: _index, ...entry }) => entry)
+                })}>{t.exportJson}</AButton>
+              </div>
             </div>
             <div className="archive-list-toolbar">
               <input className="text-input" aria-label={t.search_archive_paths} value={query} onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t.search_path} />
@@ -401,20 +458,44 @@ export function ArchiveTool({ t, active = true }: { t: (typeof copy)["zh"]; acti
               ]} />
             </div>
             <div className="archive-file-list">
-              {visibleEntries.map((entry) => (
-                  <button data-severity={entry.encrypted ? "warn" : undefined} className={entry.name === selectedName ? "active" : ""} type="button" key={entry.name} onClick={() => { setSelectedName(entry.name); setEntryHashError(""); }}>
+              {pageEntries.map((entry) => (
+                <button
+                  data-severity={entry.encrypted ? "warn" : undefined}
+                  className={entry.index === selectedIndex ? "active" : ""}
+                  type="button" key={entry.index} title={entry.name}
+                  aria-pressed={entry.index === selectedIndex}
+                  onClick={() => {
+                    if (entry.index === selectedIndex) return;
+                    stopEntryTasks();
+                    setSelectedIndex(entry.index);
+                  }}
+                >
                   <span>{entry.name}</span>
                   <small>{entry.encrypted ? `${t.encrypted} · ` : ""}{entry.name.endsWith("/") ? (t.directory) : formatBytes(entry.uncompressed)}</small>
                 </button>
               ))}
-              {!visibleEntries.length && <div className="empty-state">--</div>}
+              {!visibleEntries.length && <div className="empty-state">{entries.length ? t.no_matching_entries : t.archive_empty_directory}</div>}
             </div>
+            {pageCount > 1 && <div className="button-row compact-buttons">
+              <AButton disabled={!currentPage} onClick={() => setEntryPage(currentPage - 1)}>{t.previous}</AButton>
+              <span>{currentPage + 1} / {pageCount}</span>
+              <AButton disabled={currentPage + 1 >= pageCount} onClick={() => setEntryPage(currentPage + 1)}>{t.next}</AButton>
+            </div>}
+            {selected && <div className="archive-mobile-preview">
+              <AButton variant="outlined" onClick={() => {
+                previewRef.current?.focus({ preventScroll: true });
+                previewRef.current?.scrollIntoView({ block: "start" });
+              }}>{t.archive_view_selected}</AButton>
+            </div>}
           </div>
 
-          <div className="tool-panel archive-preview-panel">
+          <div className="tool-panel archive-preview-panel" ref={previewRef} tabIndex={-1}>
             <div className="panel-heading-row">
               <PanelTitle title={t.preview} />
-              <div className="button-row compact-buttons"><AButton variant="filled" disabled={!selected || Boolean(selected.data) || selected.encrypted || selected.name.endsWith("/") || Boolean(loadingEntry)} onClick={() => selected && void loadEntry(selected)}>{loadingEntry ? (t.loading) : (t.load_preview)}</AButton><AButton variant="outlined" disabled={!selected || selected.encrypted || selected.name.endsWith("/") || Boolean(loadingEntry)} onClick={() => void downloadEntry()}>{t.save_entry}</AButton></div>
+              <div className="button-row compact-buttons">
+                <AButton variant="filled" disabled={!canExtract || Boolean(selectedData) || loadingEntry} onClick={() => selected && void loadEntry(selected)}>{loadingEntry ? t.loading : t.load_preview}</AButton>
+                <AButton variant="outlined" disabled={!canExtract || loadingEntry} onClick={() => void downloadEntry()}>{t.save_entry}</AButton>
+              </div>
             </div>
             {selected ? <>
               <InfoTable rows={[
@@ -426,14 +507,16 @@ export function ArchiveTool({ t, active = true }: { t: (typeof copy)["zh"]; acti
               ]} />
               <div className="archive-entry-integrity">
                 <span>SHA-256</span>
-                {entryHashes[selected.name]
-                  ? <button type="button" className="archive-entry-hash" title={t.copy} onClick={() => void copyText(entryHashes[selected.name])}>{entryHashes[selected.name]}</button>
-                  : <AButton variant="text" disabled={selected.encrypted || selected.name.endsWith("/") || Boolean(entryHashingKey) || Boolean(loadingEntry)} onClick={() => void hashSelectedEntry()}>{entryHashingKey === selected.name ? (t.calculating) : (t.calculate)}</AButton>}
+                {entryHashes[selected.index]
+                  ? <button type="button" className="archive-entry-hash" title={t.copy} onClick={() => void copyText(entryHashes[selected.index])}>{entryHashes[selected.index]}</button>
+                  : <AButton variant="text" disabled={!canExtract || entryHashing || loadingEntry} onClick={() => void hashSelectedEntry()}>{entryHashing ? t.calculating : t.calculate}</AButton>}
               </div>
-              {entryHashError && <ErrorNotice message={entryHashError} />}
-              {imageUrl ? <div className="archive-image-preview"><img src={imageUrl} alt={selected.name} /></div> : selected.data ? (
+              {entryError && <ErrorNotice message={entryError} />}
+              {imageUrl ? <div className="archive-image-preview"><img src={imageUrl} alt={selected.name} /></div> : selectedData ? (
                 <AutoTextarea aria-label={t.archive_entry_preview} className="single-textarea archive-entry-preview" value={selectedPreview || selectedHex || "--"} readOnly />
-              ) : selected.encrypted ? <WarningNotice text={t.encrypted_entry_cannot_be_previewed} /> : <div className="empty-state">{t.this_entry_was_not_extracted_for_preview}</div>}
+              ) : !sourceAvailable ? <WarningNotice text={t.archive_reopen_source} />
+                : selected.encrypted ? <WarningNotice text={t.encrypted_entry_cannot_be_previewed} />
+                : <div className="empty-state">{t.this_entry_was_not_extracted_for_preview}</div>}
             </> : <div className="empty-state">--</div>}
           </div>
         </div>

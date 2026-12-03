@@ -19,6 +19,7 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
+import { digestSha3_512 } from "../utils/hash";
 import { copyText } from "../utils/clipboard";
 import { ErrorNotice } from "../components/AnalysisNotice";
 import React from "react";
@@ -84,7 +85,7 @@ export function PasswordTool({ t, services, active = true }: { t: (typeof copy)[
     ["SHA-1", CryptoJS.SHA1(password).toString()],
     ["SHA-256", CryptoJS.SHA256(password).toString()],
     ["SHA-512", CryptoJS.SHA512(password).toString()],
-    ["SHA3-512", CryptoJS.SHA3(password, { outputLength: 512 }).toString()],
+    ["SHA3-512", digestSha3_512(new TextEncoder().encode(password))],
     ["RIPEMD-160", CryptoJS.RIPEMD160(password).toString()],
     ["MySQL 4.1", mysqlNativePassword(password)],
     ["LDAP {SHA}", `{SHA}${CryptoJS.SHA1(password).toString(CryptoJS.enc.Base64)}`],
@@ -107,6 +108,7 @@ export function PasswordTool({ t, services, active = true }: { t: (typeof copy)[
     return [];
   }, [bcryptHash, fastHashes, generatedView, pbkdf2Hash]);
   const candidates = React.useMemo(() => candidatePasswords.split(/\r?\n/).map((item) => item.trim()).filter(Boolean), [candidatePasswords]);
+  const invalidPbkdf2Salt = salt.includes("$");
   const matchedCount = verifyRows.filter((row) => row.matched).length;
   const targetType = detectHashType(targetHash) || verifyRows[0]?.hashType || "--";
   const md5 = fastHashes.find(([label]) => label === "MD5")?.[1] ?? "";
@@ -169,12 +171,12 @@ export function PasswordTool({ t, services, active = true }: { t: (typeof copy)[
   };
 
   const generatePbkdf2 = async () => {
-    if (!password || !salt || !active) return;
+    if (!password || !salt || invalidPbkdf2Salt || !active) return;
     const operationId = ++operationRef.current;
     setLoading("pbkdf2");
     setError("");
     try {
-      const value = await djangoPbkdf2(password, salt, pbkdf2Iterations);
+      const value = await djangoPbkdf2(password, salt, Math.trunc(pbkdf2Iterations));
       if (operationId !== operationRef.current) return;
       setPbkdf2Hash(value);
       setGeneratedView("pbkdf2");
@@ -238,19 +240,21 @@ export function PasswordTool({ t, services, active = true }: { t: (typeof copy)[
             <div className="password-simple-generate-grid">
               <label className="stack-label">{t.passwordValue}<APasswordField className="text-input full-input" value={password} onChange={(event) => { setPassword(event.currentTarget.value); clearGenerated(); }} placeholder={t.passwordValue} /></label>
               <label className="stack-label">{t.salt}<input className="text-input full-input" value={salt} onChange={(event) => { setSalt(event.currentTarget.value); clearGenerated(); }} /></label>
-              <label className="stack-label">{t.bcrypt_rounds}<AInputNumber min={4} max={14} value={rounds} onChange={(value) => { operationRef.current += 1; setLoading(""); setRounds(Math.min(14, Math.max(4, value ?? 10))); setBcryptHash(""); if (generatedView === "bcrypt") setGeneratedView(""); }} /></label>
-              <label className="stack-label">{t.pbkdf2_iterations}<AInputNumber min={10000} max={2000000} step={10000} value={pbkdf2Iterations} onChange={(value) => { operationRef.current += 1; setLoading(""); setPbkdf2Iterations(Math.min(2000000, Math.max(10000, value ?? 390000))); setPbkdf2Hash(""); if (generatedView === "pbkdf2") setGeneratedView(""); }} /></label>
+              <label className="stack-label">{t.bcrypt_rounds}<AInputNumber min={4} max={14} value={rounds} onChange={(value) => { operationRef.current += 1; setLoading(""); setRounds(Math.min(14, Math.max(4, Math.trunc(value ?? 10)))); setBcryptHash(""); if (generatedView === "bcrypt") setGeneratedView(""); }} /></label>
+              <label className="stack-label">{t.pbkdf2_iterations}<AInputNumber min={10000} max={2000000} step={10000} value={pbkdf2Iterations} onChange={(value) => { operationRef.current += 1; setLoading(""); setPbkdf2Iterations(Math.min(2000000, Math.max(10000, Math.trunc(value ?? 390000)))); setPbkdf2Hash(""); if (generatedView === "pbkdf2") setGeneratedView(""); }} /></label>
             </div>
             <div className="button-row">
               <AButton variant="filled" disabled={!password || Boolean(loading)} onClick={generateQuickHashes}>{t.generate_common_hashes}</AButton>
               <AButton variant="outlined" disabled={!password || Boolean(loading)} onClick={() => void generateBcrypt()}>{loading === "bcrypt" ? "bcrypt..." : t.generateBcrypt}</AButton>
-              <AButton variant="outlined" disabled={!password || !salt || Boolean(loading)} onClick={() => void generatePbkdf2()}>{loading === "pbkdf2" ? "PBKDF2..." : t.generatePbkdf2}</AButton>
+              <AButton variant="outlined" disabled={!password || !salt || invalidPbkdf2Salt || Boolean(loading)} onClick={() => void generatePbkdf2()}>{loading === "pbkdf2" ? "PBKDF2..." : t.generatePbkdf2}</AButton>
               <AButton variant="text" onClick={() => { setSalt(randomSalt()); clearGenerated(); }}>{t.new_salt}</AButton>
             </div>
+            {invalidPbkdf2Salt && <ErrorNotice message={t.passwordInvalidDjangoSalt} />}
             {!password && <div className="empty-state">{t.passwordGenerateEmpty}</div>}
             {visibleGeneratedHashes.length > 0 && (
               <div className="password-simple-output">
-                <ToolPanelHeader title={t.generated_hash} actions={<AButton variant="text" onClick={() => void copyText(visibleGeneratedHashes.map(([label, value]) => `${label}: ${value}`).join("\n"))}>{visibleGeneratedHashes.length > 1 ? (t.copy_all) : (t.copy)}</AButton>} />
+                <ToolPanelHeader title={t.generated_hash} actions={<><AButton variant="text" onClick={() => void copyText(visibleGeneratedHashes.map(([label, value]) => `${label}: ${value}`).join("\n"))}>{visibleGeneratedHashes.length > 1 ? (t.copy_all) : (t.copy)}</AButton>
+                  <AButton variant="outlined" onClick={() => downloadTextFile("generated-hashes.txt", visibleGeneratedHashes.map(([label, value]) => `${label}: ${value}`).join("\n"), "text/plain;charset=utf-8")}>{t.download}</AButton></>} />
                 <div className="table-scroll"><table className="data-table password-simple-hash-table"><tbody>{visibleGeneratedHashes.map(([label, value]) => <tr key={label}><th>{label}</th><td><button type="button" className="password-simple-value" onClick={() => void copyText(value)}>{value}</button></td></tr>)}</tbody></table></div>
               </div>
             )}

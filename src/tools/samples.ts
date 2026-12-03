@@ -59,8 +59,8 @@ export const toolSamples: Record<string, ToolSample> = {
     en: "The quick brown fox jumps over the lazy dog"
   },
   baseconvert: {
-    zh: "255",
-    en: "255"
+    zh: "0xFF",
+    en: "0xFF"
   },
   crypto: {
     zh: "KHOOR ZRUOG",

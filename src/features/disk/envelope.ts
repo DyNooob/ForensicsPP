@@ -22,7 +22,7 @@
 import { appVersion } from "../../config/app";
 import type { CaseEvidenceFile } from "../../models";
 import type { AnalysisArtifact, AnalysisEnvelope, AnalysisFinding, AnalysisLimitation } from "../analysis/result";
-import type { DiskAnalysis } from "./analyzer";
+import { diskWarningLevel, type DiskAnalysis } from "./analyzer";
 
 export type DiskEnvelopeMeta = {
   startedAt?: string;
@@ -45,16 +45,22 @@ export function buildDiskImageEnvelope(analysis: DiskAnalysis, meta: DiskEnvelop
   const fileSystems = Array.from(new Set(partitions.map((partition) => partition.filesystem).filter(Boolean)));
   const deletedEntries = partitions.flatMap((partition) => partition.entries.filter((entry) => entry.deleted));
   const bootable = partitions.filter((partition) => partition.bootable);
+  const fatRoots = partitions.flatMap((partition) => partition.fatRoot ? [{
+    partition: partition.index,
+    entryCount: partition.entries.length,
+    ...partition.fatRoot,
+  }] : []);
+  const partialRoots = fatRoots.filter((root) => root.status === "partial");
 
   const findings: AnalysisFinding[] = [];
   for (const warning of analysis.warnings) {
-    findings.push({ level: "warn", title: "Disk analysis warning", detail: warning, category: "disk-warning", confidence: "medium" });
+    findings.push({ level: diskWarningLevel(warning), title: "Disk analysis warning", detail: warning, category: "disk-warning", confidence: "medium" });
   }
   if (deletedEntries.length > 0) {
     findings.push({
       level: "info",
       title: "Deleted entries found",
-      detail: `${deletedEntries.length} deleted file/directory entry(ies) found in partition root listings; recoverable via carving.`,
+      detail: `The root listings contain ${deletedEntries.length} ${deletedEntries.length === 1 ? "record" : "records"} marked as deleted.`,
       category: "disk-deleted",
       confidence: "medium"
     });
@@ -90,6 +96,12 @@ export function buildDiskImageEnvelope(analysis: DiskAnalysis, meta: DiskEnvelop
   const limitations: AnalysisLimitation[] = [
     { code: "DISK_RANDOM_ACCESS", detail: "Partitions and root directories are read randomly; the whole image is not loaded into memory. Deep file recovery requires carving tools." }
   ];
+  if (partialRoots.length) {
+    limitations.push({
+      code: "DISK_FAT_ROOT_PARTIAL",
+      detail: `FAT root directory listings are partial for partitions ${partialRoots.map((root) => root.partition).join(", ")}.`,
+    });
+  }
 
   const source: CaseEvidenceFile = {
     name: analysis.name,
@@ -120,13 +132,15 @@ export function buildDiskImageEnvelope(analysis: DiskAnalysis, meta: DiskEnvelop
     indicators: [],
     artifacts,
     timeline: [],
+    coverage: { status: "structural" },
     limitations,
     data: {
       scheme: analysis.scheme,
       sectorSize: analysis.sectorSize,
       partitionCount: partitions.length,
       fileSystems,
-      deletedEntryCount: deletedEntries.length
+      deletedEntryCount: deletedEntries.length,
+      fatRoots,
     }
   };
 }

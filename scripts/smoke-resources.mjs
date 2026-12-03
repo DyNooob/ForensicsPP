@@ -24,10 +24,11 @@ import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { resolve, extname } from "node:path";
 import { spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import assert from "node:assert/strict";
 import { launchSmokeBrowser, prepareSmokePage } from "./browser-smoke.mjs";
 
-const root = resolve("dist");
+const root = resolve(process.env.RESOURCE_ROOT || "dist");
 const config = JSON.parse(await readFile(resolve(root, "resource-cdn.json"), "utf8"));
 const prefix = new URL(config.base).pathname;
 const requests = [];
@@ -59,8 +60,10 @@ async function serve(cdn) {
   return { server, base: `http://127.0.0.1:${server.address().port}` };
 }
 function child(script, env) {
+  const entry = pathToFileURL(resolve(script)).href;
   return new Promise((resolve, reject) => {
-    const proc = spawn(process.execPath, [script], { stdio: "inherit", env: { ...process.env, ...env } });
+    const runner = 'await import(process.argv[1]); await new Promise(resolve => process.stdout.write("", resolve)); process.exit(0);';
+    const proc = spawn(process.execPath, ["--input-type=module", "-e", runner, entry], { stdio: "inherit", env: { ...process.env, ...env } });
     proc.on("error", reject); proc.on("exit", code => code === 0 ? resolve() : reject(new Error(`${script}: exit ${code}`)));
   });
 }
@@ -95,15 +98,17 @@ try {
       if (!["result", "error"].includes(e.data.type)) return;
       clearTimeout(timer); worker.terminate(); resolve(e.data);
     };
-    worker.postMessage({ requestId: 1, kind: "auto", values: ["8.8.8.8", "13800138000", "11010519491231002X"], lang: "en" });
+    worker.postMessage({ requestId: 1, kind: "auto", values: ["8.8.8.8", "13800138000", "11010519491231002X", "2001:4860:4860::8888"], lang: "en" });
   }), app.base + "/" + lookupBridge);
   assert.equal(lookup.type, "result", JSON.stringify(lookup));
-  assert.deepEqual(lookup.results.map(r => [r.kind, r.valid, r.matched]), [["ip", true, true], ["phone", true, true], ["id", true, true]]);
+  assert.deepEqual(lookup.results.map(r => [r.kind, r.valid, r.matched]), [["ip", true, true], ["phone", true, true], ["id", true, true], ["ip", true, true]]);
   assert.match(String(lookup.results[0].fields.country), /United States|美国/i);
   assert.match(lookup.results[1].summary, /北京|Beijing/i);
   assert.match(lookup.results[2].summary, /朝阳/);
-  assert(requests.filter(r => r.cdn && /^\/lookup\/[^/]+\.(xdb|dat|json)$/.test(r.path)).length >= 3, "All real lookup packs must load from the CDN");
-  console.log("Resource CDN: real IP, phone and administrative-code lookups passed");
+  assert.equal(lookup.results[3].fields.ipVersion, "IPv6");
+  assert.match(lookup.results[3].fields.country, /United States/i);
+  assert.equal(requests.filter(r => r.cdn && /^\/lookup\/[^/]+\.pack$/.test(r.path)).length, 4, "All lookup packs must load compressed from the CDN");
+  console.log("Resource CDN: IPv4, IPv6, phone and administrative-code compressed lookups passed");
   await page.goto(app.base + "/tools/cyberchef/", { waitUntil: "networkidle2" });
   await page.waitForSelector(".cyberchef-stage iframe.is-loaded", { timeout: 60000 });
   const chef = page.frames().find(f => f.url().startsWith(cdn.base + prefix + "/cyberchef/"));

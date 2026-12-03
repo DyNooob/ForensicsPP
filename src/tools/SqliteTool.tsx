@@ -35,6 +35,7 @@ import {
   DoubleLeftOutlined,
   DoubleRightOutlined,
   EditOutlined,
+  FileSearchOutlined,
   LeftOutlined,
   RightOutlined,
   SearchOutlined,
@@ -89,10 +90,13 @@ import { applySqliteWal, type SqliteWalInfo } from "../features/sqlite/wal";
 import type { SqliteForensicAnalysis } from "../features/sqlite/forensic";
 import { annotateSqliteRecoveredRecords } from "../features/sqlite/recovery";
 import { SqliteForensicPanel } from "../features/sqlite/ForensicPanel";
-import { downloadBlob, downloadTextFile, formatBytes, limitReportText } from "../utils/files";
+import { SqliteRowInspector } from "../features/sqlite/RowInspector";
+import { filesForSqliteGroup, selectSqliteInputFiles } from "../features/sqlite/inputFiles";
+import { downloadBlob, downloadJsonFile, downloadTextFile, formatBytes, limitReportText } from "../utils/files";
 import { runWorkerTask } from "../utils/workerTask";
-import { readToolSessionResult, removeToolSession, writeToolSession } from "../utils/toolSessions";
-import { publishAnalysisResult } from "../features/analysis/resultStore";
+import { getToolSessionGeneration, readToolSessionResult, removeToolSession, writeToolSession } from "../utils/toolSessions";
+import { clearAnalysisResult, publishAnalysisResult } from "../features/analysis/resultStore";
+import { describeEvidenceFile } from "../core/evidence/identity";
 import { buildSqliteEnvelope } from "../features/sqlite/envelope";
 
 function sqliteColumnPreferredWidth(column: string) {
@@ -169,6 +173,7 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
   const forensicTaskRef = React.useRef<AbortController | null>(null);
   const sqliteFileRequestRef = React.useRef(0);
   const sqliteOpenRequestRef = React.useRef(0);
+  const sessionWriteRef = React.useRef(0);
   const [fileName, setFileName] = React.useState("");
   const [fileSize, setFileSize] = React.useState(0);
   const [walInfo, setWalInfo] = React.useState<SqliteWalInfo | null>(null);
@@ -185,6 +190,9 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
   const [indexes, setIndexes] = React.useState<SqliteIndexInfo[]>([]);
   const [data, setData] = React.useState<SqliteDataSet>(() => sqliteEmptyDataSet());
   const [queryResult, setQueryResult] = React.useState<SqliteDataSet>(() => sqliteEmptyDataSet());
+  const [queryError, setQueryError] = React.useState("");
+  const [rowInspection, setRowInspection] = React.useState<{ source: SqliteDataSet; index: number; position: number } | null>(null);
+  const dataScrollRef = React.useRef<HTMLDivElement>(null);
   const [sql, setSql] = React.useState("SELECT name, type, sql FROM sqlite_master ORDER BY type, name;");
   const [objectFilter, setObjectFilter] = React.useState("");
   const [limit, setLimit] = React.useState(100);
@@ -208,6 +216,7 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
   const [undoState, setUndoState] = React.useState<SqliteUndoState | null>(null);
   const [columnWidths, setColumnWidths] = React.useState<Record<string, number>>({});
   const [error, setError] = React.useState("");
+  const [skippedInputCount, setSkippedInputCount] = React.useState(0);
   const [isSqliteDropActive, setSqliteDropActive] = React.useState(false);
   const [sqlitePage, setSqlitePage] = React.useState<"data" | "sql" | "schema" | "forensic" | "changes">("data");
   const english = t.waiting === "Waiting";
@@ -317,6 +326,7 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
   React.useEffect(() => () => {
     forensicTaskRef.current?.abort();
     dbRef.current?.close();
+    sessionWriteRef.current++;
   }, []);
 
   React.useEffect(() => {
@@ -391,6 +401,7 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
       setDirty(snapshot.dirty);
       setUndoState(null);
       setQueryResult(sqliteEmptyDataSet(t.last_change_undone));
+      setQueryError("");
       setEditing(null);
       setCreating(null);
       setSelectedCell(null);
@@ -431,20 +442,23 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
     changes: SqliteChangeLog[];
     baseline?: Uint8Array;
     working?: Uint8Array;
-  }) => {
+  }, storageGeneration = getToolSessionGeneration()) => {
     const source = sourceDatabaseRef.current;
     const wal = sourceWalRef.current;
-    if (!source) return;
+    if (!source || storageGeneration !== getToolSessionGeneration()) return;
+    const request = ++sessionWriteRef.current;
+    const isCurrent = () => request === sessionWriteRef.current && sourceDatabaseRef.current === source &&
+      storageGeneration === getToolSessionGeneration();
     const baseline = options.baseline && !sqliteBytesEqual(options.baseline, source) ? options.baseline : undefined;
     const working = options.isDirty ? options.working : undefined;
     const storedBytes = source.byteLength + (wal?.byteLength ?? 0) + (baseline?.byteLength ?? 0) + (working?.byteLength ?? 0);
     if (storedBytes > SQLITE_SESSION_LIMIT) {
       setSessionStatus("too-large");
-      await removeToolSession("sqlite").catch(() => undefined);
+      await removeToolSession("sqlite", storageGeneration).catch(() => undefined);
       return;
     }
     try {
-      await writeToolSession<SqliteStoredSession>("sqlite", {
+      const saved = await writeToolSession<SqliteStoredSession>("sqlite", {
         version: 2,
         fileName: options.name,
         fileSize: options.size,
@@ -455,36 +469,32 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
         hasShm: options.shm,
         dirty: options.isDirty,
         changeLog: options.changes
-      });
-      setSessionStatus("saved");
+      }, storageGeneration);
+      if (saved && isCurrent()) setSessionStatus("saved");
     } catch {
+      if (!isCurrent()) return;
       setSessionStatus("error");
-      await removeToolSession("sqlite").catch(() => undefined);
+      await removeToolSession("sqlite", storageGeneration).catch(() => undefined);
     }
   }, []);
 
   React.useEffect(() => {
     if (!dirty || !changeLog.length || !fileName || !dbRef.current) return;
+    const storageGeneration = getToolSessionGeneration();
     const timer = window.setTimeout(() => {
       const db = dbRef.current;
-      if (!db) return;
+      if (!db || storageGeneration !== getToolSessionGeneration()) return;
       const exported = db.export();
       const working = new Uint8Array(exported.byteLength);
       working.set(exported);
-      void persistSqliteSession({ name: fileName, size: fileSize, shm: hasShm, isDirty: true, changes: changeLog, baseline: originalBytes ?? sourceDatabaseRef.current ?? undefined, working });
+      void persistSqliteSession({ name: fileName, size: fileSize, shm: hasShm, isDirty: true, changes: changeLog, baseline: originalBytes ?? sourceDatabaseRef.current ?? undefined, working }, storageGeneration);
     }, 500);
     return () => window.clearTimeout(timer);
   }, [changeLog, dirty, fileName, fileSize, hasShm, originalBytes, persistSqliteSession]);
 
-  React.useEffect(() => {
-    if (active) return;
-    sqliteFileRequestRef.current += 1;
-    forensicTaskRef.current?.abort();
-    forensicTaskRef.current = null;
-    setForensicLoading(false);
-  }, [active]);
-
   const clearSqliteWorkspace = React.useCallback(() => {
+    clearAnalysisResult("sqlite");
+    setSkippedInputCount(0);
     sqliteFileRequestRef.current += 1;
     forensicTaskRef.current?.abort();
     forensicTaskRef.current = null;
@@ -508,6 +518,7 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
     setIndexes([]);
     setData(sqliteEmptyDataSet());
     setQueryResult(sqliteEmptyDataSet());
+    setQueryError("");
     setSql("SELECT name, type, sql FROM sqlite_master ORDER BY type, name;");
     setChangeLog([]);
     setQueryHistory([]);
@@ -542,6 +553,7 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
     database: Uint8Array;
     wal: Uint8Array | null;
     shm: boolean;
+    files?: File[];
     baseline?: Uint8Array | null;
     working?: Uint8Array | null;
     restoredDirty?: boolean;
@@ -550,6 +562,8 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
   }) => {
     if (!active) return;
     const openRequestId = ++sqliteOpenRequestRef.current;
+    const storageGeneration = getToolSessionGeneration();
+    sessionWriteRef.current++;
     forensicTaskRef.current?.abort();
     const controller = new AbortController();
     forensicTaskRef.current = controller;
@@ -571,7 +585,7 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
       });
       const sqlPromise = sqlRef.current ? Promise.resolve(sqlRef.current) : initSqlJs({ locateFile: () => sqlWasmUrl });
       const [SQL, analysis] = await Promise.all([sqlPromise, forensicPromise]);
-      if (!active || controller.signal.aborted) return;
+      if (controller.signal.aborted || storageGeneration !== getToolSessionGeneration()) return;
       if (openRequestId !== sqliteOpenRequestRef.current) return;
       sqlRef.current = SQL;
 
@@ -616,13 +630,15 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
       setWalInfo(analysis.wal?.info ?? null);
       setHasShm(input.shm);
       setForensicAnalysis(annotatedForensicAnalysis);
-      publishAnalysisResult("sqlite", buildSqliteEnvelope(annotatedForensicAnalysis, {
+      const envelope = buildSqliteEnvelope(annotatedForensicAnalysis, {
         name: input.name,
         size: input.size,
         wal: Boolean(input.wal?.byteLength),
         startedAt,
         completedAt: new Date().toISOString()
-      }));
+      });
+      if (input.files) envelope.source = input.files.map(describeEvidenceFile);
+      publishAnalysisResult("sqlite", envelope, input.files);
       setOriginalBytes(baselineCopy);
       setTables(nextTables);
       setObjects(nextObjects);
@@ -633,14 +649,16 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
       setChangeLog(input.restoredChanges ?? []);
       setQueryHistory([]);
       setQueryResult(sqliteEmptyDataSet());
+      setQueryError("");
       setEditingEnabled(false);
       setSqlitePage("data");
       if (input.persist !== false) {
-        void persistSqliteSession({ name: input.name, size: input.size, shm: input.shm, isDirty: false, changes: [], baseline: baselineCopy });
+        void persistSqliteSession({ name: input.name, size: input.size, shm: input.shm, isDirty: false, changes: [], baseline: baselineCopy }, storageGeneration);
       } else {
         setSessionStatus("saved");
       }
     } catch (caught) {
+      if (controller.signal.aborted || openRequestId !== sqliteOpenRequestRef.current || storageGeneration !== getToolSessionGeneration()) return;
       if (caught instanceof DOMException && caught.name === "AbortError") return;
       dbRef.current?.close();
       dbRef.current = null;
@@ -652,6 +670,7 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
       setWalInfo(null);
       setHasShm(false);
       setForensicAnalysis(null);
+      clearAnalysisResult("sqlite");
       setTables([]);
       setObjects([]);
       setPragmaRows([]);
@@ -661,10 +680,12 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
       setChangeLog([]);
       setQueryHistory([]);
       setQueryResult(sqliteEmptyDataSet());
+      setQueryError("");
       setDirty(false);
       setSessionStatus("");
       resetSqliteViewState();
     } finally {
+      controller.abort();
       if (forensicTaskRef.current === controller) {
         forensicTaskRef.current = null;
         setForensicLoading(false);
@@ -675,12 +696,15 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
   const handleFiles = async (files: File[]) => {
     if (!active || !files.length) return;
     const requestId = ++sqliteFileRequestRef.current;
-    const databaseFile = files.find((file) => !/(?:-wal|-shm|\.wal|\.shm)$/i.test(file.name));
-    if (!databaseFile) { setError(t.select_the_sqlite_database_together_with_its_wal_shm_files); return; }
-    const baseName = databaseFile.name.replace(/\.(?:db|sqlite|sqlite3)$/i, "");
-    const walFile = files.find((file) => /(?:-wal|\.wal)$/i.test(file.name) && (file.name.startsWith(databaseFile.name) || file.name.startsWith(baseName))) ?? files.find((file) => /(?:-wal|\.wal)$/i.test(file.name));
-    const shmFile = files.find((file) => /(?:-shm|\.shm)$/i.test(file.name) && (file.name.startsWith(databaseFile.name) || file.name.startsWith(baseName))) ?? files.find((file) => /(?:-shm|\.shm)$/i.test(file.name));
-    const totalSize = files.reduce((total, file) => total + file.size, 0);
+    const storageGeneration = getToolSessionGeneration();
+    const isCurrent = () => requestId === sqliteFileRequestRef.current && storageGeneration === getToolSessionGeneration();
+    forensicTaskRef.current?.abort();
+    setSkippedInputCount(0);
+    const group = selectSqliteInputFiles(files);
+    if (!group) { setError(t.select_the_sqlite_database_together_with_its_wal_shm_files); return; }
+    const { database: databaseFile, wal: walFile, shm: shmFile } = group;
+    const selected = filesForSqliteGroup(group);
+    const totalSize = selected.reduce((total, file) => total + file.size, 0);
     if (databaseFile.size > SQLITE_DATABASE_LIMIT || totalSize > SQLITE_INPUT_LIMIT) {
       setSqliteDropActive(false);
       setError(databaseFile.size > SQLITE_DATABASE_LIMIT
@@ -691,18 +715,20 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
     setSqliteDropActive(false);
     try {
       const database = new Uint8Array(await databaseFile.arrayBuffer());
-      if (!active || requestId !== sqliteFileRequestRef.current) return;
+      if (!isCurrent()) return;
       const wal = walFile ? new Uint8Array(await walFile.arrayBuffer()) : null;
-      if (!active || requestId !== sqliteFileRequestRef.current) return;
+      if (!isCurrent()) return;
+      setSkippedInputCount(new Set(files).size - selected.length);
       await openSqliteSource({
         name: databaseFile.name,
         size: totalSize,
         database,
         wal,
-        shm: Boolean(shmFile)
+        shm: Boolean(shmFile),
+        files: [databaseFile, ...(walFile ? [walFile] : [])]
       });
     } catch (caught) {
-      if (active && requestId === sqliteFileRequestRef.current) {
+      if (isCurrent()) {
         setError(caught instanceof Error ? caught.message : String(caught));
       }
     }
@@ -722,7 +748,7 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
       const handoff = takeToolHandoff("sqlite");
       if (handoff) {
         restoreStartedRef.current = true;
-        requestFilesRef.current([handoff.file]);
+        requestFilesRef.current([handoff.file, ...(handoff.companionFiles ?? [])]);
       }
     };
     consume();
@@ -734,18 +760,19 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
     restoreStartedRef.current = true;
     void (async () => {
       const restoreRequestId = sqliteFileRequestRef.current;
+      const storageGeneration = getToolSessionGeneration();
       const { value: session, error: restoreError } = await readToolSessionResult<SqliteStoredSession>("sqlite");
+      if (sqliteFileRequestRef.current !== restoreRequestId || storageGeneration !== getToolSessionGeneration() || dbRef.current) return;
       if (restoreError) {
         setSessionStatus("error");
         setError(t.the_saved_sqlite_workspace_could_not_be_restored);
         return;
       }
-      if (!session || dbRef.current || sqliteFileRequestRef.current !== restoreRequestId) return;
+      if (!session) return;
       if (session.version !== 2) {
-        await removeToolSession("sqlite").catch(() => undefined);
+        await removeToolSession("sqlite", storageGeneration).catch(() => undefined);
         return;
       }
-      if (sqliteFileRequestRef.current !== restoreRequestId || dbRef.current) return;
       await openSqliteSource({
         name: session.fileName,
         size: session.fileSize,
@@ -788,6 +815,7 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
       setDirty(false);
       setChangeLog([]);
       setQueryResult(sqliteEmptyDataSet("Reverted to original database"));
+      setQueryError("");
       setError("");
       void persistSqliteSession({ name: fileName, size: fileSize, shm: hasShm, isDirty: false, changes: [], baseline: sourceBytes });
     } catch (caught) {
@@ -941,9 +969,10 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
     const db = dbRef.current;
     if (!db) return;
     if (queryMutating && !editingEnabled) {
-      setError(t.enable_edit_mode_before_running_a_modifying_statement);
+      setQueryError(t.enable_edit_mode_before_running_a_modifying_statement);
       return;
     }
+    setQueryError("");
     try {
       const undo = queryMutating ? createUndoSnapshot() : null;
       const result = runSqliteQuery(db, sql);
@@ -962,7 +991,6 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
         },
         ...previous.filter((entry) => entry.sql !== trimmedSql)
       ].slice(0, 30));
-      setError("");
       if (mutating) {
         setUndoState(undo);
         setDirty(true);
@@ -972,11 +1000,12 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
           rowid: null,
           detail: limitReportText(trimmedSql, 1200)
         });
+        refreshTables(activeTable?.name);
+        refreshSelectedTable();
       }
-      refreshTables(activeTable?.name);
-      refreshSelectedTable();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
+      setQueryResult(sqliteEmptyDataSet());
+      setQueryError(caught instanceof Error ? caught.message : String(caught));
     }
   };
 
@@ -1038,7 +1067,10 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
     }
   };
   const copySqliteRow = (target: SqliteDataSet, row: SqliteValue[]) => {
-    const payload = Object.fromEntries(target.columns.map((column, index) => [column, displaySqliteValue(row[index] ?? null)]));
+    const values = target.columns.map((_, index) => displaySqliteValue(row[index] ?? null));
+    const payload = new Set(target.columns).size === target.columns.length
+      ? Object.fromEntries(target.columns.map((column, index) => [column, values[index]]))
+      : { columns: target.columns, values };
     void copyText(JSON.stringify(payload, null, 2));
   };
   const copySelectedRow = () => {
@@ -1085,8 +1117,24 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
     [columnWidths, data.columns, sqliteColumnKey]
   );
   const sqliteQueryColumnWidths = React.useMemo(() => queryResult.columns.map((column) => sqliteColumnPreferredWidth(column)), [queryResult.columns]);
-  const sqliteDataMinWidth = Math.max(760, 96 + sqliteColumnWidths.reduce((sum, width) => sum + width, 0));
-  const sqliteQueryMinWidth = Math.max(720, sqliteQueryColumnWidths.reduce((sum, width) => sum + width, 0));
+  const sqliteActionWidth = editingEnabled && data.editable ? 132 : 84;
+  const sqliteDataMinWidth = sqliteActionWidth + sqliteColumnWidths.reduce((sum, width) => sum + width, 0);
+  const sqliteQueryMinWidth = 64 + sqliteQueryColumnWidths.reduce((sum, width) => sum + width, 0);
+  const jumpToColumn = (index: number) => {
+    const scroller = dataScrollRef.current;
+    const headers = scroller?.querySelector("thead tr")?.children;
+    const header = headers?.[index + 1];
+    if (!scroller || !header || !headers?.[0]) return;
+    scroller.scrollLeft += header.getBoundingClientRect().left - headers[0].getBoundingClientRect().right;
+  };
+  const inspectedSource = active && rowInspection && (
+    (sqlitePage === "data" && rowInspection.source === data)
+    || (sqlitePage === "sql" && rowInspection.source === queryResult)
+  ) ? rowInspection : null;
+  React.useEffect(() => {
+    if (rowInspection && !inspectedSource) setRowInspection(null);
+  }, [rowInspection, inspectedSource]);
+  const inspectedRow = inspectedSource?.source.values[inspectedSource.index];
   const selectedCellDisplay = selectedCell ? displaySqliteValue(selectedCell.value) : "";
   const selectedCellTextPreview = selectedCell ? previewText(sqliteValueBytes(selectedCell.value), 8000) || selectedCellDisplay : "";
   const selectedCellPreview = selectedCell && selectedCellPreviewMode === "hex"
@@ -1136,6 +1184,10 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
     <div className={`tool-grid sqlite-browser-grid sqlite-browser-simple ${hasSqliteDb ? "has-sqlite" : "empty-sqlite"}`}>
       {messageContextHolder}
       {modalContextHolder}
+      <SqliteRowInspector t={t} title={inspectedSource ? `${t.sqliteInspectRow} · ${t.row} ${inspectedSource.position}` : t.sqliteInspectRow}
+        columns={inspectedSource?.source.columns ?? []} row={inspectedRow}
+        onCopy={() => { if (inspectedSource && inspectedRow) copySqliteRow(inspectedSource.source, inspectedRow); }}
+        onClose={() => setRowInspection(null)} />
       <div className="tool-panel wide-panel sqlite-source-panel">
         <PanelTitle title={t.sqlite_database} />
         <input className="hidden-file-input" ref={inputRef} type="file" multiple aria-hidden="true" tabIndex={-1} onChange={(event) => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ""; requestFiles(files); }} />
@@ -1154,6 +1206,7 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
           <AButton variant="text" disabled={!hasSqliteDb && !error} onClick={() => confirmDiscardBefore(clearSqliteWorkspace)}>{t.clear}</AButton>
         </div>
         {error && <ErrorNotice message={error} />}
+        {skippedInputCount > 0 && <p className="tool-storage-note sqlite-skipped-inputs" role="status">{t.sqliteSkippedInputs.replace("{count}", String(skippedInputCount))}</p>}
       </div>
 
       {hasSqliteDb && <div className="sqlite-admin-shell wide-panel">
@@ -1195,16 +1248,27 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
                 {tableFilter && <AButton variant="text" onClick={clearTableFilter}>{t.clear}</AButton>}
               </div>
               <label className="sqlite-page-size-control"><span>{t.rows}</span><ASelect aria-label={t.rows_per_page} value={limit} onChange={(value) => { setLimit(Number(value)); setOffset(0); }} options={[50, 100, 250, 500].map((value) => ({ value, label: String(value) }))} /></label>
+              {data.columns.length > 1 && <ASelect className="sqlite-jump-column" aria-label={t.sqliteJumpColumn}
+                placeholder={t.sqliteJumpColumn} value={null} showSearch optionFilterProp="label"
+                options={data.columns.map((column, index) => ({ value: index, label: column }))}
+                onChange={(value) => jumpToColumn(Number(value))} />}
               <AButton variant="outlined" disabled={!data.values.length} onClick={() => copyDataCsv(data)}>{t.copyCsv}</AButton>
               <AButton variant="outlined" disabled={!activeTable} onClick={exportCurrentTable}>{t.sqliteDownloadTable}</AButton>
               <AButton variant="outlined" disabled={!editingEnabled || !data.editable} onClick={startCreate}>{t.sqliteNewRow}</AButton>
             </div>
-            <div className="table-scroll sqlite-data-scroll">
-              {data.columns.length ? <table className="data-table sqlite-data-table sqlite-browse-table" style={{ "--sqlite-table-width": `${sqliteDataMinWidth}px` } as React.CSSProperties}>
+            <div className="table-scroll sqlite-data-scroll" ref={dataScrollRef}>
+              {data.columns.length ? <table className="data-table sqlite-data-table sqlite-browse-table" style={{ "--sqlite-table-width": `${sqliteDataMinWidth}px`, "--sqlite-action-width": `${sqliteActionWidth}px` } as React.CSSProperties}>
                 <colgroup><col className="sqlite-action-col" />{data.columns.map((column, index) => <col className="sqlite-value-col" style={{ width: sqliteColumnWidths[index] }} key={column} />)}</colgroup>
                 <thead><tr><th className="sqlite-action-cell">{t.commandGroupActions}</th>{data.columns.map((column, index) => <th className={sortColumn === column ? "is-sorted" : ""} key={column} title={column}><button className="sqlite-column-sort" type="button" onClick={() => toggleSqliteSort(column)} aria-label={`${t.sort_by} ${column}${sortColumn === column ? `, ${sortDirection}` : ""}`}><span className="sqlite-column-label">{column}</span>{sortColumn === column ? (sortDirection === "asc" ? <CaretUpOutlined aria-hidden="true" /> : <CaretDownOutlined aria-hidden="true" />) : null}</button><span className="sqlite-column-resizer" role="separator" aria-label={`${t.resize} ${column}`} aria-orientation="vertical" tabIndex={0} onPointerDown={(event) => beginSqliteColumnResize(event, column, sqliteColumnWidths[index])} onDoubleClick={(event) => { event.stopPropagation(); resizeSqliteColumn(column, sqliteColumnPreferredWidth(column)); }} onKeyDown={(event) => { if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return; event.preventDefault(); resizeSqliteColumn(column, sqliteColumnWidths[index] + (event.key === "ArrowRight" ? 12 : -12) * (event.shiftKey ? 3 : 1)); }} /></th>)}</tr></thead>
                 <tbody>{data.values.map((row, rowIndex) => <tr key={`${data.rowids[rowIndex] ?? rowIndex}`}>
-                  <td className="sqlite-action-cell"><div className="button-row compact-buttons sqlite-row-action-buttons">{editingEnabled && data.editable && <AButton variant="text" icon={<EditOutlined aria-hidden="true" />} aria-label={sqliteRowActions.edit} title={sqliteRowActions.edit} onClick={() => startEdit(rowIndex)} />}<AButton variant="text" icon={<CopyOutlined aria-hidden="true" />} aria-label={sqliteRowActions.copy} title={sqliteRowActions.copy} onClick={() => copySqliteRow(data, row)} />{editingEnabled && data.editable && <Popconfirm title={`${t.sqliteDeleteRow}: rowid ${data.rowids[rowIndex] ?? rowIndex + 1}?`} okText={t.sqliteDeleteRow} cancelText={t.cancelEdit} okButtonProps={{ danger: true }} onConfirm={() => deleteRow(rowIndex)}><AButton variant="text" danger icon={<DeleteOutlined aria-hidden="true" />} aria-label={sqliteRowActions.delete} title={sqliteRowActions.delete} /></Popconfirm>}</div></td>
+                  <td className="sqlite-action-cell"><div className="button-row compact-buttons sqlite-row-action-buttons">
+                    <AButton variant="text" icon={<FileSearchOutlined aria-hidden="true" />} aria-label={`${t.sqliteInspectRow} ${offset + rowIndex + 1}`} title={t.sqliteInspectRow} onClick={() => setRowInspection({ source: data, index: rowIndex, position: offset + rowIndex + 1 })} />
+                    <AButton variant="text" icon={<CopyOutlined aria-hidden="true" />} aria-label={sqliteRowActions.copy} title={sqliteRowActions.copy} onClick={() => copySqliteRow(data, row)} />
+                    {editingEnabled && data.editable && <>
+                      <AButton variant="text" icon={<EditOutlined aria-hidden="true" />} aria-label={sqliteRowActions.edit} title={sqliteRowActions.edit} onClick={() => startEdit(rowIndex)} />
+                      <Popconfirm title={`${t.sqliteDeleteRow}: rowid ${data.rowids[rowIndex] ?? rowIndex + 1}?`} okText={t.sqliteDeleteRow} cancelText={t.cancelEdit} okButtonProps={{ danger: true }} onConfirm={() => deleteRow(rowIndex)}><AButton variant="text" danger icon={<DeleteOutlined aria-hidden="true" />} aria-label={sqliteRowActions.delete} title={sqliteRowActions.delete} /></Popconfirm>
+                    </>}
+                  </div></td>
                   {data.columns.map((column, columnIndex) => {
                     const value = row[columnIndex] ?? null;
                     const active = selectedCell?.rowIndex === rowIndex && selectedCell.columnIndex === columnIndex;
@@ -1248,12 +1312,25 @@ export function SqliteTool({ t, active = true, onDirtyChange }: { t: (typeof cop
           <div className="panel-heading-row"><PanelTitle title={t.sqliteSql} />{queryMutating ? <Popconfirm disabled={!editingEnabled} title={t.run_this_modifying_sql_statement} okText={t.run} cancelText={t.cancelEdit} onConfirm={runQuery}><AButton variant="filled" danger disabled={!sql.trim() || !editingEnabled}>{t.runSql}</AButton></Popconfirm> : <AButton variant="filled" disabled={!sql.trim()} onClick={runQuery}>{t.runSql}</AButton>}</div>
           <details className="sqlite-query-examples">
             <summary>{t.query_examples}</summary>
-            <div className="sqlite-template-list">{sqliteTemplates.slice(0, 6).map((template) => <button className="sqlite-template-item" type="button" key={template.label} onClick={() => setSql(template.sql)}><strong>{template.label}</strong><span>{template.detail}</span></button>)}</div>
+            <div className="sqlite-template-list">{sqliteTemplates.slice(0, 6).map((template) => <button className="sqlite-template-item" type="button" key={template.label} onClick={() => { setSql(template.sql); setQueryError(""); }}><strong>{template.label}</strong><span>{template.detail}</span></button>)}</div>
           </details>
-          <AutoTextarea className="single-textarea sqlite-query-input" value={sql} onChange={(event) => setSql(event.currentTarget.value)} />
-          <div className="panel-heading-row"><PanelTitle title={t.sqliteQueryResult} /><div className="button-row compact-buttons"><AButton variant="outlined" disabled={!queryResult.values.length} onClick={() => copyDataCsv(queryResult)}>{t.copyCsv}</AButton><AButton variant="outlined" disabled={!queryResult.values.length} onClick={() => downloadDataCsv(queryResult, "sqlite-query")}>{t.exportCsv}</AButton></div></div>
+          <AutoTextarea className="single-textarea sqlite-query-input" aria-label={t.sqliteSql} value={sql} onChange={(event) => { setSql(event.currentTarget.value); setQueryError(""); }} />
+          {queryError && <ErrorNotice message={queryError} />}
+          <div className="panel-heading-row"><PanelTitle title={t.sqliteQueryResult} /><div className="button-row compact-buttons"><AButton variant="outlined" disabled={!queryResult.values.length} onClick={() => copyDataCsv(queryResult)}>{t.copyCsv}</AButton><AButton variant="outlined" disabled={!queryResult.columns.length} onClick={() => downloadDataCsv(queryResult, "sqlite-query")}>{t.exportCsv}</AButton>
+            <AButton variant="text" disabled={!queryResult.columns.length} onClick={() => downloadJsonFile("sqlite-query.json", {
+              sql: queryHistory[0]?.sql ?? "", columns: queryResult.columns, truncated: Boolean(queryResult.truncated),
+              rows: queryResult.values.map((row) => row.map((value) => value instanceof Uint8Array
+                ? { type: "blob", hex: Array.from(value, (byte) => byte.toString(16).padStart(2, "0")).join("") } : value))
+            })}>{t.exportJson}</AButton></div></div>
           {queryResult.truncated && <Alert type="info" showIcon message={t.read_only_query_results_are_limited_to_2_000_rows_in_the_browser} />}
-          <div className="table-scroll sqlite-query-scroll">{queryResult.columns.length ? <table className="data-table sqlite-data-table sqlite-query-table" style={{ "--sqlite-table-width": `${sqliteQueryMinWidth}px` } as React.CSSProperties}><colgroup>{queryResult.columns.map((column, index) => <col className="sqlite-value-col" style={{ width: sqliteQueryColumnWidths[index] }} key={column} />)}</colgroup><thead><tr>{queryResult.columns.map((column) => <th key={column}>{column}</th>)}</tr></thead><tbody>{queryResult.values.map((row, rowIndex) => <tr key={rowIndex}>{queryResult.columns.map((column, columnIndex) => <td key={column}>{displaySqliteValue(row[columnIndex] ?? null)}</td>)}</tr>)}</tbody></table> : <div className="empty-state">{queryResult.message || "--"}</div>}</div>
+          <div className="table-scroll sqlite-query-scroll">{queryResult.columns.length ? <table className="data-table sqlite-data-table sqlite-query-table" style={{ "--sqlite-table-width": `${sqliteQueryMinWidth}px`, "--sqlite-action-width": "64px" } as React.CSSProperties}>
+            <colgroup><col className="sqlite-action-col" />{queryResult.columns.map((_, index) => <col className="sqlite-value-col" style={{ width: sqliteQueryColumnWidths[index] }} key={index} />)}</colgroup>
+            <thead><tr><th className="sqlite-action-cell">{t.commandGroupActions}</th>{queryResult.columns.map((column, index) => <th key={index}>{column}</th>)}</tr></thead>
+            <tbody>{queryResult.values.map((row, rowIndex) => <tr key={rowIndex}>
+              <td className="sqlite-action-cell"><AButton size="small" variant="text" icon={<FileSearchOutlined aria-hidden="true" />} aria-label={`${t.sqliteInspectRow} ${rowIndex + 1}`} title={t.sqliteInspectRow} onClick={() => setRowInspection({ source: queryResult, index: rowIndex, position: rowIndex + 1 })} /></td>
+              {queryResult.columns.map((_, columnIndex) => <td key={columnIndex}>{displaySqliteValue(row[columnIndex] ?? null)}</td>)}
+            </tr>)}</tbody>
+          </table> : <div className="empty-state">{queryResult.message || "--"}</div>}</div>
         </div>}
 
         {sqlitePage === "schema" && <div className="tool-panel wide-panel sqlite-simple-schema-panel">

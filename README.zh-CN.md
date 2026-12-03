@@ -7,17 +7,17 @@
 
 Forensics++ 将 **36 个工作台** 集中在一个静态 Web 应用中，覆盖图片、文件、数据库、日志、邮件、网络、系统痕迹和文本转换。核心分析在当前浏览器中执行，无需 Forensics++ 分析后端；已实现的重型任务由 Web Worker 承载。界面支持简体中文和英文。
 
-**1.0.2 正式版**支持解压后直接双击 `index.html`，无需 Python、本地服务器或首次联网；保留 PNG 宽高恢复、中文异常分级和左侧独立简繁转换工具。[查看完整发布说明](docs/releases/v1.0.2.md)。
+当前源码版本为 **v1.0.3**。SQLite 宽表增加逐条查看，一键解码结果改为分页展示，设置统一了各标签页的窗口高度。完整离线包解压后可直接打开 `index.html`。[更新记录](CHANGELOG.md#103)
 
 ## 选择入口
 
 | 你要做什么 | 从这里开始 |
 | --- | --- |
 | 立即检查文件或文本 | [在线工作台](https://www.forensicspp.com/) |
-| 在竞赛、隔离网或离线环境使用 | [下载 1.0 离线包](https://github.com/DyNooob/ForensicsPP/releases/tag/v1.0.2) · [离线指南](docs/OFFLINE.md) |
+| 在竞赛、隔离网或离线环境使用 | [下载最新已发布的离线包](https://github.com/DyNooob/ForensicsPP/releases/latest) · [离线指南](docs/OFFLINE.md) |
 | 了解工具输入与结果边界 | [工具手册](docs/TOOLS.md) |
 | 从源码开发或添加分析器 | [开发指南](docs/DEVELOPMENT.md) · [架构说明](docs/ARCHITECTURE.md) |
-| 了解测试覆盖 | [验证体系](docs/VALIDATION.md) · [1.0 体检记录](docs/releases/v1.0.2-audit.md) |
+| 了解测试覆盖 | [验证体系](docs/VALIDATION.md) · [v1.0.3 验收记录](docs/releases/v1.0.3-audit.md) |
 | 提交问题或报告漏洞 | [GitHub Issues](https://github.com/DyNooob/ForensicsPP/issues) · [安全政策](SECURITY.md) |
 
 ## 主要能力
@@ -38,7 +38,7 @@ Forensics++ 将 **36 个工作台** 集中在一个静态 Web 应用中，覆盖
 
 ## 使用完整离线包
 
-1. 从 [GitHub Release](https://github.com/DyNooob/ForensicsPP/releases/tag/v1.0.2) 下载 `ForensicsPP-v1.0.2-offline-static.zip` 和 `SHA256SUMS-v1.0.2.txt`。
+1. 从 [最新已发布的 GitHub Release](https://github.com/DyNooob/ForensicsPP/releases/latest) 下载离线 ZIP 和同一版本的 SHA-256 校验文件。
 2. 校验 SHA-256，完整解压整个文件夹。
 3. 使用当前版本的 Chrome 或 Edge，双击解压目录里的 `index.html` 即可使用，地址栏为 `file://`。
 

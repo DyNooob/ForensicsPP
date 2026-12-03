@@ -25,13 +25,13 @@ import { ArrowLeftOutlined, DownloadOutlined, FolderOpenOutlined, RightOutlined 
 import { AButton, ALinearProgress, ATextField, ToolPanelHeader } from "../components/ui";
 import { subscribeToolHandoff, takeToolHandoff } from "../core/toolHandoff";
 import type { PlistWorkerRequest } from "../features/plist/plist.worker";
-import { plistChildren, plistJson, plistPreview, plistType, type PlistValue } from "../features/plist/analyzer";
+import { isBinaryPlist, parsePlist, plistChildren, plistJson, plistPreview, plistType, type PlistEntry, type PlistValue } from "../features/plist/analyzer";
 import { buildPlistEnvelope } from "../features/plist/envelope";
 import { copy } from "../i18n";
 import { downloadBlob, downloadTextFile, formatBytes } from "../utils/files";
 import { useToolWorkspace } from "../utils/useToolWorkspace";
 import { runWorkerTask } from "../utils/workerTask";
-import { publishAnalysisResult } from "../features/analysis/resultStore";
+import { clearAnalysisResult, publishAnalysisResult } from "../features/analysis/resultStore";
 
 const LIMIT = 64 * 1024 * 1024;
 const MAX_PERSISTED_PLIST_BYTES = 8 * 1024 * 1024;
@@ -78,8 +78,15 @@ export function PlistTool({ t, active = true }: { t: (typeof copy)["zh"]; active
     abortRef.current = null;
     setLoading(false);
   }, [active]);
+  const [page, setPage] = React.useState(0);
   const current = stack[stack.length - 1] ?? null;
+  const pageSize = 100;
+  React.useEffect(() => setPage(0), [current, query]);
   const children = React.useMemo(() => current ? plistChildren(current.value, current.path).filter((entry) => !query.trim() || `${entry.key} ${entry.preview} ${entry.type}`.toLowerCase().includes(query.trim().toLowerCase())) : [], [current, query]);
+
+  const pageCount = Math.max(1, Math.ceil(children.length / pageSize));
+  const currentPage = Math.min(page, pageCount - 1);
+  const visibleChildren = children.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
 
   const open = async (next: File | undefined) => {
     if (!next || !active) return;
@@ -89,6 +96,7 @@ export function PlistTool({ t, active = true }: { t: (typeof copy)["zh"]; active
     setFile(next);
     setFileMeta({ name: next.name, size: next.size });
     setRoot(undefined);
+    clearAnalysisResult("plist");
     setStack([]);
     setFormat("");
     setQuery("");
@@ -105,18 +113,18 @@ export function PlistTool({ t, active = true }: { t: (typeof copy)["zh"]; active
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       const bytes = new Uint8Array(await next.arrayBuffer());
       if (!active || requestId !== requestRef.current) return;
-      const workerBytes = bytes.slice();
-      const parsed = await runWorkerTask<PlistWorkerRequest, { format: string; value: PlistValue }>({
+      // DOMParser is available in the document, while binary decoding can stay in the worker.
+      const parsed = isBinaryPlist(bytes) ? await runWorkerTask<PlistWorkerRequest, { format: string; value: PlistValue }>({
         createWorker: () => new Worker(new URL("../features/plist/plist.worker.ts", import.meta.url), { type: "module" }),
-        request: { bytes: workerBytes.buffer },
-        transfer: [workerBytes.buffer],
+        request: { bytes: bytes.buffer },
+        transfer: [bytes.buffer],
         signal: controller.signal,
         timeoutMs: 120_000
-      });
+      }) : parsePlist(bytes);
       if (!active || requestId !== requestRef.current || controller.signal.aborted) return;
       const nextStack = [{ path: "$", value: parsed.value }];
       setFormat(parsed.format); setRoot(parsed.value); setStack(nextStack); setQuery("");
-      publishAnalysisResult("plist", buildPlistEnvelope({ format: parsed.format, value: parsed.value, name: next.name, size: next.size }));
+      publishAnalysisResult("plist", buildPlistEnvelope({ format: parsed.format, value: parsed.value, name: next.name, size: next.size }), [next]);
       if (next.size <= MAX_PERSISTED_PLIST_BYTES) workspace.save({ format: parsed.format, root: parsed.value, stack: nextStack, query: "", fileName: next.name, fileSize: next.size });
     } catch (caught) {
       if (requestId === requestRef.current && !(caught instanceof DOMException && caught.name === "AbortError")) {
@@ -142,16 +150,25 @@ export function PlistTool({ t, active = true }: { t: (typeof copy)["zh"]; active
     return subscribeToolHandoff("plist", consume);
   }, [active]);
   const clear = () => {
+    clearAnalysisResult("plist");
     requestRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
     workspace.clear(); setFile(null); setFileMeta(null); setRoot(undefined); setStack([]); setFormat(""); setQuery(""); setError(""); setStorageNotice(""); setLoading(false); if (inputRef.current) inputRef.current.value = "";
   };
   const exportData = () => { if (root !== undefined) downloadTextFile(`${file?.name || "plist"}.json`, plistJson(root), "application/json;charset=utf-8"); };
+  const exportCurrent = () => {
+    if (!current) return;
+    downloadTextFile("plist-selection.json", plistJson(current.value), "application/json;charset=utf-8");
+  };
   const downloadValue = (value: PlistValue, key: string) => {
     if (!(value instanceof Uint8Array)) return;
     const bytes = value.slice();
     downloadBlob(key || "plist-data.bin", new Blob([bytes.buffer], { type: "application/octet-stream" }));
+  };
+  const openEntry = (entry: PlistEntry) => {
+    setStack((items) => [...items, { path: entry.path, value: entry.value }]);
+    setQuery("");
   };
 
   return (
@@ -166,9 +183,34 @@ export function PlistTool({ t, active = true }: { t: (typeof copy)["zh"]; active
       {storageNotice && <div className="tool-storage-note" role="status">{storageNotice}</div>}
       </div>
       {current && <div className="tool-panel wide-panel browser-data-panel">
-        <div className="browser-toolbar"><AButton variant="text" disabled={stack.length <= 1} title={t.back} onClick={() => setStack((items) => items.slice(0, -1))}><ArrowLeftOutlined /></AButton><code className="browser-path">{current.path}</code><ATextField value={query} allowClear placeholder={t.filter_current_level} onChange={(event) => setQuery(event.currentTarget.value)} /></div>
-        {children.length ? <div className="table-scroll"><table className="data-table browser-data-table"><thead><tr><th>{t.key}</th><th>{t.componentType}</th><th>{t.httpHeaderValue}</th><th /></tr></thead><tbody>{children.map((entry) => { const navigable = entry.type === "dict" || entry.type === "array"; return <tr key={entry.path} className={navigable ? "clickable-row" : ""} onDoubleClick={() => navigable && setStack((items) => [...items, { path: entry.path, value: entry.value }])}><td>{entry.key}</td><td>{entry.type}</td><td className="browser-value-cell">{entry.preview}</td><td>{navigable ? <AButton variant="text" title={t.open} onClick={() => setStack((items) => [...items, { path: entry.path, value: entry.value }])}><RightOutlined /></AButton> : entry.type === "data" ? <AButton variant="text" title={t.download_data} onClick={() => downloadValue(entry.value, entry.key)}><DownloadOutlined /></AButton> : null}</td></tr>; })}</tbody></table></div> : <div className="empty-state">{t.no_matching_entries}</div>}
-        {!children.length && !["dict", "array"].includes(plistType(current.value)) && <pre className="result-box">{plistPreview(current.value)}</pre>}
+        <div className="browser-toolbar">
+          <AButton variant="text" disabled={stack.length <= 1} aria-label={t.back} onClick={() => {
+            setStack((items) => items.slice(0, -1));
+            setQuery("");
+          }}><ArrowLeftOutlined /></AButton>
+          <code className="browser-path">{current.path}</code>
+          {stack.length > 1 && <AButton variant="outlined" onClick={exportCurrent}>{t.plistExportSelected}</AButton>}
+          <ATextField value={query} allowClear aria-label={t.filter_current_level} placeholder={t.filter_current_level} onChange={(event) => setQuery(event.currentTarget.value)} />
+        </div>
+        {children.length > 0 && <div className="table-scroll"><table className="data-table browser-data-table">
+          <thead><tr><th>{t.key}</th><th>{t.componentType}</th><th>{t.httpHeaderValue}</th></tr></thead>
+          <tbody>{visibleChildren.map((entry) => <tr key={entry.path}>
+            <td>{entry.type === "dict" || entry.type === "array"
+              ? <AButton variant="text" className="plist-entry-action" icon={<RightOutlined />} onClick={() => openEntry(entry)}>{entry.key}</AButton>
+              : entry.key}</td>
+            <td>{entry.type}</td>
+            <td className="browser-value-cell">{entry.preview}{entry.type === "data" && <AButton variant="text"
+              aria-label={`${t.download_data} · ${entry.key}`} icon={<DownloadOutlined />} onClick={() => downloadValue(entry.value, entry.key)} />}</td>
+          </tr>)}</tbody>
+        </table></div>}
+        {pageCount > 1 && <div className="button-row compact-buttons">
+          <AButton disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>{t.previous}</AButton>
+          <span>{currentPage + 1} / {pageCount}</span>
+          <AButton disabled={currentPage + 1 >= pageCount} onClick={() => setPage(currentPage + 1)}>{t.next}</AButton>
+        </div>}
+        {!children.length && (["dict", "array"].includes(plistType(current.value))
+          ? <div className="empty-state">{t.no_matching_entries}</div>
+          : <pre className="result-box">{plistPreview(current.value)}</pre>)}
       </div>}
     </div>
   );

@@ -20,7 +20,7 @@
  */
 
 import React from "react";
-import { MenuFoldOutlined, MenuUnfoldOutlined, CodeOutlined, SettingOutlined } from "@ant-design/icons";
+import { MenuFoldOutlined, MenuUnfoldOutlined, SearchOutlined, SettingOutlined } from "@ant-design/icons";
 import { AButton, AList, AListItem, AListSubheader, ATextField } from "./ui";
 import type { ToolCategory, ToolDefinition } from "../config/app";
 import type { Translation } from "../i18n";
@@ -42,7 +42,7 @@ type SidebarProps = {
   groupedTools: ToolGroup[];
   activeTool: string;
   onSelectTool: (id: ToolDefinition["id"]) => void;
-  onOpenCommandPalette: () => void;
+  onOpenCommandPalette: (trigger: HTMLElement) => void;
   onOpenSettings: () => void;
   toolTitle: (tool: ToolDefinition) => string;
 };
@@ -106,6 +106,7 @@ export function Sidebar({
                   <AListItem
                     className={tool.id === activeTool ? "active favorite-tool-item" : "favorite-tool-item"}
                     key={`favorite-${tool.id}`}
+                    data-tool-nav-id={tool.id}
                     rounded
                     active={tool.id === activeTool}
                     description={domainLabel(tool, t)}
@@ -126,6 +127,7 @@ export function Sidebar({
                   <AListItem
                     className={tool.id === activeTool ? "active" : ""}
                     key={tool.id}
+                    data-tool-nav-id={tool.id}
                     rounded
                     active={tool.id === activeTool}
                     title={`${t[tool.name]} - ${t[tool.desc]}`}
@@ -137,14 +139,14 @@ export function Sidebar({
                 ))}
               </AList>
             ))}
-            {!groupedTools.length && <div className="nav-empty">{t.noToolMatches}</div>}
+            {!groupedTools.length && !favoriteNavTools.length && <div className="nav-empty">{t.noToolMatches}</div>}
           </nav>
         </>
       )}
       <div className="sidebar-footer">
-        <AButton variant="outlined" aria-label={t.openCommandPalette} title={t.openCommandPalette} onClick={onOpenCommandPalette}>
-          <CodeOutlined className="sidebar-action-icon" aria-hidden="true" />
-          <strong>{t.openCommandPalette}</strong>
+        <AButton variant="outlined" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K" onClick={(event) => onOpenCommandPalette(event.currentTarget)}>
+          <SearchOutlined className="sidebar-action-icon" aria-hidden="true" />
+          <strong>{t.findTools}</strong>
         </AButton>
         <AButton variant="outlined" aria-label={t.settings} onClick={onOpenSettings}>
           <SettingOutlined className="sidebar-action-icon" aria-hidden="true" />

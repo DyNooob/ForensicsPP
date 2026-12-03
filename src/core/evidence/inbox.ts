@@ -20,7 +20,11 @@
  */
 
 import type { ToolId } from "../../config/app";
-import { fingerprintEvidenceFiles } from "../../features/reporter/evidence";
+import { fingerprintEvidenceFile } from "../../features/reporter/evidence";
+import { filesForSqliteGroup, groupSqliteInputFiles, type SqliteInputGroup } from "../../features/sqlite/inputFiles";
+import { dispatchToolHandoff, type ToolHandoff } from "../toolHandoff";
+import { analyzerForFile } from "../analyzerRouting";
+import { evidenceIdForFile } from "./identity";
 
 /**
  * A single piece of evidence acquired this session, tracked centrally so the
@@ -28,10 +32,8 @@ import { fingerprintEvidenceFiles } from "../../features/reporter/evidence";
  * of 38 isolated file inputs.
  *
  * The `file` reference is kept in memory only (never serialized) so it can be
- * re-dispatched to another tool via handoff. The `key` is a metadata-only
- * stable id (NOT a content hash) so the same logical file re-loaded by
- * different tools groups under one card — matching the existing
- * `evidenceFileKey` semantics used by the reporter.
+ * re-dispatched to another tool via handoff. The key follows that acquisition
+ * when the same File object is passed between tools.
  */
 export type EvidenceInboxItem = {
   key: string;
@@ -40,87 +42,85 @@ export type EvidenceInboxItem = {
   size: number;
   type: string;
   sha256?: string;
+  hashing: boolean;
   acquiredAt: number;
   usedByTools: ToolId[];
   source: "upload" | "drop" | "paste";
   file: File;
 };
 
-/** Stable, hash-independent key for an inbox entry (mirrors `evidenceFileKey`). */
-function inboxKey(file: { name: string; size: number; lastModified?: number | string }): string {
-  return `${file.name}:${file.size}:${file.lastModified ?? ""}`;
-}
-
-let seq = 0;
-function nextId(): string {
-  seq += 1;
-  return `evid-inbox-${Date.now().toString(36)}-${seq.toString(36)}`;
-}
-
 const items = new Map<string, EvidenceInboxItem>();
 const listeners = new Set<() => void>();
 let cachedSnapshot: EvidenceInboxItem[] = [];
-
-function recompute() {
-  cachedSnapshot = Array.from(items.values()).sort((a, b) => b.acquiredAt - a.acquiredAt);
-}
+let fingerprintController = new AbortController();
+let sqliteGroups = new WeakMap<File, SqliteInputGroup>();
 
 function notify() {
-  recompute();
+  cachedSnapshot = Array.from(items.values()).reverse();
   listeners.forEach((listener) => listener());
 }
 
 /**
- * Record every file a user loads into any tool this session. Files are
- * deduplicated by metadata key; re-loading the same file merges its
- * `usedByTools` rather than creating a duplicate card. SHA-256 is computed
- * asynchronously (fire-and-forget) so the card can show a fingerprint without
- * blocking the load.
+ * Record each acquisition immediately and fingerprint its own File in the
+ * background. A handoff of the same object extends the existing tool trail.
  */
 export function captureEvidence(files: FileList | File[], source: "upload" | "drop" | "paste", toolId: ToolId) {
-  const list = Array.from(files).filter((file) => typeof file.size === "number" && file.size >= 0);
-  if (!list.length) return;
-  for (const file of list) {
-    const key = inboxKey(file);
+  const acquired: EvidenceInboxItem[] = [];
+  let changed = false;
+  const batch = Array.from(files);
+  if (batch.length > 1) {
+    for (const file of batch) sqliteGroups.delete(file);
+    for (const [file, group] of groupSqliteInputFiles(batch)) sqliteGroups.set(file, group);
+  }
+  for (const file of batch) {
+    const key = evidenceIdForFile(file);
     const existing = items.get(key);
     if (existing) {
-      existing.file = file;
-      if (!existing.usedByTools.includes(toolId)) existing.usedByTools.push(toolId);
+      if (addUsedTool(existing, toolId)) changed = true;
       continue;
     }
-    items.set(key, {
+    const item: EvidenceInboxItem = {
       key,
-      id: nextId(),
-      name: file.name,
+      id: key,
+      name: file.webkitRelativePath || file.name,
       size: file.size,
       type: file.type || "application/octet-stream",
+      hashing: true,
       acquiredAt: Date.now(),
       usedByTools: [toolId],
       source,
       file
-    });
+    };
+    items.set(key, item);
+    acquired.push(item);
+    changed = true;
   }
-  notify();
-  void fingerprintAndUpdate(list);
+  const { signal } = fingerprintController;
+  if (changed) notify();
+  if (acquired.length) void fingerprintAndUpdate(acquired, signal);
 }
 
-async function fingerprintAndUpdate(files: File[]) {
-  try {
-    const records = await fingerprintEvidenceFiles(files);
-    let changed = false;
-    records.forEach((record, index) => {
-      const file = files[index];
-      if (!file) return;
-      const item = items.get(inboxKey(file));
-      if (item && record.sha256 && item.sha256 !== record.sha256) {
-        item.sha256 = record.sha256;
-        changed = true;
-      }
-    });
-    if (changed) notify();
-  } catch {
-    // Fingerprinting is best-effort; the card still works without a hash.
+async function fingerprintAndUpdate(acquired: EvidenceInboxItem[], signal: AbortSignal) {
+  for (const { key, file } of acquired) {
+    let sha256: string | undefined;
+    try {
+      ({ sha256 } = await fingerprintEvidenceFile(file, { signal }));
+    } catch {
+      if (signal.aborted) return;
+    }
+    if (signal.aborted) return;
+    const item = items.get(key);
+    if (item) {
+      items.set(key, { ...item, hashing: false, ...(sha256 ? { sha256 } : {}) });
+      notify();
+    }
   }
+}
+
+function addUsedTool(item: EvidenceInboxItem, toolId: ToolId) {
+  if (item.usedByTools.includes(toolId)) return false;
+  items.set(item.key, { ...item, usedByTools: [...item.usedByTools, toolId] });
+  return true;
 }
 
 export function getEvidenceInboxSnapshot(): EvidenceInboxItem[] {
@@ -136,6 +136,9 @@ export function subscribeEvidenceInbox(listener: () => void): () => void {
 
 export function clearEvidenceInbox() {
   if (!items.size) return;
+  fingerprintController.abort();
+  fingerprintController = new AbortController();
+  sqliteGroups = new WeakMap();
   items.clear();
   notify();
 }
@@ -148,8 +151,23 @@ export function clearEvidenceInbox() {
  */
 export function noteEvidenceUsed(key: string, toolId: ToolId) {
   const item = items.get(key);
-  if (!item) return;
-  if (item.usedByTools.includes(toolId)) return;
-  item.usedByTools.push(toolId);
-  notify();
+  if (item && addUsedTool(item, toolId)) notify();
+}
+
+export function handoffCapturedEvidence(file: File, sourceTool: ToolHandoff["sourceTool"], targetTool: ToolId) {
+  const group = targetTool === "sqlite" ? sqliteGroups.get(file) : undefined;
+  const [primary, ...companionFiles] = group ? filesForSqliteGroup(group) : [file];
+  for (const input of [primary, ...companionFiles]) noteEvidenceUsed(evidenceIdForFile(input), targetTool);
+  dispatchToolHandoff({
+    sourceTool, targetTool, file: primary, label: primary.webkitRelativePath || primary.name,
+    ...(companionFiles.length ? { companionFiles } : {})
+  });
+}
+
+export async function analyzerForCapturedFile(file: File) {
+  const result = await analyzerForFile(file);
+  if (result.target === "browserartifacts" && result.fromContent && sqliteGroups.get(file)?.wal) {
+    return { ...result, target: "sqlite" as const };
+  }
+  return result;
 }

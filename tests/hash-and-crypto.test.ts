@@ -19,11 +19,17 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { atbash, caesar, morseDecode, morseEncode, railFence, railFenceDecode, vigenere } from "../src/features/crypto/algorithms";
-import { annotateBatchHashMatches, parseExpectedHashSet } from "../src/features/hash/matching";
+import { annotateBatchHashMatches, formatSha256Manifest, matchesTextHash, parseExpectedHashSet } from "../src/features/hash/matching";
+import { restoreHashWorkspace } from "../src/features/hash/workspace";
 import { extractJwtTokens, MAX_JWT_TOKEN_CHARS } from "../src/features/jwt/analyzer";
-import { detectHashType, formatHashCase, hashBytes, hashSelectedFile, normalizeHashAlgorithms, SM3_FILE_SIZE_LIMIT } from "../src/utils/hash";
+import { verifyPasswordCandidates } from "../src/features/password/analyzer";
+import { detectHashType, formatHashCase, hashBytes, hashSelectedBytes, hashSelectedFile, normalizeHashAlgorithms, SM3_FILE_SIZE_LIMIT } from "../src/utils/hash";
+
+const SHA3_ABC = "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0";
+const KECCAK_ABC = "18587dc2ea106b9a1563e32b3312421ca164c7f1f07bc922a9c83d77cea3a1e5d0c69910739025372dc14ac9642629379540c17e2a65b19d77aa511a9d00bb96";
 
 describe("standard digest vectors", () => {
   const input = new TextEncoder().encode("abc");
@@ -38,6 +44,40 @@ describe("standard digest vectors", () => {
 
   it("matches the SM3 abc vector", () => {
     expect(hashes.sm3).toBe("66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0");
+  });
+
+  it("matches the FIPS SHA3-512 vector and exposes the legacy Keccak digest separately", async () => {
+    expect(hashes.sha3).toBe(SHA3_ABC);
+    expect(await hashSelectedBytes(input, ["sha3", "keccak512"])).toEqual({ sha3: SHA3_ABC, keccak512: KECCAK_ABC });
+    expect(await hashSelectedFile(new Blob([input]), ["sha3", "keccak512"])).toEqual({ sha3: SHA3_ABC, keccak512: KECCAK_ABC });
+  });
+
+  it.each([0, 71, 72, 73, 65535, 65536, 65537])("matches SHA3-512 reference padding for %d bytes", async (length) => {
+    const bytes = Uint8Array.from({ length }, (_, index) => (index * 53 + 7) & 0xff);
+    const reference = createHash("sha3-512").update(bytes).digest("hex");
+    expect((await hashSelectedFile(new Blob([bytes]), ["sha3"], { chunkSize: 65536 })).sha3).toBe(reference);
+  });
+
+  it("keeps legacy SHA-3 workspace outputs under Keccak-512 and leaves marked outputs under SHA3-512", () => {
+    const stored = {
+      mode: "file" as const,
+      batchRows: [{ name: "abc.txt", size: 3, sha3: KECCAK_ABC, sha256: hashes.sha256 }],
+      textHashes: { sha3: KECCAK_ABC },
+      resultAlgorithms: ["sha3", "sha256"],
+    };
+    const restored = restoreHashWorkspace(stored);
+    expect(restored.resultAlgorithms).toEqual(["keccak512", "sha256"]);
+    expect(restored.batchRows[0]).toEqual({ name: "abc.txt", size: 3, keccak512: KECCAK_ABC, sha256: hashes.sha256 });
+    expect(restored.textHashes).toEqual({ keccak512: KECCAK_ABC });
+    expect(restored.sha3Standard).toBe("fips202");
+    expect(stored.batchRows[0].sha3).toBe(KECCAK_ABC);
+    const modern = { ...stored, textHashes: { sha3: SHA3_ABC }, sha3Standard: "fips202" as const };
+    expect(restoreHashWorkspace(modern)).toBe(modern);
+  });
+
+  it("labels verified sample strings with the actual SHA3-512 or Keccak-512 algorithm", async () => {
+    expect((await verifyPasswordCandidates(SHA3_ABC, ["abc"]))[0]).toMatchObject({ hashType: "SHA3-512", matched: true });
+    expect((await verifyPasswordCandidates(KECCAK_ABC, ["abc"]))[0]).toMatchObject({ hashType: "Keccak-512", matched: true });
   });
 
   it("formats and detects common hash representations", () => {
@@ -77,6 +117,50 @@ describe("checksum manifest matching", () => {
 
     expect(rows.every((row) => row.matched)).toBe(true);
   });
+
+  it("uses the selected directory and exact case for named targets", () => {
+    const digest = "a".repeat(64);
+    const rows = annotateBatchHashMatches([
+      { name: "bundle/source-a/same.bin", relativePath: "source-a/same.bin", size: 20, sha256: digest },
+      { name: "bundle/source-b/same.bin", relativePath: "source-b/same.bin", size: 20, sha256: digest },
+      { name: "bundle/source-a/Same.bin", relativePath: "source-a/Same.bin", size: 20, sha256: digest },
+    ], `\uFEFF${digest}  ./source-a/same.bin\r\n`);
+    expect(rows.map((row) => row.matched)).toEqual([true, false, false]);
+  });
+
+  it("marks a bare filename with several possible sources as ambiguous", () => {
+    const digest = "b".repeat(64);
+    const rows = annotateBatchHashMatches([
+      { name: "left/same.bin", size: 20, sha256: digest },
+      { name: "right/same.bin", size: 20, sha256: digest },
+    ], `${digest}  same.bin`);
+    expect(rows.map((row) => [row.matched, row.ambiguousExpectedPath])).toEqual([[false, true], [false, true]]);
+    expect(annotateBatchHashMatches(rows.slice(0, 1), `${digest}  same.bin`)[0].matched).toBe(true);
+  });
+
+  it("checks the named algorithm for BSD and plain labeled digests", () => {
+    const row = { name: "folder/notes (copy).txt", size: 3, sha3: SHA3_ABC, keccak512: KECCAK_ABC };
+    const standard = parseExpectedHashSet(`SHA3-512 (${row.name}) = ${SHA3_ABC}`);
+    expect(standard).toMatchObject([{ fileName: row.name, algorithm: "sha3" }]);
+    expect(annotateBatchHashMatches([row], standard)[0].matchedAlgorithms).toEqual(["sha3"]);
+    expect(annotateBatchHashMatches([row], `SHA3-512 (${row.name}) = ${KECCAK_ABC}`)[0].matched).toBe(false);
+    expect(annotateBatchHashMatches([row], `Keccak-512: ${KECCAK_ABC}`)[0].matchedAlgorithms).toEqual(["keccak512"]);
+    expect(matchesTextHash(row, standard)).toBe(false);
+    expect(matchesTextHash(row, parseExpectedHashSet(`SHA3-512: ${SHA3_ABC}`))).toBe(true);
+  });
+
+  it("round-trips literal backslashes, whitespace and newlines in GNU exports", () => {
+    const digest = "d".repeat(64);
+    const original = [
+      { name: "literal\\part.bin", size: 20, sha256: digest },
+      { name: "  spaced.bin ", size: 20, sha256: digest },
+      { name: "line\nbreak.bin", size: 20, sha256: digest },
+    ];
+    const exported = formatSha256Manifest(original, "upper");
+    expect(parseExpectedHashSet(exported).map((target) => target.fileName)).toEqual(original.map((row) => row.name));
+    const rows = annotateBatchHashMatches([...original, { name: "literal/part.bin", size: 20, sha256: digest }], exported);
+    expect(rows.map((row) => row.matched)).toEqual([true, true, true, false]);
+  });
 });
 
 describe("streamed file hashing", () => {
@@ -102,6 +186,14 @@ describe("streamed file hashing", () => {
       }
     });
     await expect(hashing).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("computes the same digest when given an invalid chunk size", async () => {
+    const source = new Blob(["evidence hash fixture"]);
+    const expected = await hashSelectedFile(source, ["sha256"]);
+    for (const chunkSize of [NaN, Infinity, 1.5, -1]) {
+      await expect(hashSelectedFile(source, ["sha256"], { chunkSize })).resolves.toEqual(expected);
+    }
   });
 
   it("rejects oversized SM3 files before reading them", async () => {

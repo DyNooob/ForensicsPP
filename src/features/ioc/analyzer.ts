@@ -71,7 +71,15 @@ export function extractIocs(text: string) {
 
 export function normalizeIoc(type: string, value: string) {
   const trimmed = refangIocText(value).replace(/[),.;\]}]+$/g, "");
-  if (["Domain", "Email", "URL", "Hash", "CVE", "CIDR", "MAC", "Registry", "Windows Path", "MITRE ATT&CK", "BTC / ETH"].includes(type)) return trimmed.toLowerCase();
+  if (type === "URL") {
+    // Domain names are case independent. Path, query and user information may carry case-sensitive values.
+    return trimmed.replace(/^(https?:\/\/)([^/?#]+)/i, (_matched, scheme: string, authority: string) => {
+      const at = authority.lastIndexOf("@") + 1;
+      return scheme.toLowerCase() + authority.slice(0, at) + authority.slice(at).toLowerCase();
+    });
+  }
+  if (type === "BTC / ETH") return /^(?:bc1|0x)/i.test(trimmed) ? trimmed.toLowerCase() : trimmed;
+  if (["Domain", "Email", "Hash", "CVE", "CIDR", "MAC", "Registry", "Windows Path", "MITRE ATT&CK"].includes(type)) return trimmed.toLowerCase();
   return trimmed;
 }
 

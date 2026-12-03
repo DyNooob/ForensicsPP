@@ -22,7 +22,7 @@
 // P1 regression check: empty-state tools must fill the viewport-height body and
 // vertically center their (short) empty card instead of leaving half-screen whitespace.
 import { spawn } from "node:child_process";
-import { writeFile, mkdir } from "node:fs/promises";
+import { writeFile, mkdir, readFile } from "node:fs/promises";
 import { appendFileSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -35,7 +35,9 @@ function log(...a) { appendFileSync(DEBUG, a.map((x) => (typeof x === "string" ?
 const baseUrl = process.env.AUDIT_URL || "http://localhost:4173";
 const chromePath = process.env.CHROME_PATH || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const port = Number(process.env.CDP_PORT || 9246);
-const legalVersion = "2026-07-13-v2";
+const appConfig = await readFile(new URL("../src/config/app.ts", import.meta.url), "utf8");
+const legalVersion = /export const legalVersion = "([^"]+)"/.exec(appConfig)?.[1];
+if (!legalVersion) throw new Error("Missing legal version");
 const legacyEvidenceCleanupVersion = "2026-07-13-v1";
 const screenshotDir = process.env.AUDIT_SCREENSHOT_DIR || "empty-shots-screenshots";
 const saveScreenshots = process.env.AUDIT_SCREENSHOTS !== "0";

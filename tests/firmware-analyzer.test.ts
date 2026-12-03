@@ -19,9 +19,11 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
+import { strFromU8, strToU8, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import { MemoryEvidenceReader, type EvidenceReadOptions, type EvidenceReader } from "../src/core/evidence/reader";
-import { analyzeFirmware, buildFirmwareManifest } from "../src/features/firmware/analyzer";
+import { analyzeFirmware, buildFirmwareManifest, materializeFirmwareObject, previewFirmwareObject } from "../src/features/firmware/analyzer";
+import { zipWithRepeatedNames } from "./fixtures/repeatedZipEntries";
 
 
 class CountingReader implements EvidenceReader {
@@ -50,7 +52,88 @@ function setU32Be(bytes: Uint8Array, offset: number, value: number) {
   new DataView(bytes.buffer).setUint32(offset, value, false);
 }
 
+function largeZip() {
+  return zipSync({ "padding.bin": new Uint8Array(420 * 1024), "report.txt": strToU8("directory at the end") }, { level: 0 });
+}
+
 describe("firmware analyzer", () => {
+  it("resolves a ZIP larger than the header probe and expands it once", async () => {
+    const zip = largeZip();
+    const reader = new CountingReader(zip);
+    const session = await analyzeFirmware(reader, "whole.zip", { chunkSize: 256 * 1024, maxHashedObjects: 0 });
+    const archives = session.analysis.objects.filter(row => row.label === "ZIP" && row.origin === "signature");
+    expect(archives).toHaveLength(1);
+    expect(archives[0]).toMatchObject({ offset: 0, size: zip.length, endOffset: zip.length, extent: "exact" });
+    const report = session.analysis.objects.find(row => row.virtualPath.endsWith("!/report.txt"));
+    expect(report?.parentId).toBe(archives[0].id);
+    expect(strFromU8((await materializeFirmwareObject(reader, session, report!))!)).toBe("directory at the end");
+    expect(reader.readBytes).toBeLessThan(zip.length * 2 + 1024);
+  });
+
+  it("recovers separate embedded ZIPs and an end record split across chunks", async () => {
+    const first = largeZip();
+    const second = zipSync({ "later.txt": strToU8("later archive") });
+    const chunk = 256 * 1024;
+    const firstOffset = chunk * 2 - (first.length - 22) - 7;
+    const secondOffset = firstOffset + first.length + 49;
+    const source = new Uint8Array(secondOffset + second.length + 120);
+    source.set(first, firstOffset);
+    source.set(second, secondOffset);
+    const reader = new MemoryEvidenceReader(source);
+    const session = await analyzeFirmware(reader, "embedded.bin", { chunkSize: chunk });
+    const archives = session.analysis.objects.filter(row => row.label === "ZIP" && row.origin === "signature");
+    expect(archives.map(row => [row.offset, row.size, row.endOffset, row.extent])).toEqual([
+      [firstOffset, first.length, firstOffset + first.length, "exact"],
+      [secondOffset, second.length, secondOffset + second.length, "exact"]
+    ]);
+    expect(session.analysis.objects.filter(row => row.origin === "archive-entry").map(row => row.parentId))
+      .toEqual([archives[0].id, archives[0].id, archives[1].id]);
+  });
+
+  it("keeps a local header lead for a truncated ZIP without treating member headers as archives", async () => {
+    const zip = largeZip();
+    const session = await analyzeFirmware(new MemoryEvidenceReader(zip.subarray(0, zip.length - 22)), "truncated.zip");
+    const zipObjects = session.analysis.objects.filter(row => row.label.startsWith("ZIP"));
+    expect(zipObjects).toHaveLength(1);
+    expect(zipObjects[0]).toMatchObject({ label: "ZIP header", offset: 0, extent: "unknown", analyzer: "binary" });
+    expect(session.analysis.objects.some(row => row.origin === "archive-entry")).toBe(false);
+  });
+
+  it("does not exhaust the object limit with ZIP member headers", async () => {
+    const zip = zipSync(Object.fromEntries(Array.from({ length: 32 }, (_, index) => [`file-${index}.txt`, strToU8(String(index))])));
+    const session = await analyzeFirmware(new MemoryEvidenceReader(zip), "many-entries.zip", { maxObjects: 4 });
+    const archives = session.analysis.objects.filter(row => row.label === "ZIP" && row.origin === "signature");
+    expect(archives).toHaveLength(1);
+    expect(session.analysis.objects.filter(row => row.origin === "archive-entry")).toHaveLength(3);
+    expect(session.analysis.truncated).toBe(true);
+  });
+
+  it("retains a standalone empty ZIP without treating its signature inside comments as another archive", async () => {
+    const emptyZip = zipSync({});
+    const zip = zipSync({ "readme.txt": strToU8("notes") });
+    const withComment = new Uint8Array(zip.length + emptyZip.length);
+    withComment.set(zip);
+    withComment.set(emptyZip, zip.length);
+    new DataView(withComment.buffer).setUint16(zip.length - 2, emptyZip.length, true);
+    const { analysis } = await analyzeFirmware(new MemoryEvidenceReader(withComment), "comments.zip");
+    expect(analysis.objects.filter(row => row.label === "ZIP" && row.origin === "signature")).toEqual([
+      expect.objectContaining({ size: withComment.length, offset: 0, extent: "exact" })
+    ]);
+    const empty = await analyzeFirmware(new MemoryEvidenceReader(emptyZip), "empty.zip");
+    expect(empty.analysis.objects).toEqual([expect.objectContaining({ label: "ZIP", size: emptyZip.length, extent: "exact" })]);
+  });
+
+  it("identifies a renamed ZIP-based document from its distant directory", async () => {
+    const zip = zipSync({
+      "media.bin": new Uint8Array(420 * 1024),
+      "[Content_Types].xml": strToU8("types"),
+      "word/document.xml": strToU8("document"),
+    }, { level: 0 });
+    const { analysis } = await analyzeFirmware(new MemoryEvidenceReader(zip), "report.apk");
+    expect(analysis.objects[0]).toMatchObject({ analyzer: "documentforensics", label: "ZIP", extent: "exact" });
+    expect(analysis.objects[0].sha256).toBe(analysis.sha256);
+  });
+
   it("streams signatures across chunk boundaries and resolves structural extents", async () => {
     const bytes = new Uint8Array(800 * 1024);
     const ubootOffset = 32 * 1024;
@@ -91,5 +174,31 @@ describe("firmware analyzer", () => {
     });
     expect(analysis.objects.filter((item) => item.label === "U-Boot uImage")).toHaveLength(12);
     expect(reader.readBytes).toBeLessThan(bytes.length * 1.5);
+  });
+
+  it("retains repeated ZIP records as separate materializable firmware objects", async () => {
+    const reader = new MemoryEvidenceReader(zipWithRepeatedNames());
+    const session = await analyzeFirmware(reader, "duplicate.zip");
+    const entries = session.analysis.objects.filter(item => item.origin === "archive-entry");
+    expect(entries).toHaveLength(2);
+    expect(new Set(entries.map(entry => entry.sha256)).size).toBe(2);
+    expect(new Set(entries.map(entry => entry.virtualPath)).size).toBe(2);
+    const contents = await Promise.all(entries.map(entry => materializeFirmwareObject(reader, session, entry)));
+    expect(contents.map(content => new TextDecoder().decode(content!))).toEqual(["entry one", "entry two"]);
+    const manifestEntries = buildFirmwareManifest(session.analysis).objects.filter(entry => entry.origin === "archive-entry");
+    expect(manifestEntries.map(entry => entry.entryNumber)).toEqual([1, 2]);
+    expect(manifestEntries.every(entry => !("offset" in entry) && "containerOffset" in entry)).toBe(true);
+  });
+
+  it("previews the selected occurrence and never substitutes source bytes for an unretained entry", async () => {
+    const reader = new CountingReader(zipWithRepeatedNames());
+    const session = await analyzeFirmware(reader, "sample.zip");
+    const [first, second] = session.analysis.objects.filter(item => item.origin === "archive-entry");
+    expect(new TextDecoder().decode((await previewFirmwareObject(reader, session, first, 20))!)).toBe("entry one");
+    expect(new TextDecoder().decode((await previewFirmwareObject(reader, session, second, 20))!)).toBe("entry two");
+    session.retained.delete(first.id);
+    const reads = reader.readCalls;
+    expect(await previewFirmwareObject(reader, session, first, 20)).toBeNull();
+    expect(reader.readCalls).toBe(reads);
   });
 });

@@ -134,9 +134,15 @@ function xmlNodeValue(node: Element): PlistValue {
   }
 }
 
+export function isBinaryPlist(bytes: Uint8Array) {
+  return new TextDecoder("ascii").decode(bytes.subarray(0, 8)) === "bplist00";
+}
+
 export function parsePlist(bytes: Uint8Array): { format: "binary" | "xml"; value: PlistValue } {
-  if (new TextDecoder("ascii").decode(bytes.subarray(0, 8)) === "bplist00") return { format: "binary", value: parseBinaryPlist(bytes) };
-  const text = new TextDecoder().decode(bytes);
+  if (isBinaryPlist(bytes)) return { format: "binary", value: parseBinaryPlist(bytes) };
+  const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
+    : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : "utf-8";
+  const text = new TextDecoder(encoding).decode(bytes);
   const document = new DOMParser().parseFromString(text, "application/xml");
   const error = document.querySelector("parsererror");
   const root = document.querySelector("plist")?.firstElementChild;
@@ -158,14 +164,17 @@ export function plistPreview(value: PlistValue) {
   if (type === "dict") return `${Object.keys(value as Record<string, PlistValue>).length} keys`;
   if (type === "array") return `${(value as PlistValue[]).length} items`;
   if (type === "data") return `${(value as Uint8Array).byteLength} bytes`;
-  if (type === "date") return (value as Date).toISOString();
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : "--";
   return String(value ?? "null");
 }
 
 export function plistChildren(value: PlistValue, path = "$"): PlistEntry[] {
   if (Array.isArray(value)) return value.map((item, index) => ({ key: String(index), path: `${path}[${index}]`, type: plistType(item), preview: plistPreview(item), value: item }));
   if (value && typeof value === "object" && !(value instanceof Date) && !(value instanceof Uint8Array)) {
-    return Object.entries(value).map(([key, item]) => ({ key, path: `${path}.${key}`, type: plistType(item), preview: plistPreview(item), value: item }));
+    return Object.entries(value).map(([key, item]) => ({
+      key, path: /^[a-z_$][\w$]*$/i.test(key) ? `${path}.${key}` : `${path}[${JSON.stringify(key)}]`,
+      type: plistType(item), preview: plistPreview(item), value: item,
+    }));
   }
   return [];
 }

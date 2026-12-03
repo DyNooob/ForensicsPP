@@ -66,6 +66,23 @@ describe("worker task runner", () => {
 
     await expect(task).rejects.toMatchObject({ name: "AbortError" });
     expect(worker.terminate).toHaveBeenCalledOnce();
+    expect(worker.onmessage).toBeNull();
+  });
+
+  it("never posts to a worker when its factory cancels the task", async () => {
+    const worker = new MockWorker<number>();
+    const controller = new AbortController();
+    const task = runWorkerTask({
+      createWorker: () => {
+        controller.abort();
+        return worker as unknown as Worker;
+      },
+      signal: controller.signal,
+      request: null,
+    });
+    await expect(task).rejects.toMatchObject({ name: "AbortError" });
+    expect(worker.postMessage).not.toHaveBeenCalled();
+    expect(worker.terminate).toHaveBeenCalledOnce();
   });
 
   it("rejects worker errors and ignores late messages", async () => {

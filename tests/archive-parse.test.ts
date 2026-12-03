@@ -24,7 +24,8 @@ import { gzipSync, zipSync } from "fflate";
 import { parseArchive } from "../src/features/archive/archiveParse";
 import { parseTar } from "../src/features/archive/tar";
 import { parseCpio } from "../src/features/archive/cpio";
-import { extractEntry } from "../src/features/archive/archive.worker";
+import { inflateZipEntry } from "../src/features/archive/zipEntry";
+import { zipEntryPayload } from "../src/features/archive/zipDirectory";
 import { buildArchiveEnvelope } from "../src/features/archive/envelope";
 import type { ZipDirectoryEntry } from "../src/features/archive/zipDirectory";
 
@@ -42,7 +43,7 @@ function hex8(value: number): string {
 /* Minimal tar (ustar) builder                                        */
 /* ------------------------------------------------------------------ */
 
-type TarEntrySpec = { name: string; type?: string; mode?: number; mtime?: number; content?: Uint8Array };
+type TarEntrySpec = { name: string; type?: string; mode?: number; mtime?: number; prefix?: string; content?: Uint8Array };
 
 function makeTar(entries: TarEntrySpec[]): Uint8Array {
   const out: number[] = [];
@@ -67,6 +68,7 @@ function makeTar(entries: TarEntrySpec[]): Uint8Array {
     for (let index = 0; index < 6; index += 1) header[257 + index] = magic.charCodeAt(index);
     header[263] = 0x30;
     header[264] = 0x30;
+    if (entry.prefix) header.set(enc.encode(entry.prefix), 345);
 
     let sum = 0;
     for (let index = 0; index < 512; index += 1) sum += header[index];
@@ -122,7 +124,7 @@ function makeCpioNewc(entries: CpioEntrySpec[]): Uint8Array {
 /* Minimal cpio odc (070707) builder                                  */
 /* ------------------------------------------------------------------ */
 
-function makeCpioOdc(entries: CpioEntrySpec[]): Uint8Array {
+function makeCpioOdc(entries: CpioEntrySpec[], padded = false): Uint8Array {
   const out: number[] = [];
   const push = (bytes: number[]) => out.push(...bytes);
   const oct6 = (value: number) => value.toString(8).padStart(6, "0").slice(-6);
@@ -138,16 +140,16 @@ function makeCpioOdc(entries: CpioEntrySpec[]): Uint8Array {
       oct11(entry.mtime ?? 0) + oct6(nameBytes.length) + oct11(data.length);
     for (const ch of header) out.push(ch.charCodeAt(0));
     push(Array.from(nameBytes));
-    while (out.length % 2 !== 0) out.push(0);
+    if (padded && out.length % 2) out.push(0);
     push(Array.from(data));
-    while (out.length % 2 !== 0) out.push(0);
+    if (padded && out.length % 2) out.push(0);
     ino += 1;
   }
   const trailerName = enc.encode("TRAILER!!!\0");
   const trailer = "070707" + oct6(0).repeat(7) + oct11(0) + oct6(trailerName.length) + oct11(0);
   for (const ch of trailer) out.push(ch.charCodeAt(0));
   push(Array.from(trailerName));
-  while (out.length % 2 !== 0) out.push(0);
+  if (padded && out.length % 2) out.push(0);
   return new Uint8Array(out);
 }
 
@@ -160,6 +162,10 @@ describe("parseArchive format detection", () => {
     expect(result?.format).toBe("zip");
     expect(result?.entries.map((entry) => entry.name).sort()).toEqual(["dir/", "readme.txt"]);
     expect(result?.gzipped).toBe(false);
+  });
+
+  it("recognizes a valid empty ZIP and distinguishes it from unknown bytes", () => {
+    expect(parseArchive(zipSync({}))).toMatchObject({ format: "zip", entries: [], skipped: 0 });
   });
 
   it("detects TAR (ustar) and keeps store-type entries", () => {
@@ -214,6 +220,28 @@ describe("parseArchive format detection", () => {
 });
 
 describe("tar edge cases", () => {
+  it("retains ustar path prefixes and byte-counted PAX names", () => {
+    const paxRecord = (entry: string) => {
+      const body = enc.encode(` ${entry}\n`);
+      const estimate = body.length + String(body.length).length;
+      return `${body.length + String(estimate).length} ${entry}\n`;
+    };
+    const tar = makeTar([
+      { name: "report.txt", prefix: "2026/logs", content: enc.encode("first") },
+      { name: "pax", type: "x", content: enc.encode(paxRecord("path=目录/明细.txt") + paxRecord("linkpath=target.txt")) },
+      { name: "alias", type: "2" }
+    ]);
+    expect(parseTar(tar).entries.map(entry => [entry.name, entry.linkTarget])).toEqual([
+      ["2026/logs/report.txt", ""], ["目录/明细.txt", "target.txt"]
+    ]);
+  });
+
+  it("keeps complete entries and reports a short final payload", () => {
+    const tar = makeTar([{ name: "complete", content: enc.encode("good") }, { name: "cut", content: enc.encode("missing") }]);
+    const result = parseArchive(tar.subarray(0, 1538));
+    expect(result).toMatchObject({ format: "tar", skipped: 1, directoryIssue: "malformed", entries: [{ name: "complete" }] });
+  });
+
   it("honors GNU long names (type 'L')", () => {
     const longName = "deeply/nested/path/with/a/very/long/file/name/that/exceeds/one/hundred/characters/limit/of/ustar/headers.conf";
     const tar = makeTar([
@@ -237,6 +265,24 @@ describe("tar edge cases", () => {
 });
 
 describe("cpio edge cases", () => {
+  it.each([false, true])("preserves odd-length ODC paths and payloads (legacy padding: %s)", padded => {
+    const cpio = makeCpioOdc([
+      { name: "alpha", mode: 0o100644, content: enc.encode("odd") },
+      { name: "xy", mode: 0o100644, content: enc.encode("second payload") }
+    ], padded);
+    const parsed = parseCpio(cpio);
+    expect(parsed.incomplete).toBeUndefined();
+    expect(parsed.entries.map(entry => new TextDecoder().decode(cpio.subarray(entry.dataOffset, entry.dataOffset + entry.dataLength))))
+      .toEqual(["odd", "second payload"]);
+  });
+
+  it("does not list a truncated newc payload as a complete entry", () => {
+    const cpio = makeCpioNewc([{ name: "first", mode: 0o100644, content: enc.encode("first payload") }]);
+    const entry = parseCpio(cpio).entries[0];
+    const result = parseArchive(cpio.subarray(0, entry.dataOffset + 2));
+    expect(result).toMatchObject({ format: "cpio", skipped: 1, directoryIssue: "malformed", entries: [] });
+  });
+
   it("exposes dataOffset/dataLength and stops at TRAILER!!!", () => {
     const cpio = makeCpioNewc([
       { name: "a.txt", mode: 0o100644, content: enc.encode("alpha") },
@@ -251,13 +297,12 @@ describe("cpio edge cases", () => {
   });
 });
 
-describe("archive.worker extractEntry", () => {
-  it("extracts a single ZIP entry via fflate", () => {
+describe("archive entry ranges", () => {
+  it("extracts a ZIP entry using the selected directory record", () => {
     const payload = enc.encode("zip-entry-content");
     const zip = zipSync({ "a.txt": payload, "b.txt": enc.encode("other") });
-    const result = extractEntry({ bytes: zip.buffer, entryName: "a.txt", format: "zip" });
-    expect(result).not.toBeNull();
-    expect(Array.from(result as Uint8Array)).toEqual(Array.from(payload));
+    const entry = parseArchive(zip)!.entries[0];
+    expect(inflateZipEntry(zipEntryPayload(zip, entry), entry.method, entry.uncompressed, entry.zip!.crc32)).toEqual(payload);
   });
 
   it("slices a TAR entry by offset/length", () => {
@@ -265,9 +310,7 @@ describe("archive.worker extractEntry", () => {
     const tar = makeTar([{ name: "data.bin", content: payload }]);
     const parsed = parseArchive(tar);
     const entry = parsed?.entries[0] as ZipDirectoryEntry;
-    const result = extractEntry({ bytes: tar.buffer, entryName: entry.name, format: "tar", dataOffset: entry.dataOffset, dataLength: entry.dataLength });
-    expect(result).not.toBeNull();
-    expect(Array.from(result as Uint8Array)).toEqual(Array.from(payload));
+    expect(tar.slice(entry.dataOffset, entry.dataOffset! + entry.dataLength!)).toEqual(payload);
   });
 
   it("slices a cpio entry by offset/length after gzip unwrap", () => {
@@ -277,13 +320,13 @@ describe("archive.worker extractEntry", () => {
     const parsed = parseArchive(gz);
     const entry = parsed?.entries[0] as ZipDirectoryEntry;
     expect(parsed?.format).toBe("cpio");
-    const result = extractEntry({ bytes: parsed?.contentBytes.buffer as ArrayBuffer, entryName: entry.name, format: "cpio", dataOffset: entry.dataOffset, dataLength: entry.dataLength });
-    expect(Array.from(result as Uint8Array)).toEqual(Array.from(payload));
+    expect(parsed?.contentBytes.slice(entry.dataOffset, entry.dataOffset! + entry.dataLength!)).toEqual(payload);
   });
 
-  it("returns null when the entry cannot be located", () => {
+  it("rejects an entry without a local ZIP header position", () => {
     const zip = zipSync({ "only.txt": enc.encode("x") });
-    expect(extractEntry({ bytes: zip.buffer, entryName: "missing.txt", format: "zip" })).toBeNull();
+    const entry = parseArchive(zip)!.entries[0];
+    expect(() => zipEntryPayload(zip, { ...entry, zip: undefined })).toThrow(/outside/i);
   });
 });
 

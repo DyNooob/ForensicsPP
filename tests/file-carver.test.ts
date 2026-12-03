@@ -19,6 +19,7 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
+import { strToU8, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import { scanCarvableObjects } from "../src/features/file/carver";
 
@@ -33,6 +34,66 @@ describe("firmware/file carver", () => {
     bytes.set([0x1f, 0x8b, 0x08], 96);
     const hits = scanCarvableObjects(bytes, { maxHits: 16 });
     expect(hits.filter((hit) => hit.label === "Gzip").map((hit) => hit.offset)).toEqual([32, 96]);
+  });
+
+  it("resolves distinct ZIP ranges in a sliced buffer and ignores member headers", () => {
+    const zip = zipSync({ "readme.txt": strToU8("notes"), "sample.txt": strToU8("sample") }, { level: 0 });
+    const secondOffset = zip.length + 34;
+    const bytes = new Uint8Array(13 + secondOffset + zip.length + 20).subarray(13);
+    bytes.set(zip, 10);
+    bytes.set(zip, secondOffset);
+    expect(scanCarvableObjects(bytes).filter(hit => hit.label === "ZIP").map(hit => [hit.offset, hit.size, hit.extent]))
+      .toEqual([[10, zip.length, "exact"], [secondOffset, zip.length, "exact"]]);
+    expect(scanCarvableObjects(bytes, { startOffset: secondOffset }).filter(hit => hit.label === "ZIP").map(hit => hit.offset))
+      .toEqual([secondOffset]);
+  });
+
+  it("uses TIFF-relative IFD and strip offsets inside a larger source", () => {
+    const tiff = new Uint8Array(122);
+    tiff.set([0x49, 0x49, 0x2a, 0]);
+    const view = new DataView(tiff.buffer);
+    view.setUint32(4, 8, true);
+    view.setUint16(8, 2, true);
+    for (const [index, tag, value] of [[0, 273, 110], [1, 279, 12]]) {
+      const entry = 10 + index * 12;
+      view.setUint16(entry, tag, true);
+      view.setUint16(entry + 2, 4, true);
+      view.setUint32(entry + 4, 1, true);
+      view.setUint32(entry + 8, value, true);
+    }
+    const source = new Uint8Array(32 + tiff.length + 80);
+    source.set(tiff, 32);
+    const hit = scanCarvableObjects(source).find(row => row.label === "TIFF");
+    expect(hit).toMatchObject({ offset: 32, size: tiff.length, extent: "structural" });
+  });
+
+  it("includes each complete Ogg page exactly through the end-of-stream page", () => {
+    const page = (flags: number, sequence: number) => {
+      const bytes = new Uint8Array(31);
+      bytes.set(strToU8("OggS"));
+      bytes[5] = flags;
+      const view = new DataView(bytes.buffer);
+      view.setUint32(14, 73, true);
+      view.setUint32(18, sequence, true);
+      bytes[26] = 1;
+      bytes[27] = 3;
+      bytes.set(strToU8("abc"), 28);
+      return bytes;
+    };
+    const source = new Uint8Array(16 + 62 + 17);
+    source.set(page(2, 0), 16);
+    source.set(page(4, 1), 47);
+    expect(scanCarvableObjects(source).filter(row => row.label === "Ogg")).toEqual([
+      expect.objectContaining({ offset: 16, size: 62, extent: "structural" })
+    ]);
+  });
+
+  it("keeps a truncated 64-bit ELF as an unresolved signature", () => {
+    const bytes = new Uint8Array(60);
+    bytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+    expect(scanCarvableObjects(bytes)).toEqual([
+      expect.objectContaining({ label: "ELF", offset: 0, extent: "unknown", confidence: "low" })
+    ]);
   });
 
   it("uses structural parent bounds for unresolved child formats", () => {

@@ -27,6 +27,7 @@ import { writeRoute } from "../core/routeAdapter";
 export function useCacheClear(settingsOpen: boolean) {
   const [cacheClearArmed, setCacheClearArmed] = React.useState(false);
   const [cacheClearError, setCacheClearError] = React.useState(false);
+  const clearing = React.useRef(false);
 
   React.useEffect(() => {
     if (!settingsOpen) {
@@ -42,20 +43,25 @@ export function useCacheClear(settingsOpen: boolean) {
   }, [cacheClearArmed]);
 
   const clearLocalWorkspace = async () => {
+    if (clearing.current) return;
     if (!cacheClearArmed) {
+      setCacheClearError(false);
       setCacheClearArmed(true);
       return;
     }
+    clearing.current = true;
+    setCacheClearArmed(false);
+    clearHomeToolDrafts();
     try {
       await clearForensicsStorage();
-      clearHomeToolDrafts();
       writeRoute("home", { replace: true });
       window.location.reload();
     } catch {
-      setCacheClearArmed(false);
       setCacheClearError(true);
+    } finally {
+      clearing.current = false;
     }
   };
 
-  return { cacheClearArmed, cacheClearError, setCacheClearError, clearLocalWorkspace };
+  return { cacheClearArmed, cacheClearError, clearLocalWorkspace };
 }

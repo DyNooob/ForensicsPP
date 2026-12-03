@@ -45,4 +45,21 @@ describe("lookup analysis envelope", () => {
     expect(envelope.indicators.map((indicator) => indicator.type)).toEqual(["ip"]);
     expect(envelope.limitations.map((item) => item.code)).toContain("lookup.not_live_location");
   });
+
+  it("reports unconfirmed BIN hits separately from failed rules and unavailable data", () => {
+    const options = { lang: "en", kind: "auto", startedAt: "2026-09-26T00:00:00.000Z" } as const;
+    const unconfirmed: LookupResult = {
+      ...results[1], valid: null, matched: true, summary: "BIN matches the length", notes: ["Luhn failed"],
+    };
+    const unavailable = { ...results[0], valid: true, matched: null, lookupError: "lookup data pack: network" };
+    const envelope = buildLookupEnvelope([...results, unconfirmed, unavailable], options);
+    expect(envelope.summary.metrics).toEqual(expect.arrayContaining([
+      { label: "Data matches", value: "1" }, { label: "Invalid", value: "1" },
+      { label: "Unconfirmed", value: "1" }, { label: "Lookup incomplete", value: "1" },
+    ]));
+    expect(envelope.coverage.status).toBe("partial");
+    expect(envelope.findings).toEqual(expect.arrayContaining([expect.objectContaining({
+      code: "lookup.bank.unconfirmed", review: true, detail: expect.stringContaining("Luhn failed"),
+    })]));
+  });
 });

@@ -20,8 +20,10 @@
  */
 
 import { zipSync } from "fflate";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as carver from "../src/features/file/carver";
 import { scanRecursiveCarvableObjects } from "../src/features/file/recursiveCarver";
+import { zipWithRepeatedNames } from "./fixtures/repeatedZipEntries";
 
 describe("recursive firmware/file carver", () => {
   it("expands nested ZIP entries without recursively re-adding the whole container forever", () => {
@@ -32,6 +34,20 @@ describe("recursive firmware/file carver", () => {
     const rows = scanRecursiveCarvableObjects(outer, { maxDepth: 4, maxObjects: 64 });
     expect(rows.some((row) => row.virtualPath.includes("nested.zip") && row.origin === "archive-entry")).toBe(true);
     expect(rows.some((row) => row.virtualPath.includes("evidence.db") && row.label === "SQLite")).toBe(true);
+    const parent = rows.find(row => row.virtualPath === "source!/nested.zip");
+    const child = rows.find(row => row.virtualPath === "source!/nested.zip!/evidence.db");
+    expect(child).toMatchObject({ parentKey: parent?.objectKey, sourceOffset: null, extent: "exact" });
     expect(rows.length).toBeLessThan(20);
+  });
+
+  it("reuses each expanded entry's signature scan for traversal", () => {
+    const scan = vi.spyOn(carver, "scanCarvableObjects");
+    try {
+      const rows = scanRecursiveCarvableObjects(zipWithRepeatedNames());
+      expect(rows.filter(row => row.origin === "archive-entry")).toHaveLength(2);
+      expect(scan).toHaveBeenCalledTimes(3);
+    } finally {
+      scan.mockRestore();
+    }
   });
 });

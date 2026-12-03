@@ -24,6 +24,10 @@ import { scanCarvableObjects, type CarverHit } from "./carver";
 
 export type RecursiveCarverObject = CarverHit & {
   virtualPath: string;
+  objectKey: string;
+  parentKey?: string;
+  sourceOffset: number | null;
+  entryNumber?: number;
   origin: "signature" | "archive-entry" | "decompressed";
   bytes: Uint8Array;
 };
@@ -56,8 +60,7 @@ function mimeForName(name: string) {
   return "application/octet-stream";
 }
 
-function labelForEntry(name: string, bytes: Uint8Array) {
-  const first = scanCarvableObjects(bytes, { startOffset: 0, maxHits: 8 }).find((hit) => hit.offset === 0);
+function labelForEntry(name: string, first?: CarverHit) {
   if (first) return first.label;
   const ext = extensionForName(name);
   if (ext === "apk") return "APK / ZIP archive";
@@ -79,10 +82,13 @@ export function scanRecursiveCarvableObjects(source: Uint8Array, options: Recurs
     return true;
   };
 
-  const walk = (bytes: Uint8Array, path: string, depth: number, origin: RecursiveCarverObject["origin"]) => {
+  const walk = (
+    bytes: Uint8Array, path: string, depth: number, origin: RecursiveCarverObject["origin"],
+    parentKey?: string, sourceBase: number | null = null, knownSignatures?: CarverHit[]
+  ) => {
     if (depth > maxDepth || output.length >= maxObjects || !bytes.length) return;
 
-    const signatures = scanCarvableObjects(bytes, { startOffset: 0, maxHits: Math.min(128, maxObjects - output.length) });
+    const signatures = knownSignatures ?? scanCarvableObjects(bytes, { maxHits: Math.min(128, maxObjects - output.length) });
     for (const hit of signatures) {
       if (hit.offset === 0 && origin !== "signature") continue;
       const retained = hit.repairedBytes && hit.repairedBytes.length
@@ -91,10 +97,12 @@ export function scanRecursiveCarvableObjects(source: Uint8Array, options: Recurs
           ? bytes.slice(hit.offset, hit.offset + hit.size)
           : new Uint8Array());
       const virtualPath = `${path}::${hit.label}@0x${hit.offset.toString(16).toUpperCase()}`;
-      if (!add({ ...hit, depth, virtualPath, origin: "signature", bytes: retained })) return;
+      const objectKey = `${parentKey ?? "source"}/signature:${hit.offset}:${hit.label}`;
+      const sourceOffset = sourceBase === null ? null : sourceBase + hit.offset;
+      if (!add({ ...hit, depth, virtualPath, objectKey, parentKey, sourceOffset, origin: "signature", bytes: retained })) return;
       const isWholeCurrentObject = hit.offset === 0 && hit.size === bytes.length;
       if (!isWholeCurrentObject && retained.length && depth < maxDepth && containerKind(retained)) {
-        walk(retained, virtualPath, depth + 1, "signature");
+        walk(retained, virtualPath, depth + 1, "signature", objectKey, hit.repaired ? null : sourceOffset);
       }
     }
 
@@ -106,42 +114,46 @@ export function scanRecursiveCarvableObjects(source: Uint8Array, options: Recurs
         maxTotalBytes: Math.max(1024, maxExpandedBytes - expandedBytes),
         maxCompressionRatio: 250
       });
+      const names = new Map<string, number>();
+      for (const entry of entries) names.set(entry.name, (names.get(entry.name) ?? 0) + 1);
       for (const entry of entries) {
         if (output.length >= maxObjects) break;
         if (!entry.bytes.length || expandedBytes + entry.bytes.length > maxExpandedBytes) continue;
         expandedBytes += entry.bytes.length;
-        const entryPath = `${path}!/${entry.name}`;
-        const first = scanCarvableObjects(entry.bytes, { startOffset: 0, maxHits: 8, pngTolerant: false }).find((hit) => hit.offset === 0);
+        const occurrence = (names.get(entry.name) ?? 0) > 1 ? ` [#${entry.entryNumber}]` : "";
+        const entryPath = `${path}!/${entry.name}${occurrence}`;
+        const objectKey = `${parentKey ?? "source"}/entry:${entry.entryNumber}`;
+        const signatures = scanCarvableObjects(entry.bytes, { maxHits: Math.min(128, Math.max(8, maxObjects - output.length - 1)) });
+        const first = signatures.find(hit => hit.offset === 0);
         const expandedOrigin: RecursiveCarverObject["origin"] = entry.sourceKind === "zip" || entry.sourceKind === "tar" || entry.sourceKind === "cpio"
           ? "archive-entry"
           : "decompressed";
         const item: RecursiveCarverObject = {
-          label: labelForEntry(entry.name, entry.bytes),
+          label: labelForEntry(entry.name, first),
           offset: 0,
           size: entry.bytes.length,
           extension: first?.extension ?? extensionForName(entry.name),
           mime: first?.mime ?? mimeForName(entry.name),
           confidence: first?.confidence ?? "medium",
-          extent: first?.extent ?? "exact",
-          detail: first?.detail ?? `Expanded ${entry.sourceKind} container entry`,
+          extent: "exact",
+          detail: `Expanded ${entry.sourceKind} container entry`,
           depth: depth + 1,
           virtualPath: entryPath,
+          objectKey,
+          parentKey,
+          sourceOffset: null,
+          entryNumber: entry.entryNumber,
           origin: expandedOrigin,
-          bytes: entry.bytes.slice()
+          bytes: entry.bytes
         };
         if (!add(item)) break;
-        walk(entry.bytes, entryPath, depth + 1, expandedOrigin);
+        walk(entry.bytes, entryPath, depth + 1, expandedOrigin, objectKey, null, signatures);
       }
     } catch {
       // Preserve signature evidence even when a container is malformed or exceeds safety limits.
     }
   };
 
-  walk(source, "source", 0, "signature");
-  const unique = new Map<string, RecursiveCarverObject>();
-  for (const item of output) {
-    const key = `${item.virtualPath}|${item.size}|${item.label}`;
-    if (!unique.has(key)) unique.set(key, item);
-  }
-  return Array.from(unique.values()).slice(0, maxObjects);
+  walk(source, "source", 0, "signature", undefined, 0);
+  return output;
 }

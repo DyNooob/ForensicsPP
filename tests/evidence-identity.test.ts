@@ -80,5 +80,8 @@ describe("evidence identity (beta.6 P0-3)", () => {
     expect(evidenceKeyFromSources([legacy])).toBe("d.bin:40:2026-01-01T00:00:00.000Z");
 
     expect(evidenceKeyFromSources([])).toBe("__unkeyed__");
+    expect(evidenceKeyFromSources([resolvedA, raw])).not.toBe(evidenceKeyFromSources([resolvedA]));
+    expect(evidenceKeyFromSources([resolvedA, raw])).not.toBe(evidenceKeyFromSources([resolvedA, legacy]));
+    expect(evidenceKeyFromSources([raw, legacy])).not.toBe(evidenceKeyFromSources([legacy, raw]));
   });
 });

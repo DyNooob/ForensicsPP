@@ -29,7 +29,7 @@ import { buildRegistryEnvelope } from "../features/registry/envelope";
 import { copy } from "../i18n";
 import { downloadTextFile, formatBytes } from "../utils/files";
 import { runWorkerTask } from "../utils/workerTask";
-import { publishAnalysisResult } from "../features/analysis/resultStore";
+import { clearAnalysisResult, publishAnalysisResult } from "../features/analysis/resultStore";
 import { useToolWorkspace } from "../utils/useToolWorkspace";
 
 const LIMIT = 256 * 1024 * 1024;
@@ -76,7 +76,20 @@ export function RegistryTool({ t, active = true }: { t: (typeof copy)["zh"]; act
   }, [active]);
   const selected = hive?.keys[selectedId] ?? null;
   const children = React.useMemo(() => selected && hive ? selected.children.map((id) => hive.keys[id]).filter(Boolean) : [], [hive, selected]);
-  const searchResults = React.useMemo(() => { const needle = query.trim().toLowerCase(); if (!needle || !hive) return []; return hive.keys.filter((key) => key.path.toLowerCase().includes(needle) || key.values.some((value) => `${value.name} ${value.value}`.toLowerCase().includes(needle))).slice(0, 300); }, [hive, query]);
+  const deferredQuery = React.useDeferredValue(query);
+  const searchResults = React.useMemo(() => {
+    const needle = deferredQuery.trim().toLowerCase();
+    if (!needle || !hive) return [];
+    const results: Array<{ key: NonNullable<typeof selected>; valueName?: string; valueQuery?: string }> = [];
+    for (const key of hive.keys) {
+      const matchedValue = key.values.find((value) => `${value.name} ${value.type} ${value.value}`.toLowerCase().includes(needle));
+      if (key.path.toLowerCase().includes(needle) || matchedValue) {
+        results.push({ key, valueName: matchedValue?.name, valueQuery: matchedValue ? needle : undefined });
+        if (results.length > 300) break;
+      }
+    }
+    return results;
+  }, [hive, deferredQuery]);
   const visibleValues = React.useMemo(() => {
     const needle = valueFilter.trim().toLowerCase();
     return (selected?.values ?? []).filter((value) => !needle || `${value.name} ${value.type} ${value.value}`.toLowerCase().includes(needle));
@@ -89,6 +102,7 @@ export function RegistryTool({ t, active = true }: { t: (typeof copy)["zh"]; act
     setFile(next);
     setFileMeta({ name: next.name, size: next.size });
     setHive(null);
+    clearAnalysisResult("registry");
     setSelectedId(0);
     setQuery("");
     setValueFilter("");
@@ -119,7 +133,7 @@ export function RegistryTool({ t, active = true }: { t: (typeof copy)["zh"]; act
       setSelectedId(result.rootId);
       setQuery("");
       setValueFilter("");
-      publishAnalysisResult("registry", buildRegistryEnvelope(result, { sourceName: next.name, sourceSize: next.size }));
+      publishAnalysisResult("registry", buildRegistryEnvelope(result, { sourceName: next.name, sourceSize: next.size }), [next]);
       if (next.size <= MAX_PERSISTED_REGISTRY_BYTES) workspace.save({ hive: result, selectedId: result.rootId, query: "", valueFilter: "", fileName: next.name, fileSize: next.size });
     } catch (caught) {
       if (!(caught instanceof DOMException && caught.name === "AbortError")) setError(caught instanceof Error ? caught.message : String(caught));
@@ -148,6 +162,7 @@ export function RegistryTool({ t, active = true }: { t: (typeof copy)["zh"]; act
     setFile(null);
     setFileMeta(null);
     setHive(null);
+    clearAnalysisResult("registry");
     setSelectedId(0);
     setQuery("");
     setValueFilter("");
@@ -176,9 +191,12 @@ export function RegistryTool({ t, active = true }: { t: (typeof copy)["zh"]; act
 
     {hive && selected && <>
       <section className="tool-panel browser-tree-panel">
-        <ToolPanelHeader title={t.keys_2} subtitle={query.trim() ? `${searchResults.length}${searchResults.length === 300 ? "+" : ""}` : `${children.length}`} />
-        <ATextField allowClear value={query} placeholder={t.search_keys_and_values} onChange={(event) => setQuery(event.currentTarget.value)} />
-        {query.trim() ? <div className="browser-key-list">{searchResults.map((key) => <button type="button" key={key.id} onClick={() => selectKey(key.id)}><span>{key.name}</span><small>{key.path}</small></button>)}</div> : <>
+        <ToolPanelHeader title={t.keys_2} subtitle={query.trim() ? `${Math.min(300, searchResults.length)}${searchResults.length > 300 ? "+" : ""}` : `${children.length}`} />
+        <ATextField allowClear value={query} aria-label={t.search_keys_and_values} placeholder={t.search_keys_and_values} onChange={(event) => setQuery(event.currentTarget.value)} />
+        {query.trim() ? <div className="browser-key-list">{searchResults.slice(0, 300).map(({ key, valueName, valueQuery }) => <button type="button" key={key.id} onClick={() => {
+          selectKey(key.id);
+          if (valueQuery) setValueFilter(valueQuery);
+        }}><span>{key.name}</span><small>{key.path}{valueName && ` · ${valueName}`}</small></button>)}</div> : <>
           <div className="browser-toolbar"><AButton variant="text" disabled={selected.parentId == null} title={t.up} onClick={() => selected.parentId != null && selectKey(selected.parentId)}><ArrowLeftOutlined /></AButton><code className="browser-path" title={selected.path}>{selected.path}</code></div>
           <div className="browser-key-list">{children.map((key) => <button type="button" key={key.id} onClick={() => selectKey(key.id)}><span>{key.name}</span><small>{key.values.length} {t.values}</small><RightOutlined /></button>)}{!children.length && <div className="empty-state">{t.no_subkeys}</div>}</div>
         </>}
@@ -187,7 +205,7 @@ export function RegistryTool({ t, active = true }: { t: (typeof copy)["zh"]; act
       <section className="tool-panel browser-detail-panel">
         <ToolPanelHeader title={selected.name} subtitle={selected.lastWrite} actions={<AButton variant="outlined" onClick={exportCurrentKey}><DownloadOutlined /> JSON</AButton>} />
         <InfoTable rows={[[t.jsonPath, selected.path], [t.subkeys, String(selected.children.length)], [t.values_2, String(selected.values.length)]]} />
-        {selected.values.length ? <><ATextField className="browser-value-filter" allowClear value={valueFilter} placeholder={t.filter_current_values} onChange={(event) => setValueFilter(event.currentTarget.value)} /><div className="table-scroll browser-value-table-scroll"><table className="data-table browser-data-table"><thead><tr><th>{t.name}</th><th>{t.componentType}</th><th>{t.data}</th></tr></thead><tbody>{visibleValues.map((value, index) => <tr key={`${value.name}-${index}`}><td>{value.name}</td><td>{value.type}</td><td className="browser-value-cell">{value.value || "--"}</td></tr>)}</tbody></table></div></> : <div className="empty-state">{t.this_key_has_no_values}</div>}
+        {selected.values.length ? <><ATextField className="browser-value-filter" allowClear value={valueFilter} aria-label={t.filter_current_values} placeholder={t.filter_current_values} onChange={(event) => setValueFilter(event.currentTarget.value)} /><div className="table-scroll browser-value-table-scroll"><table className="data-table browser-data-table"><thead><tr><th>{t.name}</th><th>{t.componentType}</th><th>{t.data}</th></tr></thead><tbody>{visibleValues.map((value, index) => <tr key={`${value.name}-${index}`}><td>{value.name}</td><td>{value.type}</td><td className="browser-value-cell">{value.value || "--"}</td></tr>)}</tbody></table></div></> : <div className="empty-state">{t.this_key_has_no_values}</div>}
       </section>
     </>}
   </div>;

@@ -19,13 +19,14 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { luhnCheck, parseIpv4, validateChineseId, validatePhone } from "../features/lookup/rules";
+import { canonicalBase64Text } from "../utils/base64Text";
+import { luhnCheck, normalizeIpv6, parseIpv4, validateChineseId, validatePhone } from "../features/lookup/rules";
 
-export const textLaunchTools = ["lookup", "urltool", "hash", "timestamp", "json", "ioc", "jwt", "http"] as const;
+export const textLaunchTools = ["lookup", "urltool", "hash", "timestamp", "json", "ioc", "jwt", "http", "codec", "uuid"] as const;
 export type TextLaunchTool = (typeof textLaunchTools)[number];
 
 function isLookupValue(value: string) {
-  return Boolean(parseIpv4(value) || validatePhone(value).valid || validateChineseId(value).valid
+  return Boolean(parseIpv4(value) || normalizeIpv6(value) || validatePhone(value).valid || validateChineseId(value).valid
     || (/^\d{12,19}$/.test(value.replace(/[\s-]/g, "")) && luhnCheck(value).valid));
 }
 
@@ -33,11 +34,15 @@ function isLookupValue(value: string) {
 export function launchTarget(value: string): TextLaunchTool {
   const input = value.trim();
   if (input.length > 65_536) return /^[{[]/.test(input) ? "json" : "ioc";
-  if (!input) return "ioc";
+  if (!input) return hasTextControls(value) ? "codec" : "ioc";
   if (/^(?:[A-Z]+\s+\S+\s+HTTP\/\d|HTTP\/\d)/.test(input)) return "http";
   if (/^eyJ[\w-]+\.[\w-]+\.[\w-]*$/.test(input.replace(/^Bearer\s+/i, ""))) return "jwt";
   if (/^(?:h(?:tt|xx)ps?|ftp)(?::|\[:\])\/\//i.test(input)
     || /^(?:[\w-]+(?:\.|\[\.\]))+[a-z]{2,}(?:[/:?#]|$)/i.test(input)) return "urltool";
+  if (/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(input)) return "uuid";
+  if (/^(?:\d{8}\s+)+\d{8}$/.test(input) && /^[01\s]+$/.test(input)
+    || /^(?:[A-Za-z\d+/]{4}){2,}(?:[A-Za-z\d+/]{2}==|[A-Za-z\d+/]{3}=)$/.test(input)
+    || /^%[a-f\d]{2}(?:%[a-f\d]{2})+$/i.test(input)) return "codec";
   if (/^[a-f\d]+$/i.test(input) && [32, 40, 64, 128].includes(input.length)) return "hash";
   if (validateChineseId(input).valid || validatePhone(input).valid || parseIpv4(input)) return "lookup";
   if (/^-?\d{9,19}(?:\.\d+)?$/.test(input)) {
@@ -50,7 +55,28 @@ export function launchTarget(value: string): TextLaunchTool {
   if (lines.length && lines.every(isLookupValue)) return "lookup";
   if (/^\d{17}[\dXx]$/.test(input)) return "lookup"; // Allow rule checks on invalid IDs.
   if (/^[{[]/.test(input)) {
-    try { JSON.parse(input); return "json"; } catch { /* Keep logs/text in IOC. */ }
+    try { JSON.parse(input); return "json"; } catch {
+      const records = input.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      if (records.length > 1 && records.every((line) => {
+        if (!/^[{[]/.test(line)) return false;
+        try { JSON.parse(line); return true; } catch { return false; }
+      })) return "json";
+    }
   }
+  if (hasTextControls(value)) return "codec";
+  if (canonicalBase64Text(input) !== undefined) return "codec";
   return "ioc";
+}
+
+function hasTextControls(value: string) {
+  return value.length <= 65_536 && /[\u200b-\u200d\u2060\ufeff\p{Bidi_Control}]/u.test(value);
+}
+
+export type TextLaunchAction = "quickDecode" | "processJson" | "inspectText";
+
+export function recommendTextLaunch(value: string): { tool: TextLaunchTool; action?: TextLaunchAction } {
+  const tool = launchTarget(value);
+  if (tool === "json") return { tool, action: "processJson" };
+  if (tool === "codec") return { tool, action: hasTextControls(value) ? "inspectText" : "quickDecode" };
+  return { tool };
 }

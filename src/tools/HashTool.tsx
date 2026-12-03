@@ -24,53 +24,62 @@ import { ErrorNotice } from "../components/AnalysisNotice";
 import React from "react";
 import { AutoTextarea } from "../components/AutoTextarea";
 import { useHomeToolDraft } from "../app/useHomeToolDraft";
-import { AButton, ACheckbox, ASegmentedButton, ASegmentedGroup, InfoTable, ToolPanelHeader } from "../components/ui";
+import { AButton, ACheckbox, ASegmentedButton, ASegmentedGroup, InfoTable, ResponsiveDataTable, ToolPanelHeader } from "../components/ui";
 import { SampleButton } from "../components/SampleButton";
 import { copy } from "../i18n";
 import type { BatchHashRow } from "../models";
-import type { ExpectedHashTarget } from "../features/hash/matching";
+import { HASH_ALGORITHMS } from "../features/hash/algorithms";
+import { isHashWorkspace, restoreHashWorkspace, type HashWorkspace } from "../features/hash/workspace";
 import { downloadTextFile, formatBytes } from "../utils/files";
 import { formatHashCase, normalizeHashAlgorithms, SM3_FILE_SIZE_LIMIT } from "../utils/hash";
 import { hashBytesInWorker, hashFileInWorker } from "../features/hash/task";
 import { useStoredState } from "../utils/storage";
 import { useToolWorkspace } from "../utils/useToolWorkspace";
 
-export type HashToolServices = {
-  annotateBatchHashMatches: (rows: BatchHashRow[], expectedHash: string) => BatchHashRow[];
-  parseExpectedHashSet: (value: string) => ExpectedHashTarget[];
-};
+export type HashToolServices = Pick<typeof import("../features/hash/matching"),
+  "annotateBatchHashMatches" | "parseExpectedHashSet" | "matchesTextHash" | "formatSha256Manifest">;
 
-const PAGE_SIZE = 100;
+const PAGE_SIZE = 50;
 const MAX_HASH_TEXT_BYTES = 16 * 1024 * 1024;
-const ALGORITHMS = [
-  { id: "md5", label: "MD5" },
-  { id: "sha1", label: "SHA-1" },
-  { id: "sha256", label: "SHA-256" },
-  { id: "sha512", label: "SHA-512" },
-  { id: "sha3", label: "SHA3-512" },
-  { id: "sm3", label: "SM3" }
-];
 
-type HashWorkspace = {
-  mode: "file" | "text";
-  batchRows: BatchHashRow[];
-  textHashes: Record<string, string> | null;
-  resultAlgorithms: string[];
-};
+function algorithmLabel(id: string) {
+  return HASH_ALGORITHMS.find((item) => item.id === id)?.label ?? id.toUpperCase();
+}
 
-function isHashWorkspace(value: unknown): value is HashWorkspace {
-  if (!value || typeof value !== "object") return false;
-  const candidate = value as Partial<HashWorkspace>;
-  return (candidate.mode === "file" || candidate.mode === "text")
-    && Array.isArray(candidate.batchRows)
-    && (candidate.textHashes === null || (Boolean(candidate.textHashes) && typeof candidate.textHashes === "object"))
-    && Array.isArray(candidate.resultAlgorithms)
-    && candidate.resultAlgorithms.every((item) => typeof item === "string");
+function matchStatus(row: BatchHashRow, t: (typeof copy)["zh"]) {
+  return row.matched ? t.hashMatched : row.ambiguousExpectedPath ? t.hashAmbiguousPath : t.hashNoMatch;
+}
+
+function FileDigests({ row, algorithms, hashCase, t }: {
+  row: BatchHashRow;
+  algorithms: string[];
+  hashCase: "upper" | "lower";
+  t: (typeof copy)["zh"];
+}) {
+  const [open, setOpen] = React.useState(false);
+  const [first, ...other] = algorithms;
+  function digestLine(algorithm: string) {
+    const value = row[algorithm as keyof BatchHashRow];
+    const digest = typeof value === "string" ? formatHashCase(value, hashCase) : "";
+    return <div key={algorithm} className="hash-result-digest">
+      <small>{algorithmLabel(algorithm)}</small>
+      {digest ? <button className="hash-simple-digest" type="button" title={t.copy_digest}
+        onClick={() => void copyText(digest)}>{digest}</button> : "–"}
+    </div>;
+  }
+  return <div className="hash-result-digests">
+    {first && digestLine(first)}
+    {other.length > 0 && <details onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>{t.hashOtherDigests.replace("{count}", String(other.length))}</summary>
+      {open && other.map(digestLine)}
+    </details>}
+  </div>;
 }
 
 function csvEscape(value: string | number) {
   const text = String(value);
-  return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  const safeText = /^\s*[=+@-]/.test(text) ? "'" + text : text;
+  return /[",\n\r]/.test(safeText) ? `"${safeText.replace(/"/g, '""')}"` : safeText;
 }
 
 function rowsToCsv(rows: BatchHashRow[], algorithms: string[], hashCase: "lower" | "upper") {
@@ -79,7 +88,7 @@ function rowsToCsv(rows: BatchHashRow[], algorithms: string[], hashCase: "lower"
     row.name,
     row.size,
     row.lastModified ?? "",
-    row.matched == null ? "" : row.matched ? "MATCH" : "NO MATCH",
+    row.matched == null ? "" : row.matched ? "MATCH" : row.ambiguousExpectedPath ? "AMBIGUOUS PATH" : "NO MATCH",
     ...algorithms.map((algorithm) => {
       const digest = row[algorithm as keyof BatchHashRow];
       return typeof digest === "string" ? formatHashCase(digest, hashCase) : "";
@@ -89,7 +98,7 @@ function rowsToCsv(rows: BatchHashRow[], algorithms: string[], hashCase: "lower"
 }
 
 export function HashTool({ t, services, active = true }: { t: (typeof copy)["zh"]; services: HashToolServices; active?: boolean }) {
-  const { annotateBatchHashMatches, parseExpectedHashSet } = services;
+  const { annotateBatchHashMatches, parseExpectedHashSet, matchesTextHash, formatSha256Manifest } = services;
   const english = t.waiting === "Waiting";
   const [text, setText] = useStoredState("hash.text.v2", "");
   const [mode, setMode] = useStoredState<"file" | "text">("hash.mode.v2", "file");
@@ -124,7 +133,8 @@ export function HashTool({ t, services, active = true }: { t: (typeof copy)["zh"
     id: "hash.v1",
     version: 1,
     isValid: isHashWorkspace,
-    onRestore: (value) => {
+    onRestore: (stored) => {
+      const value = restoreHashWorkspace(stored);
       setMode(value.mode);
       setBatchRows(value.batchRows);
       setTextHashes(value.textHashes);
@@ -133,7 +143,7 @@ export function HashTool({ t, services, active = true }: { t: (typeof copy)["zh"
     }
   });
   const expectedTargets = React.useMemo(() => parseExpectedHashSet(expectedHash), [expectedHash, parseExpectedHashSet]);
-  const evaluatedRows = React.useMemo(() => annotateBatchHashMatches(batchRows, expectedHash), [annotateBatchHashMatches, batchRows, expectedHash]);
+  const evaluatedRows = React.useMemo(() => annotateBatchHashMatches(batchRows, expectedTargets), [annotateBatchHashMatches, batchRows, expectedTargets]);
   const filteredRows = React.useMemo(() => {
     const needle = filter.trim().toLowerCase();
     return needle ? evaluatedRows.filter((row) => row.name.toLowerCase().includes(needle)) : evaluatedRows;
@@ -141,13 +151,10 @@ export function HashTool({ t, services, active = true }: { t: (typeof copy)["zh"
   const pageCount = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
   const visibleRows = React.useMemo(() => filteredRows.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE), [filteredRows, page]);
   const displayedTextHashes = React.useMemo(() => textHashes
-    ? resultAlgorithms.map((algorithm) => [ALGORITHMS.find((item) => item.id === algorithm)?.label ?? algorithm.toUpperCase(), textHashes[algorithm] ? formatHashCase(textHashes[algorithm], hashCase) : "--"] as [string, string])
+    ? resultAlgorithms.map((algorithm) => [algorithmLabel(algorithm), textHashes[algorithm] ? formatHashCase(textHashes[algorithm], hashCase) : "--"] as [string, string])
     : [], [hashCase, resultAlgorithms, textHashes]);
-  const textMatched = React.useMemo(() => {
-    if (!textHashes || !expectedTargets.length) return null;
-    const values = new Set(Object.values(textHashes).map((value) => value.toLowerCase()));
-    return expectedTargets.some((target) => values.has(target.hash.toLowerCase()));
-  }, [expectedTargets, textHashes]);
+  const textTargets = React.useMemo(() => expectedTargets.filter((target) => !target.fileName), [expectedTargets]);
+  const textMatched = Boolean(textHashes && matchesTextHash(textHashes, textTargets));
   const matchedFiles = evaluatedRows.filter((row) => row.matched).length;
   const selectedFileBytes = React.useMemo(() => selectedFiles.reduce((total, file) => total + file.size, 0), [selectedFiles]);
   const hasInput = Boolean(selectedFiles.length || batchRows.length || text.trim() || textHashes || expectedHash.trim() || isHashing || error);
@@ -225,7 +232,9 @@ export function HashTool({ t, services, active = true }: { t: (typeof copy)["zh"
     let completedBytes = 0;
     try {
       for (const [index, file] of fileArray.entries()) {
-        const name = file.webkitRelativePath || file.name;
+        const selectedPath = file.webkitRelativePath || "";
+        const name = selectedPath || file.name;
+        const rootSeparator = selectedPath.indexOf("/");
         if (controller.signal.aborted) throw new DOMException("Hash calculation cancelled", "AbortError");
         setProgress({ done: completedBytes, total: totalBytes, name });
         await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -236,6 +245,7 @@ export function HashTool({ t, services, active = true }: { t: (typeof copy)["zh"
         rows.push({
           index: index + 1,
           name,
+          ...(rootSeparator !== -1 && { relativePath: selectedPath.slice(rootSeparator + 1) }),
           size: file.size,
           lastModified: Number.isFinite(file.lastModified) ? new Date(file.lastModified).toISOString() : "",
           ...digests
@@ -245,11 +255,11 @@ export function HashTool({ t, services, active = true }: { t: (typeof copy)["zh"
       if (!active || controller.signal.aborted || runId !== textRunRef.current) return;
       setBatchRows(rows);
       setResultAlgorithms(selected);
-      workspace.save({ mode: "file", batchRows: rows, textHashes: null, resultAlgorithms: selected });
+      workspace.save({ mode: "file", batchRows: rows, textHashes: null, resultAlgorithms: selected, sha3Standard: "fips202" });
     } catch (caught) {
       if (caught instanceof DOMException && caught.name === "AbortError") return;
       if (!active || runId !== textRunRef.current) return;
-      if (caught instanceof RangeError && caught.message.startsWith("SM3_FILE_TOO_LARGE:")) {
+      if (caught instanceof Error && caught.message.startsWith("SM3_FILE_TOO_LARGE:")) {
         setError(english
           ? `SM3 is limited to files up to ${formatBytes(SM3_FILE_SIZE_LIMIT)}. Deselect SM3 to hash larger files.`
           : `SM3 仅支持不超过 ${formatBytes(SM3_FILE_SIZE_LIMIT)} 的文件。取消勾选 SM3 后可计算更大的文件。`);
@@ -257,6 +267,7 @@ export function HashTool({ t, services, active = true }: { t: (typeof copy)["zh"
         setError(caught instanceof Error ? caught.message : String(caught));
       }
       setBatchRows(rows);
+      setResultAlgorithms(selected);
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
@@ -288,7 +299,8 @@ export function HashTool({ t, services, active = true }: { t: (typeof copy)["zh"
         mode: "text",
         batchRows: [],
         textHashes: Object.fromEntries(Object.entries(values).filter((entry): entry is [string, string] => Boolean(entry[1]))),
-        resultAlgorithms: algorithms
+        resultAlgorithms: algorithms,
+        sha3Standard: "fips202",
       });
     } catch (caught) {
       if (active && runId === textRunRef.current) setError(caught instanceof Error ? caught.message : String(caught));
@@ -363,7 +375,7 @@ export function HashTool({ t, services, active = true }: { t: (typeof copy)["zh"
               <ASegmentedButton value="text" onClick={() => changeMode("text")}>{t.text}</ASegmentedButton>
             </ASegmentedGroup>
             <AButton variant="text" disabled={!hasInput} onClick={clear}>{t.clear}</AButton>
-            <SampleButton toolId="hash" english={english} onLoad={(text) => { changeMode("text"); setText(text); }} />
+            <SampleButton toolId="hash" english={english} onLoad={(text) => { changeMode("text"); handleTextChange(text); }} />
           </>}
         />
         <input className="hidden-file-input" ref={fileInputRef} type="file" multiple aria-hidden="true" tabIndex={-1} onChange={(event) => { queueFiles(event.currentTarget.files); event.currentTarget.value = ""; }} />
@@ -421,7 +433,7 @@ export function HashTool({ t, services, active = true }: { t: (typeof copy)["zh"
           <div className="hash-simple-option-block">
             <span>{t.algorithms}</span>
             <div className="hash-simple-algorithms">
-              {ALGORITHMS.map((algorithm) => (
+              {HASH_ALGORITHMS.map((algorithm) => (
                 <ACheckbox className="checkbox-line" key={algorithm.id} checked={algorithms.includes(algorithm.id)} onChange={() => toggleAlgorithm(algorithm.id)}>{algorithm.label}</ACheckbox>
               ))}
             </div>
@@ -453,7 +465,7 @@ export function HashTool({ t, services, active = true }: { t: (typeof copy)["zh"
         <div className="tool-panel wide-panel hash-simple-text-result">
           <ToolPanelHeader
             title={t.text_hash}
-            subtitle={expectedTargets.length ? (textMatched ? "MATCH" : "NO MATCH") : `${text.length.toLocaleString()} ${t.characters}`}
+            subtitle={textTargets.length ? (textMatched ? t.hashMatched : t.hashNoMatch) : formatBytes(new TextEncoder().encode(text).length)}
             actions={<AButton variant="text" onClick={() => void copyText(displayedTextHashes.map(([label, value]) => `${label}: ${value}`).join("\n"))}>{t.copy}</AButton>}
           />
           <InfoTable rows={displayedTextHashes} />
@@ -464,26 +476,29 @@ export function HashTool({ t, services, active = true }: { t: (typeof copy)["zh"
         <div className="tool-panel wide-panel hash-simple-results-panel hash-file-browser-panel">
           <ToolPanelHeader
             title={t.file_hashes}
-            subtitle={`${evaluatedRows.length} ${t.files}${expectedTargets.length ? ` · ${matchedFiles} MATCH` : ""}`}
+            subtitle={`${evaluatedRows.length} ${t.files}${expectedTargets.length ? ` · ${matchedFiles} ${t.hashMatched}` : ""}`}
             actions={<>
-              <AButton variant="outlined" onClick={() => downloadTextFile(`hashes-${Date.now()}.csv`, rowsToCsv(filteredRows, resultAlgorithms, hashCase), "text/csv;charset=utf-8")}>{t.exportCsv}</AButton>
-              {resultAlgorithms.includes("sha256") && <AButton variant="text" onClick={() => downloadTextFile(`hashes-${Date.now()}.sha256`, filteredRows.map((row) => `${row.sha256 ? formatHashCase(row.sha256, hashCase) : ""}  ${row.name}`).join("\n"), "text/plain;charset=utf-8")}>SHA256SUM</AButton>}
+              <AButton variant="outlined" disabled={!filteredRows.length} onClick={() => downloadTextFile(`hashes-${Date.now()}.csv`, rowsToCsv(filteredRows, resultAlgorithms, hashCase), "text/csv;charset=utf-8")}>{t.exportCsv}</AButton>
+              {resultAlgorithms.includes("sha256") && <AButton variant="text" disabled={!filteredRows.some((row) => row.sha256)}
+                onClick={() => downloadTextFile(`hashes-${Date.now()}.sha256`, formatSha256Manifest(filteredRows, hashCase),
+                  "text/plain;charset=utf-8")}>SHA256SUM</AButton>}
             </>}
           />
           <div className="hash-simple-result-toolbar">
             <input className="text-input" aria-label={t.filter_hashed_files} value={filter} onChange={(event) => setFilter(event.currentTarget.value)} placeholder={t.filter_file_name} />
             <span>{filteredRows.length}/{evaluatedRows.length}</span>
           </div>
-          <div className="table-scroll hash-simple-scroll">
-            <table className="data-table hash-simple-table">
-              <thead><tr><th>{t.sourceFile}</th><th>{t.fileSize}</th><th>{t.lastModified}</th>{expectedTargets.length > 0 && <th>{t.evidenceVerification}</th>}{resultAlgorithms.map((algorithm) => <th key={algorithm}>{ALGORITHMS.find((item) => item.id === algorithm)?.label ?? algorithm.toUpperCase()}</th>)}</tr></thead>
-              <tbody>{visibleRows.map((row) => <tr key={`${row.index}-${row.name}-${row.size}`}><td>{row.name}</td><td>{formatBytes(row.size)}</td><td>{row.lastModified || "--"}</td>{expectedTargets.length > 0 && <td>{row.matched ? "MATCH" : "NO MATCH"}</td>}{resultAlgorithms.map((algorithm) => {
-                const digest = row[algorithm as keyof BatchHashRow];
-                const displayed = typeof digest === "string" ? formatHashCase(digest, hashCase) : "--";
-                return <td key={algorithm}>{displayed === "--" ? displayed : <button className="hash-simple-digest" type="button" title={t.copy_digest} onClick={() => void copyText(displayed)}>{displayed}</button>}</td>;
-              })}</tr>)}</tbody>
-            </table>
-          </div>
+          {visibleRows.length ? <ResponsiveDataTable className="hash-simple-table"
+            headings={[t.sourceFile, t.fileSize, ...(expectedTargets.length ? [t.evidenceVerification] : []), t.hashDigests]}
+            rows={visibleRows.map((row) => ({
+              key: `${row.index}-${row.name}-${row.size}`,
+              cells: [
+                <div className="hash-result-source">{row.name}{row.lastModified && <small>{row.lastModified}</small>}</div>,
+                formatBytes(row.size),
+                ...(expectedTargets.length ? [matchStatus(row, t)] : []),
+                <FileDigests row={row} algorithms={resultAlgorithms} hashCase={hashCase} t={t} />,
+              ],
+            }))} /> : <div className="empty-state">{t.no_matching_entries}</div>}
           {filteredRows.length > PAGE_SIZE && <div className="hash-simple-pagination"><span>{rangeStart}-{rangeEnd} / {filteredRows.length}</span><div className="button-row compact-buttons"><AButton variant="text" disabled={page === 0} onClick={() => setPage((current) => Math.max(0, current - 1))}>{t.previous}</AButton><AButton variant="text" disabled={page + 1 >= pageCount} onClick={() => setPage((current) => Math.min(pageCount - 1, current + 1))}>{t.next}</AButton></div></div>}
         </div>
       )}

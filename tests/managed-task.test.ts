@@ -52,5 +52,7 @@ describe("managed task (beta.6 P1 worker lifecycle)", () => {
     managed.dispose();
     managed.dispose();
     expect(managed.disposed).toBe(true);
+    expect(managed.register().signal.aborted).toBe(true);
+    expect(managed.activeCount).toBe(0);
   });
 });

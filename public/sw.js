@@ -122,6 +122,8 @@ self.addEventListener("fetch", (event) => {
   if (request.method !== "GET") return;
 
   const url = new URL(request.url);
+  const clockProbe = new URL("./clock-probe.json", self.registration.scope);
+  if (url.origin === clockProbe.origin && url.pathname === clockProbe.pathname) return;
   // Only the resource CDN directory declared by this build may enter the cache.
   // Lookup data packs and unrelated external requests keep their own handling.
   if (url.origin !== self.location.origin && !isCdnVendorAsset(url)) return;

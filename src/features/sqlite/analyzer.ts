@@ -447,25 +447,40 @@ export function loadSqliteTableRows(
   };
 }
 
-export function runSqliteQuery(db: { exec: (sql: string) => Array<{ columns: string[]; values: SqliteValue[][] }> }, sql: string): SqliteDataSet {
+export function runSqliteQuery(db: {
+  exec: (sql: string) => Array<{ columns: string[]; values: SqliteValue[][] }>;
+  prepare?: (sql: string) => { getColumnNames: () => string[]; free: () => void };
+}, sql: string): SqliteDataSet {
   const trimmed = sql.trim();
   if (!trimmed) return sqliteEmptyDataSet();
   const singleStatement = trimmed.replace(/;\s*$/, "");
   const boundedRead = /^(?:SELECT|WITH)\b/i.test(singleStatement)
     && !sqliteSqlIsMutating(singleStatement)
     && !singleStatement.includes(";");
-  const query = boundedRead ? "SELECT * FROM (" + singleStatement + ") LIMIT 2000" : trimmed;
+  const query = boundedRead ? "SELECT * FROM (" + singleStatement + ") LIMIT 2001" : trimmed;
   const results = db.exec(query);
   const last = results[results.length - 1];
-  if (last) return {
-    columns: last.columns,
-    values: last.values,
-    rowids: [],
-    editable: false,
-    message: String(last.values.length) + " rows",
-    totalRows: last.values.length,
-    truncated: boundedRead && last.values.length >= 2000
-  };
+  if (last) {
+    const truncated = boundedRead && last.values.length > 2000;
+    const values = truncated ? last.values.slice(0, 2000) : last.values;
+    return {
+      columns: last.columns,
+      values,
+      rowids: [],
+      editable: false,
+      message: String(values.length) + " rows",
+      totalRows: values.length,
+      truncated,
+    };
+  }
+  if (boundedRead && db.prepare) {
+    const statement = db.prepare(query);
+    try {
+      return { ...sqliteEmptyDataSet("0 rows"), columns: statement.getColumnNames(), totalRows: 0 };
+    } finally {
+      statement.free();
+    }
+  }
   return sqliteEmptyDataSet("Statement executed");
 }
 

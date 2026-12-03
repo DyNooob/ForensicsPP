@@ -19,56 +19,46 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { unzipSync } from "fflate";
-import { parseTar } from "./tar";
-import { parseCpio } from "./cpio";
+import { parseArchive, type ArchiveParseResult } from "./archiveParse";
+import { inflateZipEntry } from "./zipEntry";
 
-export type ArchiveFormat = "zip" | "tar" | "cpio";
-
-export type ArchiveWorkerRequest = {
-  /** Un-gzipped archive content bytes (the worker never re-runs decompression). */
+type ZipEntryRequest = {
+  action: "zip-entry";
   bytes: ArrayBuffer;
-  entryName: string;
-  format: ArchiveFormat;
-  /** tar/cpio payload offset + length inside `bytes`; zip extraction ignores these. */
-  dataOffset?: number;
-  dataLength?: number;
+  method: number;
+  size: number;
+  checksum: number;
 };
 
-/**
- * Pure, synchronous entry extraction used by the worker and unit tests.
- * - zip: inflate the single matching entry via fflate.
- * - tar/cpio: slice the contiguous payload (or re-parse to locate it by name).
- * Returns the raw entry bytes, or null when the entry cannot be extracted.
- */
-export function extractEntry(request: ArchiveWorkerRequest): Uint8Array | null {
-  const content = new Uint8Array(request.bytes);
+export type ArchiveWorkerRequest = ZipEntryRequest | {
+  action: "list";
+  bytes: ArrayBuffer;
+  maxEntries: number;
+};
 
-  if (request.format === "zip") {
-    const data = unzipSync(content, { filter: (entry) => entry.name === request.entryName });
-    return data[request.entryName] ?? null;
-  }
-
-  if ((request.format === "tar" || request.format === "cpio") && typeof request.dataOffset === "number" && typeof request.dataLength === "number") {
-    return content.subarray(request.dataOffset, request.dataOffset + request.dataLength);
-  }
-
-  const parsed = request.format === "tar" ? parseTar(content) : parseCpio(content);
-  const entry = parsed.entries.find((candidate) => candidate.name === request.entryName);
-  if (!entry) return null;
-  return content.subarray(entry.dataOffset, entry.dataOffset + entry.dataLength);
-}
+export type ArchiveWorkerListing = Omit<ArchiveParseResult, "contentBytes"> & { contentBytes?: Uint8Array };
 
 if (typeof self !== "undefined") {
   self.onmessage = (event: MessageEvent<ArchiveWorkerRequest>) => {
     try {
-      const slice = extractEntry(event.data);
-      if (!slice) {
-        self.postMessage({ type: "error", error: "Entry could not be extracted." });
+      const request = event.data;
+      if (request.action === "list") {
+        const parsed = parseArchive(new Uint8Array(request.bytes), request.maxEntries);
+        if (!parsed) {
+          self.postMessage({ type: "result", result: null });
+          return;
+        }
+        const { contentBytes, ...listing } = parsed;
+        if (parsed.gzipped) {
+          self.postMessage({ type: "result", result: { ...listing, contentBytes } }, { transfer: [contentBytes.buffer as ArrayBuffer] });
+        } else {
+          self.postMessage({ type: "result", result: listing });
+        }
         return;
       }
-      const result = slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength);
-      self.postMessage({ type: "result", result });
+      const slice = inflateZipEntry(new Uint8Array(request.bytes), request.method, request.size, request.checksum);
+      const result = slice.byteLength === slice.buffer.byteLength ? slice.buffer : slice.slice().buffer;
+      self.postMessage({ type: "result", result }, { transfer: [result as ArrayBuffer] });
     } catch (caught) {
       self.postMessage({ type: "error", error: caught instanceof Error ? caught.message : String(caught) });
     }

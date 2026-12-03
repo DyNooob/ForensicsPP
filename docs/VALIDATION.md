@@ -47,6 +47,19 @@ Useful options include `AUDIT_WIDTH`, `AUDIT_HEIGHT`, `AUDIT_THEME=dark`, `AUDIT
 
 For 1.0, the full audit exercised 35 empty states, 14 populated states, nine file-loaded flows and 12 specialized checks. The two-size usability pass covered 70 tool/viewport combinations. The release record explains which domains had actual file workflows versus parser-only/browser-initialization checks.
 
+### Tool-by-tool usability checklist / 逐项工具验收
+
+Follow the sidebar from top to bottom. The usability smoke test reads that order directly and visits every visible tool at four viewport sizes. Use deterministic files or text with known results for data-dependent checks.
+
+| Step | Conditions to check |
+| --- | --- |
+| Open and import | The first action is visible. Accepted, empty and invalid inputs give a clear outcome. Import progress and failures leave the tool recoverable. |
+| Find a result | Filters and paging show the current scope and counts. Check a long record, a long field name, and data in the last column. For wide records, verify the detail view or field navigation where available. |
+| Read a result | Check units, time zones, chart colors and legend mapping, empty or incomplete data, and the difference between a clipped preview and full data. |
+| Use a result | Copy, download and handoff should act on the displayed selection. Check whether each export represents the current page, the filter, or the full input. |
+| Change size or mode | At 320, 390, 768 and desktop widths, toolbars stay in bounds without overlapping. Modals retain reachable actions and scroll their content. Recheck contrast in dark mode and labels in both languages. |
+| Retry and switch tools | Repeating an action and replacing an input must avoid stale results. Validate state restoration and error recovery where the tool supports them. |
+
 ## Offline validation
 
 Prepare local inputs as described in [OFFLINE.md](OFFLINE.md), then:

@@ -64,6 +64,14 @@ describe("buildArchiveEnvelope", () => {
   it("flags directory truncation when entries are skipped", () => {
     const envelope = buildArchiveEnvelope(makeAnalysis({ skipped: 12 }));
     expect(envelope.findings.some((finding) => finding.title === "Directory truncated")).toBe(true);
+    expect(envelope.coverage?.status).toBe("partial");
+  });
+
+  it("marks a readable directory as structural coverage and separates an inconsistent directory", () => {
+    expect(buildArchiveEnvelope(makeAnalysis()).coverage?.status).toBe("structural");
+    const damaged = buildArchiveEnvelope(makeAnalysis({ directoryIssue: "malformed" }));
+    expect(damaged.coverage?.status).toBe("partial");
+    expect(damaged.findings).toEqual(expect.arrayContaining([expect.objectContaining({ title: "Directory incomplete", level: "warn" })]));
   });
 
   it("warns on a suspicious compression ratio", () => {

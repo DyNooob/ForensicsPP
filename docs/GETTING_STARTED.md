@@ -16,7 +16,9 @@
 
 Use the sidebar or Home search. Search accepts tool names, identifiers and selected capability keywords in English and Chinese. Home can suggest a destination for pasted text; the destination can be changed before executing.
 
-The evidence inbox tracks loaded files for the current session. Tools accept their supported combinations of file selection, drag-and-drop, paste and analyzer handoff. Clipboard access depends on browser permission and context; normal text paste remains available.
+Home accepts files through selection, drag-and-drop and paste. When several files arrive together, Home opens the first and keeps the entire batch in the Evidence Inbox for the current session. From the inbox, choose **Detect and open automatically** or search for a specific tool under **Open with**.
+
+Automatic routing checks up to the first 64 KiB of each file. When the prefix is inconclusive, filename and MIME hints help select a tool. The analyzer validates the format when it opens the file. Clipboard access depends on browser permission and context, and normal text paste remains available.
 
 ## 3. Inspect a file / 检查文件
 
@@ -40,7 +42,9 @@ Open **Binary** or **Firmware**, inspect discovered objects and their boundary c
 
 ### Database → records → recovery candidates
 
-Open **SQLite**, browse live tables and inspect the available forensic pages. Recovery candidates and historical WAL content have separate provenance and limitations. Preserve an original copy before enabling database edits or exporting a changed database.
+Select the SQLite database and its WAL/SHM files together. Home and clipboard import can open the set in SQLite, and the Evidence Inbox can reopen the set from any matched file in the original selection. SQLite matches names such as `case.db` and `case.db-wal` in the same relative directory when the browser supplies one. It skips unrelated and ambiguous companions.
+
+Open **SQLite** to browse live tables and inspect the available forensic pages. Recovery candidates and historical WAL content have separate provenance and limitations. Preserve an original copy before enabling database edits or exporting a changed database.
 
 ### Chinese text → converted text
 

@@ -58,40 +58,57 @@ export type ToolRuntime = {
  * `active` so a superseded run never writes results into a hidden, switched-away tool.
  */
 export function useToolRuntime(toolId: ToolId, active: boolean): ToolRuntime {
-  const managedRef = useRef<ManagedTask>(createManagedTask());
-  const guardRef = useRef<RunGuard>(createRunGuard(() => activeRef.current));
-  const statusRef = useRef<ToolRuntimeStatus>("idle");
+  const [managed] = useState(createManagedTask);
+  const mounted = useRef(true);
   const activeRef = useRef(active);
-  const disposeFns = useRef(new Set<() => void>());
+  const [guard] = useState(() => createRunGuard(() => mounted.current && activeRef.current));
+  const [disposeFns] = useState(() => new Set<() => void>());
   const [status, setStatus] = useState<ToolRuntimeStatus>("idle");
   const [error, setError] = useState<ToolErrorInfo | null>(null);
 
-  statusRef.current = status;
   activeRef.current = active;
 
-  useEffect(() => () => {
-    managedRef.current.dispose();
-    for (const fn of disposeFns.current) {
-      try {
-        fn();
-      } catch {
-        // disposal hooks are best-effort
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      guard.next();
+      managed.abortAll();
+      for (const fn of disposeFns) {
+        try {
+          fn();
+        } catch {
+          // Disposal hooks are best-effort.
+        }
       }
-    }
-  }, []);
+      disposeFns.clear();
+    };
+  }, [disposeFns, guard, managed]);
+
+  const cancel = useCallback(() => {
+    guard.next();
+    managed.abortAll();
+    setStatus(current => current === "running" ? "idle" : current);
+  }, [guard, managed]);
+
+  useEffect(() => {
+    if (!active) cancel();
+  }, [active, cancel]);
 
   const run = useCallback(
     async <T,>(task: ToolRuntimeRunTask<T>, options?: ToolRuntimeRunOptions): Promise<T> => {
-      const requestId = guardRef.current.next();
-      const controller = managedRef.current.register();
+      if (!mounted.current || !activeRef.current) throw new DOMException("Task cancelled", "AbortError");
+      const requestId = guard.next();
+      const controller = managed.register();
       setStatus("running");
       setError(null);
       try {
         const result = await task({ signal: controller.signal, requestId });
-        if (guardRef.current.isCurrent(requestId)) setStatus("success");
+        if (controller.signal.aborted || !guard.isCurrent(requestId)) throw new DOMException("Task cancelled", "AbortError");
+        setStatus("success");
         return result;
       } catch (caught) {
-        const superseded = !guardRef.current.isCurrent(requestId);
+        const superseded = !guard.isCurrent(requestId);
         const aborted = caught instanceof DOMException && caught.name === "AbortError";
         if (!superseded) {
           if (aborted) setStatus("idle");
@@ -102,27 +119,22 @@ export function useToolRuntime(toolId: ToolId, active: boolean): ToolRuntime {
         }
         throw caught;
       } finally {
-        managedRef.current.release(controller);
+        managed.release(controller);
       }
     },
-    [toolId]
+    [guard, managed, toolId]
   );
 
   const commit = useCallback(
-    <T,>(requestId: number, fn: () => T): T | undefined => guardRef.current.commit(requestId, fn),
-    []
+    <T,>(requestId: number, fn: () => T): T | undefined => guard.commit(requestId, fn),
+    [guard]
   );
 
   const reset = useCallback(() => {
-    guardRef.current.next();
-    managedRef.current.abortAll();
+    cancel();
     setStatus("idle");
     setError(null);
-  }, []);
-
-  const cancel = useCallback(() => {
-    managedRef.current.abortAll();
-  }, []);
+  }, [cancel]);
 
   const warn = useCallback(
     (message: string, stage = "analysis") => {
@@ -133,13 +145,13 @@ export function useToolRuntime(toolId: ToolId, active: boolean): ToolRuntime {
   );
 
   const registerDispose = useCallback((fn: () => void) => {
-    disposeFns.current.add(fn);
+    disposeFns.add(fn);
     return () => {
-      disposeFns.current.delete(fn);
+      disposeFns.delete(fn);
     };
-  }, []);
+  }, [disposeFns]);
 
-  return { status, error, run, commit, reset, cancel, warn, registerDispose, managed: managedRef.current };
+  return { status, error, run, commit, reset, cancel, warn, registerDispose, managed };
 }
 
 /**
@@ -151,6 +163,6 @@ export function useToolRuntime(toolId: ToolId, active: boolean): ToolRuntime {
 export function useStaleRunGuard(active: boolean): RunGuard {
   const activeRef = useRef(active);
   activeRef.current = active;
-  const guardRef = useRef<RunGuard>(createRunGuard(() => activeRef.current));
-  return guardRef.current;
+  const [guard] = useState(() => createRunGuard(() => activeRef.current));
+  return guard;
 }

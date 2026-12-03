@@ -74,6 +74,10 @@ describe("localized analysis presentation",()=>{
     expect(["CRC mismatch", "private-use chunk"].map(text => localizeAnalysisText(text)).join("；")).toBe("CRC 校验不一致；私有数据块");
     expect(findingPresentation({level:"info",title:"PNG text metadata",detail:"External private-use chunk; CRC mismatch"}).detail).toBe("External private-use chunk; CRC mismatch");
     expect(localizeAnalysisText("Partition 2 starts beyond image size.")).toBe("分区 2 的起点超出镜像文件范围。");
+    expect(localizeAnalysisText("Extended partition 1 has a cyclic EBR link at LBA 50.")).toBe("扩展分区 1 的 EBR 链在 LBA 50 形成循环，已停止遍历。");
+    expect(localizeAnalysisText("Primary GPT header CRC32 mismatch; using the validated backup GPT at LBA 127.")).toBe("主 GPT 文件头 CRC32 不匹配；已使用 LBA 127 的有效备份表。");
+    expect(statusPresentation("GPT header CRC32", "Valid")).toEqual({ value: "有效", level: "success" });
+    expect(statusPresentation("GPT source", "Backup")).toEqual({ value: "备份表", level: "warn" });
     expect(localizeAnalysisText("Removed 123 B after the logical PNG end marker.")).toBe("在副本中移除 PNG 逻辑结束标记后的 123 B。");
   });
   it("classifies real PNG CRC errors as danger without duplicating the same error as a private chunk",()=>{

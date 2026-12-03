@@ -28,7 +28,7 @@ The exact upstream revisions, byte counts and SHA-256 values live in [`dataSourc
 
 | Dataset | Recorded source | Notice |
 | --- | --- | --- |
-| IPv4 regions | `lionsoul2014/ip2region` | Included upstream licensing notice; source attribution remains with upstream |
+| IPv4 and IPv6 regions | `lionsoul2014/ip2region` | Included upstream licensing notice and source attribution |
 | Mobile prefixes | `pangongzi/phone` | **The pinned upstream `LICENSE` file is empty.** The package preserves that file and an explicit `phone-UPSTREAM.txt` notice. No MIT/Apache permission is inferred from an empty file. |
 | Administrative areas | `xihan123/gb2260` | Included CC0 notice from the recorded revision |
 

@@ -23,9 +23,7 @@ import React from "react";
 import { createPortal } from "react-dom";
 import { AButton } from "./ui";
 import { acceptsClipboardFile, filesFromClipboard, insertClipboardText, readClipboardPayload, requestClipboardImport } from "../utils/clipboardImport";
-import { analyzerForArtifact } from "../core/analyzerRouting";
-import { dispatchToolHandoff } from "../core/toolHandoff";
-import { captureEvidence } from "../core/evidence/inbox";
+import { analyzerForCapturedFile, captureEvidence, handoffCapturedEvidence } from "../core/evidence/inbox";
 import { rememberEvidenceFiles } from "../features/reporter/evidence";
 import { launchTarget } from "../core/launchTarget";
 import { saveHomeToolDraft } from "../app/useHomeToolDraft";
@@ -58,39 +56,40 @@ export function ClipboardImport({ activeTool, english, enabled, onSelectTool, on
   state.current = { activeTool, english, enabled, onSelectTool };
   const operation = React.useRef(0);
   const root = () => document.querySelector<HTMLElement>(`[data-tool-id="${state.current.activeTool}"]:not([hidden])`);
-  const importFiles = React.useCallback(async (files: File[]) => {
+  const importFiles = React.useCallback(async (files: File[], request?: number) => {
     if (!files.length || !state.current.enabled) return;
-    const run = ++operation.current;
+    const run = request ?? ++operation.current;
     const initialTool = state.current.activeTool;
     const file = files[0];
-    const bytes = new Uint8Array(await file.slice(0, 65536).arrayBuffer());
-    if (run !== operation.current || initialTool !== state.current.activeTool) return;
-    const target = analyzerForArtifact({ label: file.name, mime: file.type, bytes });
     captureEvidence(files, "paste", "home");
+    const { target, fromContent } = await analyzerForCapturedFile(file);
+    if (run !== operation.current || !state.current.enabled || initialTool !== state.current.activeTool) return;
     const input = root()?.querySelector<HTMLInputElement>('input[type="file"]:not([webkitdirectory]):not(:disabled)');
-    const useCurrent = initialTool !== "home" && (initialTool === target || ["hash", "binary", "firmware", "bulk"].includes(initialTool) || Boolean(input && acceptsClipboardFile(input.accept, file)));
+    const useCurrent = initialTool !== "home" && (initialTool === target
+      || ["hash", "binary", "firmware", "bulk"].includes(initialTool)
+      || (!fromContent && Boolean(input && acceptsClipboardFile(input.accept, file))));
     if (input && useCurrent) {
       const transfer = new DataTransfer();
       (input.multiple ? files : [file]).forEach((file) => transfer.items.add(file));
       input.files = transfer.files;
       input.dispatchEvent(new Event("change", { bubbles: true }));
     } else {
-      dispatchToolHandoff({ sourceTool: initialTool, targetTool: target, file, label: file.name });
+      handoffCapturedEvidence(file, initialTool, target);
       state.current.onSelectTool(target);
       requestAnimationFrame(() => rememberEvidenceFiles(document.querySelector(`[data-tool-id="${target}"]`), [file]));
     }
     setMultiple(files.length > 1);
-    setNotice(state.current.english ? (files.length > 1 ? `${files.length} files pasted. The first is open; all are available in Files.` : `Pasted ${file.name}`) : (files.length > 1 ? `已粘贴 ${files.length} 个文件。首个文件已打开，全部文件可在“文件”中继续分析。` : `已粘贴 ${file.name}`));
+    setNotice(state.current.english ? (files.length > 1 ? `${files.length} files pasted. All are available in Evidence Inbox.` : `Pasted ${file.name}`) : (files.length > 1 ? `已粘贴 ${files.length} 个文件，全部可在证据收件箱中查看。` : `已粘贴 ${file.name}`));
   }, []);
   const read = React.useCallback(async () => {
     setMenu(null);
+    if (!state.current.enabled) return;
+    const request = ++operation.current;
+    const tool = state.current.activeTool;
     try {
-      if (!state.current.enabled) return;
-      const request = ++operation.current;
-      const tool = state.current.activeTool;
       const { files, text } = await readClipboardPayload();
-      if (request !== operation.current || tool !== state.current.activeTool) return;
-      if (files.length) { await importFiles(files); return; }
+      if (request !== operation.current || tool !== state.current.activeTool || !state.current.enabled) return;
+      if (files.length) { await importFiles(files, request); return; }
       if (text) {
         const focused = document.activeElement;
         const editable = focused instanceof HTMLTextAreaElement || focused instanceof HTMLInputElement && ["text", "search", "url", "tel", "password"].includes(focused.type);
@@ -102,6 +101,7 @@ export function ClipboardImport({ activeTool, english, enabled, onSelectTool, on
       setMultiple(false);
       setNotice(state.current.english ? "No supported clipboard content. Copy an image or file, then try Ctrl/Cmd+V." : "剪贴板没有可读取的内容。请复制图片或文件，再按 Ctrl/Cmd+V。");
     } catch {
+      if (request !== operation.current || tool !== state.current.activeTool || !state.current.enabled) return;
       setMultiple(false);
       setNotice(state.current.english ? "Clipboard access is unavailable. Click the page and press Ctrl/Cmd+V, or choose a file." : "浏览器暂未允许读取剪贴板。请点击页面后按 Ctrl/Cmd+V，或直接选择文件。");
     }
@@ -138,7 +138,10 @@ export function ClipboardImport({ activeTool, english, enabled, onSelectTool, on
     window.addEventListener("scroll", close, true);
     return () => { document.removeEventListener("pointerdown", close); window.removeEventListener("keydown", escape); window.removeEventListener("scroll", close, true); };
   }, [menu]);
-  React.useEffect(() => { setMenu(null); }, [activeTool]);
+  React.useEffect(() => {
+    operation.current += 1;
+    setMenu(null);
+  }, [activeTool, enabled]);
   React.useEffect(() => {
     if (!notice || multiple) return;
     const timer = window.setTimeout(() => setNotice(""), 6000);

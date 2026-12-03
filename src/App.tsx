@@ -66,12 +66,17 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [settingsInitialized, setSettingsInitialized] = React.useState(false);
   React.useEffect(() => { if (settingsOpen) setSettingsInitialized(true); }, [settingsOpen]);
-  const { cacheClearArmed, cacheClearError, setCacheClearError, clearLocalWorkspace } = useCacheClear(settingsOpen);
+  const { cacheClearArmed, cacheClearError, clearLocalWorkspace } = useCacheClear(settingsOpen);
   const [reporterOpen, setReporterOpen] = React.useState(false);
   const [toolLinkMessage, setToolLinkMessage] = React.useState("");
   const [evidenceInboxOpen, setEvidenceInboxOpen] = React.useState(false);
-  const { reportAddBusy, reportAddAbortRef, setReportAddBusy, caseNotes, setCaseNotes, caseReportMeta, setCaseReportMeta, defaultExportFormat, setDefaultExportFormat, autoSaveEvidence, setAutoSaveEvidence, addCurrentToolToReport, updateCaseNote, deleteCaseNote, clearCaseNotes } = useCaseReport({ activeTool, active, lang, setReporterOpen, setToolLinkMessage });
-  const { commandOpen, setCommandOpen, commandQuery, setCommandQuery, openSettingsPanel, openCommandPalette, shouldIgnoreBackdropClick, filteredCommands } = useCommandPalette({ activeTool, lang, sidebarCollapsed, setSidebarCollapsed, detailsExpanded, setDetailsExpanded, caseNotesCount: caseNotes.length, setActiveTool, setReporterOpen, setThemeMode, setCacheClearError, settingsOpen, setSettingsOpen });
+  const { reportAddBusy, cancelReportAdd, caseNotes, unreadableCaseNoteCount, setCaseNotes, caseReportMeta, setCaseReportMeta, defaultExportFormat, setDefaultExportFormat, autoSaveEvidence, setAutoSaveEvidence, addCurrentToolToReport, updateCaseNote, deleteCaseNote, clearCaseNotes } = useCaseReport({ activeTool, active, lang, setReporterOpen, setToolLinkMessage });
+  const { commandOpen, closeCommandPalette, runCommand, commandQuery, setCommandQuery, openSettingsPanel, settingsStartPage, openCommandPalette, shouldIgnoreBackdropClick, filteredCommands } = useCommandPalette({
+    activeTool, lang, sidebarCollapsed, setSidebarCollapsed, detailsExpanded, setDetailsExpanded,
+    caseNotesCount: caseNotes.length, setActiveTool, setReporterOpen, setThemeMode, settingsOpen, setSettingsOpen,
+    activeIsFavorite, onToggleFavorite: toggleFavoriteTool,
+    enabled: acceptedLegalVersion === legalVersion && !settingsOpen && !reporterOpen && !evidenceInboxOpen && !pendingToolClose,
+  });
 
   const t = copy[lang];
   React.useEffect(() => { setUiLang(lang); }, [lang]);
@@ -174,13 +179,10 @@ export function App() {
         isNarrowShell ? "shell-narrow" : ""
       ].filter(Boolean).join(" ")}
     >
-      <a className="skip-link" href="#main-content">
-        {t.skipToContent}
-      </a>
+      {!commandOpen && <a className="skip-link" href="#main-content">{t.skipToContent}</a>}
       <aside
         className="tool-sidebar"
-        aria-hidden={sidebarCollapsed ? true : undefined}
-        inert={sidebarCollapsed ? true : undefined}
+        inert={sidebarCollapsed || commandOpen}
       >
         <Sidebar
           t={t}
@@ -201,12 +203,13 @@ export function App() {
         <button
           className="sidebar-scrim"
           type="button"
+          inert={commandOpen}
           aria-label={t.collapseSidebar}
           onClick={() => setSidebarCollapsed(true)}
         />
       )}
 
-      <main className="tool-main" id="main-content" tabIndex={-1}>
+      <main className="tool-main" id="main-content" tabIndex={-1} inert={commandOpen}>
         <div className="app-top-region">
           <Topbar
           t={t}
@@ -218,6 +221,8 @@ export function App() {
           onToggleCollapsed={() => setSidebarCollapsed(!sidebarCollapsed)}
           toolLinkMessage={toolLinkMessage}
           onCopyLink={copyCurrentToolLink}
+          activeIsFavorite={activeIsFavorite}
+          onToggleFavorite={() => toggleFavoriteTool(activeTool)}
           reportAddBusy={reportAddBusy}
           caseNotesCount={caseNotes.length}
           onAddToReport={addCurrentToolToReport}
@@ -282,7 +287,13 @@ export function App() {
         </section>
       </main>
 
-      <ClipboardImport activeTool={activeTool} english={lang === "en"} enabled={acceptedLegalVersion === legalVersion} onSelectTool={setActiveTool} onOpenFiles={() => setEvidenceInboxOpen(true)} />
+      <ClipboardImport
+        activeTool={activeTool}
+        english={lang === "en"}
+        enabled={acceptedLegalVersion === legalVersion && !settingsOpen && !reporterOpen && !evidenceInboxOpen && !pendingToolClose && !commandOpen}
+        onSelectTool={setActiveTool}
+        onOpenFiles={() => setEvidenceInboxOpen(true)}
+      />
 
       <LegalConsentModal
         t={t}
@@ -312,13 +323,12 @@ export function App() {
         <React.Suspense fallback={<div className="tool-loading-state" role="status" aria-live="polite">{t.loadingTool}</div>}>
           <CaseReporter
             notes={caseNotes}
+            unreadableNoteCount={unreadableCaseNoteCount}
             meta={caseReportMeta}
             t={t}
             defaultExportFormat={defaultExportFormat}
             onClose={() => {
-              reportAddAbortRef.current?.abort();
-              reportAddAbortRef.current = null;
-              setReportAddBusy(false);
+              cancelReportAdd();
               setReporterOpen(false);
             }}
             onMetaChange={setCaseReportMeta}
@@ -326,6 +336,7 @@ export function App() {
             onDeleteNote={deleteCaseNote}
             onClear={clearCaseNotes}
             onImport={(bundle) => {
+              cancelReportAdd();
               setCaseNotes(bundle.notes);
               setCaseReportMeta(bundle.meta);
             }}
@@ -337,6 +348,7 @@ export function App() {
         <React.Suspense fallback={<div className="tool-loading-state" role="status" aria-live="polite">{t.loadingTool}</div>}>
           <SettingsModal
             open={settingsOpen}
+            startPage={settingsStartPage}
             lang={lang}
             t={t}
             themeMode={themeMode}
@@ -370,13 +382,9 @@ export function App() {
           query={commandQuery}
           commands={filteredCommands}
           onQueryChange={setCommandQuery}
-          onClose={() => setCommandOpen(false)}
-          shouldIgnoreBackdropClose={() => shouldIgnoreBackdropClick("command")}
-          onRun={(command) => {
-            command.run();
-            setCommandOpen(false);
-            setCommandQuery("");
-          }}
+          onClose={() => closeCommandPalette()}
+          shouldIgnoreBackdropClose={shouldIgnoreBackdropClick}
+          onRun={runCommand}
         />
       )}
 
@@ -385,7 +393,10 @@ export function App() {
         onClose={() => setEvidenceInboxOpen(false)}
         t={t}
         lang={lang}
-        onOpenTool={(toolId) => setActiveTool(toolId)}
+        onOpenTool={(toolId) => {
+          setEvidenceInboxOpen(false);
+          setActiveTool(toolId);
+        }}
       />
 
     </div>

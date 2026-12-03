@@ -82,6 +82,9 @@ export function CryptoTool({ t, services, active = true }: { t: (typeof copy)["z
   const hasResult = output.length > 0;
   const inputLimit = operation === "caesar-all" ? MAX_BRUTEFORCE_INPUT_CHARS : MAX_CRYPTO_INPUT_CHARS;
   const inputTooLarge = input.length > inputLimit;
+  const invalidAffine = selectedOperation.parameter === "affine"
+    && (!Number.isInteger(affineA) || !Number.isInteger(affineB) || affineA % 2 === 0 || affineA % 13 === 0);
+  const invalidVigenere = selectedOperation.parameter === "key" && !/[a-z]/i.test(key);
 
   const invalidateResult = () => setOutput("");
 
@@ -103,7 +106,7 @@ export function CryptoTool({ t, services, active = true }: { t: (typeof copy)["z
   }, [affineA, affineB, key, operation, rails, services, shift]);
 
   const run = () => {
-    if (!active || inputTooLarge) return;
+    if (!active || inputTooLarge || invalidAffine || invalidVigenere) return;
     setOutput(transform(input));
   };
   const clear = () => {
@@ -115,9 +118,9 @@ export function CryptoTool({ t, services, active = true }: { t: (typeof copy)["z
     setInput(output);
     setOutput("");
   };
-  const caesarRows = active && operation === "caesar-all"
-    ? Array.from({ length: 26 }, (_, index) => ({ shift: index, value: services.caesar(input, index) }))
-    : [];
+  const caesarRows = React.useMemo(() => active && hasResult && operation === "caesar-all"
+    ? Array.from({ length: 26 }, (_, shift) => ({ shift, value: services.caesar(input, shift) }))
+    : [], [active, hasResult, input, operation, services]);
 
   return (
     <div className={`tool-grid crypto-simple-workbench ${hasInput || hasResult ? "has-crypto" : "empty-crypto"}`}>
@@ -155,8 +158,11 @@ export function CryptoTool({ t, services, active = true }: { t: (typeof copy)["z
           <AutoTextarea value={input} onChange={(event) => { setInput(event.target.value); invalidateResult(); }} placeholder={t.textPlaceholder} />
         </label>
         {inputTooLarge && <div className="empty-state error-state" role="alert">{english ? `Input is limited to ${Math.round(inputLimit / 1024)} KiB for this operation.` : `此操作最多处理 ${Math.round(inputLimit / 1024)} KiB 输入。`}</div>}
+        {(invalidAffine || invalidVigenere) && <p className="empty-state error-state" role="alert">
+          {invalidAffine ? t.cryptoAffineKeyError : t.cryptoVigenereKeyError}
+        </p>}
         <div className="crypto-simple-primary-action">
-          <AButton variant="filled" disabled={!hasInput || inputTooLarge} onClick={run}>{t.run}</AButton>
+          <AButton variant="filled" disabled={!hasInput || inputTooLarge || invalidAffine || invalidVigenere} onClick={run}>{t.run}</AButton>
         </div>
       </section>
 
@@ -179,7 +185,7 @@ export function CryptoTool({ t, services, active = true }: { t: (typeof copy)["z
                     <tr key={row.shift}>
                       <td>{row.shift}</td>
                       <td className="mono-cell">{row.value}</td>
-                      <td><AButton variant="text" onClick={() => { setInput(row.value); setOutput(""); setOperation("caesar"); setShift(row.shift); }}>{t.sourceRole}</AButton></td>
+                      <td><AButton variant="text" onClick={() => void copyText(row.value)}>{t.copy}</AButton><AButton variant="text" onClick={() => { setInput(row.value); setOutput(""); setOperation("caesar"); setShift((26 - row.shift) % 26); }}>{t.sourceRole}</AButton></td>
                     </tr>
                   ))}
                 </tbody>

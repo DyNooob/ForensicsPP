@@ -20,10 +20,6 @@
  */
 
 import type { Plugin } from "vite";
-import { readFileSync } from "node:fs";
-import { gzipSync } from "node:zlib";
-import { createHash } from "node:crypto";
-import { fileURLToPath } from "node:url";
 
 /** Bundle analyzers as self-contained Blob workers, including nested PDF workers. */
 export function offlineRuntimePlugin(): Plugin {
@@ -49,19 +45,6 @@ export function offlineRuntimePlugin(): Plugin {
         code = code.replace('import pdfWorkerUrl from "./pdfjs.worker.ts?worker&url";', 'import OfflinePdfWorker from "./pdfjs.worker.ts?worker&inline";');
         code = code.replace('pdfjs.GlobalWorkerOptions.workerSrc = typeof window === "undefined"', 'if (typeof Worker !== "undefined") pdfjs.GlobalWorkerOptions.workerPort = new OfflinePdfWorker();\n    else pdfjs.GlobalWorkerOptions.workerSrc = typeof window === "undefined"');
         code = code.replace(': pdfWorkerUrl;', ': "";');
-      }
-      if (id.endsWith("/features/lookup/dataPacks.ts")) {
-        const root = new URL("../", import.meta.url);
-        const packs = JSON.parse(readFileSync(new URL("src/features/lookup/dataSources.json", root), "utf8"));
-        const embedded: Record<string, string> = {};
-        for (const [key, pack] of Object.entries(packs) as Array<[string, { sha256: string; bytes: number }]>) {
-          const bytes = readFileSync(fileURLToPath(new URL(`release/lookup-data/${pack.sha256}`, root)));
-          if (bytes.length !== pack.bytes || createHash("sha256").update(bytes).digest("hex") !== pack.sha256) throw new Error(`Offline lookup checksum mismatch: ${key}`);
-          embedded[key] = `data:application/octet-stream;base64,${gzipSync(bytes, { level: 9 }).toString("base64")}`;
-        }
-        code = code.replace('const response = await fetch(request, { cache: "force-cache", signal: controller.signal });', 'const packedResponse = await fetch(request, { signal: controller.signal }); const response = new Response(packedResponse.body!.pipeThrough(new DecompressionStream("gzip")));');
-        imports.push(`const offlineLookupPacks = ${JSON.stringify(embedded)};`);
-        code = code.replace('url: lookupDataPackUrl(pack)', 'url: offlineLookupPacks[id as keyof typeof offlineLookupPacks]');
       }
       return code === source ? undefined : { code: imports.join("\n") + "\n" + code, map: null };
     }

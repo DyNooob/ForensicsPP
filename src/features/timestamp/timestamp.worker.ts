@@ -19,21 +19,23 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { parseTimestampCandidates } from "./analyzer";
+import { parseTimestampBatch } from "./analyzer";
+import { decodeTextWithBom } from "../../utils/textEncoding";
 
 export type TimestampWorkerRequest = {
-  source: string;
+  source: string | File;
   name: string;
+  limit?: number;
+  sourceId?: string;
 };
 
-export type TimestampWorkerResult = {
-  events: ReturnType<typeof parseTimestampCandidates>;
-};
+export type TimestampWorkerResult = ReturnType<typeof parseTimestampBatch>;
 
-self.onmessage = (event: MessageEvent<TimestampWorkerRequest>) => {
+self.onmessage = async (event: MessageEvent<TimestampWorkerRequest>) => {
   try {
-    const { source, name } = event.data;
-    const result: TimestampWorkerResult = { events: parseTimestampCandidates(source, name) };
+    const { source, name, limit, sourceId } = event.data;
+    const text = typeof source === "string" ? source : decodeTextWithBom(new Uint8Array(await source.arrayBuffer()));
+    const result = parseTimestampBatch(text, name, limit, sourceId);
     self.postMessage({ type: "result", result });
   } catch (caught) {
     self.postMessage({ type: "error", error: caught instanceof Error ? caught.message : String(caught) });

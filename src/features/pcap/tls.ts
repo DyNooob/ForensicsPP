@@ -20,8 +20,15 @@
  */
 
 import CryptoJS from "crypto-js";
-import type { PcapTcpStream, PcapTcpStreamSegment, PcapTlsHandshake } from "../../models";
-import { sha256Bytes } from "../../utils/hash";
+import type { PcapTcpStream, PcapTcpStreamSegment, PcapTlsCertificate, PcapTlsHandshake } from "../../models";
+import { sha256Bytes } from "../../utils/sha256";
+import { parseX509Certificate } from "../../utils/x509";
+import { contiguousTcpRuns, frameNumbersForRange, joinCapturedBytes, segmentAtOffset } from "./tcpSegments";
+
+const MAX_HANDSHAKES_PER_DIRECTION = 128;
+const MAX_CERTIFICATES = 32;
+
+type HandshakeRecord = { bytes: Uint8Array; offset: number; version: number };
 
 function uint16(bytes: Uint8Array, offset: number) {
   return offset + 2 <= bytes.length ? (bytes[offset] << 8) | bytes[offset + 1] : -1;
@@ -47,23 +54,6 @@ function isGrease(value: number) {
 
 function md5Text(value: string) {
   return CryptoJS.MD5(value).toString();
-}
-
-function directionSegments(stream: PcapTcpStream, direction: "a-to-b" | "b-to-a") {
-  return stream.segments.filter((segment) => segment.direction === direction)
-    .slice()
-    .sort((left, right) => left.streamOffset - right.streamOffset || left.packetNo - right.packetNo);
-}
-
-function concatSegments(segments: PcapTcpStreamSegment[]) {
-  const size = segments.reduce((sum, segment) => sum + segment.bytes.length, 0);
-  const bytes = new Uint8Array(size);
-  let cursor = 0;
-  for (const segment of segments) {
-    bytes.set(segment.bytes, cursor);
-    cursor += segment.bytes.length;
-  }
-  return bytes;
 }
 
 function extensionList(bytes: Uint8Array, offset: number, length: number) {
@@ -166,82 +156,69 @@ function serverHello(body: Uint8Array) {
 }
 
 function parseCertificates(body: Uint8Array) {
-  const certificates: Array<{ size: number; sha256: string }> = [];
-  const parseList = (start: number, listLength: number, tls13: boolean) => {
-    let cursor = start;
-    const end = Math.min(body.length, start + listLength);
-    while (cursor + 3 <= end && certificates.length < 32) {
-      const size = uint24(body, cursor);
-      cursor += 3;
-      if (size <= 0 || cursor + size > end) break;
-      const der = body.slice(cursor, cursor + size);
-      certificates.push({ size, sha256: sha256Bytes(der) });
-      cursor += size;
-      if (tls13) {
-        if (cursor + 2 > end) break;
-        const extLength = uint16(body, cursor);
-        cursor += 2 + Math.max(0, extLength);
-      }
-    }
-  };
-  const tls12Length = uint24(body, 0);
-  if (tls12Length >= 0 && tls12Length <= body.length - 3) parseList(3, tls12Length, false);
-  if (!certificates.length && body.length >= 4) {
-    const contextLength = body[0];
-    const listOffset = 1 + contextLength;
-    const listLength = uint24(body, listOffset);
-    if (listLength >= 0 && listOffset + 3 + listLength <= body.length) parseList(listOffset + 3, listLength, true);
+  const certificates: PcapTlsCertificate[] = [];
+  const hasListAt = (offset: number) => offset + 3 <= body.length && uint24(body, offset) === body.length - offset - 3;
+  // TLS 1.3 adds a request context before the certificate vector and extensions after each entry.
+  const tls13 = !hasListAt(0);
+  const listOffset = tls13 ? 1 + (body[0] ?? 0) : 0;
+  if (!hasListAt(listOffset)) return { certificates, certificatesPartial: true };
+
+  let cursor = listOffset + 3;
+  while (cursor < body.length && certificates.length < MAX_CERTIFICATES) {
+    const size = uint24(body, cursor);
+    const start = cursor + 3;
+    const end = start + size;
+    if (size <= 0 || end > body.length) break;
+    const extensionSize = tls13 ? uint16(body, end) : 0;
+    const next = tls13 ? end + 2 + extensionSize : end;
+    if (extensionSize < 0 || next > body.length) break;
+
+    const der = body.subarray(start, end);
+    certificates.push({ size, sha256: sha256Bytes(der), ...parseX509Certificate(der) });
+    cursor = next;
   }
-  return certificates;
+  return { certificates, certificatesPartial: cursor < body.length || undefined };
 }
 
-function parseHandshakeDirection(stream: PcapTcpStream, direction: "a-to-b" | "b-to-a") {
-  const segments = directionSegments(stream, direction);
-  if (!segments.length) return [] as PcapTlsHandshake[];
-  const bytes = concatSegments(segments);
-  const handshakeChunks: Uint8Array[] = [];
-  const recordVersions: number[] = [];
+function parseHandshakeRecords(
+  stream: PcapTcpStream, direction: PcapTlsHandshake["direction"], segments: PcapTcpStreamSegment[],
+  records: HandshakeRecord[], result: PcapTlsHandshake[],
+) {
+  const handshakeBytes = joinCapturedBytes(records);
+  let recordIndex = 0;
+  let recordStart = 0;
   let cursor = 0;
-  while (cursor + 5 <= bytes.length) {
-    const contentType = bytes[cursor];
-    const recordVersion = uint16(bytes, cursor + 1);
-    const size = uint16(bytes, cursor + 3);
-    const plausibleType = contentType >= 20 && contentType <= 24;
-    const plausibleVersion = recordVersion >= 0x0300 && recordVersion <= 0x0304;
-    const plausibleSize = size >= 0 && size <= 18_432;
-    if (!plausibleType || !plausibleVersion || !plausibleSize) {
-      cursor += 1;
-      continue;
-    }
-    if (cursor + 5 + size > bytes.length) break;
-    if (contentType === 22) {
-      handshakeChunks.push(bytes.slice(cursor + 5, cursor + 5 + size));
-      recordVersions.push(recordVersion);
-    }
-    cursor += 5 + size;
-  }
-  if (!handshakeChunks.length) return [];
-  const total = handshakeChunks.reduce((sum, item) => sum + item.length, 0);
-  const handshakeBytes = new Uint8Array(total);
-  let target = 0;
-  handshakeChunks.forEach((item) => { handshakeBytes.set(item, target); target += item.length; });
-  const result: PcapTlsHandshake[] = [];
-  cursor = 0;
   const source = direction === "a-to-b" ? stream.endpointA : stream.endpointB;
   const destination = direction === "a-to-b" ? stream.endpointB : stream.endpointA;
-  const timestamp = segments[0].timestamp;
-  while (cursor + 4 <= handshakeBytes.length && result.length < 128) {
+  while (cursor + 4 <= handshakeBytes.length && result.length < MAX_HANDSHAKES_PER_DIRECTION) {
     const type = handshakeBytes[cursor];
     const size = uint24(handshakeBytes, cursor + 1);
     if (size < 0 || cursor + 4 + size > handshakeBytes.length) break;
-    const body = handshakeBytes.slice(cursor + 4, cursor + 4 + size);
+    const body = handshakeBytes.subarray(cursor + 4, cursor + 4 + size);
+    while (cursor >= recordStart + records[recordIndex].bytes.length) {
+      recordStart += records[recordIndex].bytes.length;
+      recordIndex += 1;
+    }
+    const record = records[recordIndex];
+    const start = record.offset + cursor - recordStart;
+    const segment = segmentAtOffset(segments, start);
+    let lastRecordIndex = recordIndex;
+    let lastRecordStart = recordStart;
+    const end = cursor + 4 + size;
+    while (end > lastRecordStart + records[lastRecordIndex].bytes.length) {
+      lastRecordStart += records[lastRecordIndex].bytes.length;
+      lastRecordIndex += 1;
+    }
+    const rawEnd = records[lastRecordIndex].offset + end - lastRecordStart;
     const base = {
       streamKey: stream.key,
       direction,
-      timestamp,
+      timestamp: segment.timestamp,
+      packetNo: segment.packetNo,
+      frameNumbers: frameNumbersForRange(segments, cursor === recordStart ? start - 5 : start, rawEnd),
       source,
       destination,
-      recordVersion: versionName(recordVersions[0] ?? 0)
+      recordVersion: versionName(record.version)
     };
     if (type === 1) {
       const parsed = clientHello(body);
@@ -294,7 +271,6 @@ function parseHandshakeDirection(stream: PcapTcpStream, direction: "a-to-b" | "b
         });
       }
     } else if (type === 11) {
-      const certificates = parseCertificates(body);
       result.push({
         ...base,
         type: "Certificate",
@@ -303,10 +279,53 @@ function parseHandshakeDirection(stream: PcapTcpStream, direction: "a-to-b" | "b
         alpn: [],
         cipherSuites: [],
         extensions: [],
-        certificates
+        ...parseCertificates(body)
       });
     }
     cursor += 4 + size;
+  }
+}
+
+function parseContiguousSegments(
+  stream: PcapTcpStream, direction: PcapTlsHandshake["direction"], segments: PcapTcpStreamSegment[], result: PcapTlsHandshake[],
+) {
+  const bytes = joinCapturedBytes(segments);
+  const startOffset = segments[0].streamOffset;
+  const records: HandshakeRecord[] = [];
+  const finishRecords = () => {
+    if (!records.length) return;
+    parseHandshakeRecords(stream, direction, segments, records, result);
+    records.length = 0;
+  };
+
+  for (let cursor = 0; cursor + 5 <= bytes.length && result.length < MAX_HANDSHAKES_PER_DIRECTION;) {
+    const type = bytes[cursor];
+    const version = uint16(bytes, cursor + 1);
+    const length = uint16(bytes, cursor + 3);
+    if (type < 20 || type > 24 || version < 0x0300 || version > 0x0304 || length > 18_432) {
+      finishRecords();
+      cursor += 1;
+      continue;
+    }
+
+    const payloadStart = cursor + 5;
+    const end = payloadStart + length;
+    if (end > bytes.length) break;
+    if (type === 22 && length > 0) {
+      records.push({ bytes: bytes.subarray(payloadStart, end), offset: startOffset + payloadStart, version });
+    } else {
+      finishRecords();
+    }
+    cursor = end;
+  }
+  finishRecords();
+}
+
+function parseHandshakeDirection(stream: PcapTcpStream, direction: PcapTlsHandshake["direction"]) {
+  const result: PcapTlsHandshake[] = [];
+  for (const segments of contiguousTcpRuns(stream.segments, direction)) {
+    parseContiguousSegments(stream, direction, segments, result);
+    if (result.length >= MAX_HANDSHAKES_PER_DIRECTION) break;
   }
   return result;
 }

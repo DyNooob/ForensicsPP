@@ -28,7 +28,7 @@ import { defangIocValue, extractIocs, iocRisk, normalizeIoc } from "../ioc/analy
 const base32Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const base58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
-export function decodeQuotedPrintableText(input: string) {
+export function readQuotedPrintableBytes(input: string) {
   const normalized = input.replace(/=\r?\n/g, "");
   const bytes: number[] = [];
   for (let index = 0; index < normalized.length; index += 1) {
@@ -38,7 +38,11 @@ export function decodeQuotedPrintableText(input: string) {
       index += 2;
     } else bytes.push(normalized.charCodeAt(index));
   }
-  return new TextDecoder().decode(new Uint8Array(bytes));
+  return new Uint8Array(bytes);
+}
+
+export function decodeQuotedPrintableText(input: string) {
+  return new TextDecoder().decode(readQuotedPrintableBytes(input));
 }
 
 export function quotedPrintableEncode(input: string) {
@@ -54,10 +58,14 @@ export function base32Encode(input: string) {
   return (bits.match(/.{1,5}/g) ?? []).map((chunk) => base32Alphabet[Number.parseInt(chunk.padEnd(5, "0"), 2)]).join("").padEnd(Math.ceil(bytes.length / 5) * 8, "=");
 }
 
-export function base32Decode(input: string) {
+export function readBase32Bytes(input: string) {
   const clean = input.toUpperCase().replace(/=+$/g, "").replace(/[^A-Z2-7]/g, "");
   const bits = Array.from(clean).map((char) => base32Alphabet.indexOf(char).toString(2).padStart(5, "0")).join("");
-  return new TextDecoder().decode(new Uint8Array(bits.match(/.{8}/g)?.map((chunk) => Number.parseInt(chunk, 2)) ?? []));
+  return new Uint8Array(bits.match(/.{8}/g)?.map((chunk) => Number.parseInt(chunk, 2)) ?? []);
+}
+
+export function base32Decode(input: string) {
+  return new TextDecoder().decode(readBase32Bytes(input));
 }
 
 export function base58Encode(input: string) {
@@ -72,7 +80,7 @@ export function base58Encode(input: string) {
   return `${"1".repeat(leadingZeros < 0 ? bytes.length : leadingZeros)}${encoded}`;
 }
 
-export function base58Decode(input: string) {
+export function readBase58Bytes(input: string) {
   const clean = input.replace(/\s+/g, "");
   let value = 0n;
   for (const char of clean) {
@@ -86,7 +94,13 @@ export function base58Decode(input: string) {
     value >>= 8n;
   }
   const leadingZeros = clean.match(/^1+/)?.[0].length ?? 0;
-  return new TextDecoder().decode(new Uint8Array([...Array.from({ length: leadingZeros }, () => 0), ...bytes]));
+  const result = new Uint8Array(leadingZeros + bytes.length);
+  result.set(bytes, leadingZeros);
+  return result;
+}
+
+export function base58Decode(input: string) {
+  return new TextDecoder().decode(readBase58Bytes(input));
 }
 
 export function stripEmailHtml(input: string) {

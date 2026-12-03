@@ -48,7 +48,7 @@ npm run release:package -- --variant offline
 
 For an initial codec/data update, curate and hash the new local inputs before this phase. Follow the upstream license/build requirements and update provenance. Do not make `build:offline` fetch a missing input.
 
-The package must contain local runtime resources, the three fixed datasets, license inventory, codec sources and readable usage/release/audit instructions. Variant validation rejects a website/CDN artifact being labeled offline.
+The package must contain local runtime resources, the four fixed datasets, license inventory, codec sources and readable usage/release/audit instructions. Variant validation rejects a website/CDN artifact being labeled offline.
 
 ## 4. Verify the delivered ZIP
 

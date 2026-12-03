@@ -19,45 +19,200 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-export type BulkArtifact = { type:string; value:string; offset:number; encoding:"ASCII"|"UTF-16LE"|"UTF-16BE"; context:string };
-export type BulkScanResult = { name:string; size:number; scannedBytes:number; items:BulkArtifact[]; counts:Record<string,number>; truncated:boolean };
-export type BulkScanOptions = { signal?:AbortSignal; chunkSize?:number; maxItems?:number; onProgress?:(loaded:number,total:number)=>void };
+import { bulkPatterns, MAX_MATCH_CHARACTERS } from "./patterns";
 
-type Pattern={type:string;regex:RegExp;validate?:(value:string)=>boolean};
-const ipValid=(v:string)=>v.split(".").length===4&&v.split(".").every(part=>/^\d{1,3}$/.test(part)&&Number(part)<=255);
-const patterns:Pattern[]=[
-  {type:"URL",regex:/\bhttps?:\/\/[^\s<>"'\]\[(){}]{4,2048}/gi},
-  {type:"Email",regex:/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,24}\b/gi},
-  {type:"IPv4",regex:/\b(?:\d{1,3}\.){3}\d{1,3}\b/g,validate:ipValid},
-  {type:"IPv6",regex:/\b(?:[0-9A-F]{1,4}:){2,7}[0-9A-F]{0,4}\b/gi},
-  {type:"MAC",regex:/\b(?:[0-9A-F]{2}[:-]){5}[0-9A-F]{2}\b/gi},
-  {type:"JWT",regex:/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{0,}\b/g},
-  {type:"UUID",regex:/\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/gi},
-  {type:"Ethereum",regex:/\b0x[0-9a-f]{40}\b/gi},
-  {type:"Bitcoin",regex:/\b(?:bc1[ac-hj-np-z02-9]{20,80}|[13][a-km-zA-HJ-NP-Z1-9]{25,61})\b/g},
-  {type:"PEM",regex:/-----BEGIN (?:RSA |EC |OPENSSH )?(?:PRIVATE KEY|PUBLIC KEY|CERTIFICATE)-----/g},
-  {type:"Windows path",regex:/\b[A-Z]:\\(?:[^\x00-\x1f<>:"|?*\\/]+\\)*[^\x00-\x1f<>:"|?*\\/]{1,260}/gi},
-  {type:"UNC path",regex:/\\\\[A-Za-z0-9_.-]+\\[^\x00-\x1f<>:"|?*]{1,512}/g},
-  {type:"Unix path",regex:/(?:^|[\s"'])\/(?:etc|home|root|var|tmp|usr|opt|data|sdcard|storage|system|vendor)\/[A-Za-z0-9_./@+,:=-]{2,512}/g},
-  {type:"Registry path",regex:/\b(?:HKLM|HKCU|HKCR|HKU|HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER|HKEY_CLASSES_ROOT)\\[A-Za-z0-9_\\ .{}()@-]{3,512}/gi},
-  {type:"Android package",regex:/\b(?:com|org|net|io|cn|app)\.[a-zA-Z][\w]*(?:\.[a-zA-Z][\w]*){1,8}\b/g},
-  {type:"User-Agent",regex:/\b(?:Mozilla\/5\.0|Dalvik\/\d|okhttp\/\d|curl\/\d|Wget\/\d)[^\r\n\x00]{0,400}/gi},
-  {type:"Domain",regex:/\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|io|cn|dev|app|top|xyz|info|biz|edu|gov|co|me|tech|cloud|local)\b/gi}
-];
+export type BulkEncoding = "ASCII" | "Windows-1252" | "UTF-16LE" | "UTF-16BE";
+export type BulkLocation = { offset: number; endOffset: number; encoding: BulkEncoding };
+export type BulkArtifact = BulkLocation & {
+  type: string;
+  value: string;
+  context: string;
+  alternateLocation?: BulkLocation;
+};
+export type BulkScanResult = {
+  name: string;
+  size: number;
+  /** Prefix of match-start positions whose results are fully retained. */
+  scannedBytes: number;
+  items: BulkArtifact[];
+  counts: Record<string, number>;
+  truncated: boolean;
+  itemLimit: number;
+};
+export type BulkScanOptions = {
+  signal?: AbortSignal;
+  chunkSize?: number;
+  maxItems?: number;
+  onProgress?: (loaded: number, total: number) => void;
+};
 
-function abortError(){return new DOMException("Bulk scan cancelled","AbortError");}
-function printableContext(text:string,start:number,end:number){return text.slice(Math.max(0,start-48),Math.min(text.length,end+48)).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,".").slice(0,300);}
-function scanText(text:string,baseOffset:number,encoding:BulkArtifact["encoding"],byteScale:number,output:BulkArtifact[],seen:Set<string>,maxItems:number){
-  for(const pattern of patterns){pattern.regex.lastIndex=0;let match:RegExpExecArray|null;while((match=pattern.regex.exec(text))&&output.length<maxItems){let value=match[0].trim().replace(/^["']/,"");if(!value||pattern.validate&&!pattern.validate(value))continue;const relative=match.index+(match[0].length-value.length);const offset=baseOffset+relative*byteScale;const key=`${pattern.type}|${value.toLowerCase()}|${offset}`;if(seen.has(key))continue;seen.add(key);output.push({type:pattern.type,value:value.slice(0,2048),offset,encoding,context:printableContext(text,match.index,match.index+match[0].length)});if(pattern.regex.lastIndex===match.index)pattern.regex.lastIndex++;}}
-}
-function decodeUtf16Be(bytes:Uint8Array){const swapped=new Uint8Array(bytes.length-(bytes.length%2));for(let i=0;i<swapped.length;i+=2){swapped[i]=bytes[i+1];swapped[i+1]=bytes[i];}return new TextDecoder("utf-16le").decode(swapped);}
+const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024;
+const MIN_CHUNK_SIZE = 256 * 1024;
+const MAX_CHUNK_SIZE = 16 * 1024 * 1024;
+const CONTEXT_CHARACTERS = 48;
+const CONTEXT_BYTES = (CONTEXT_CHARACTERS + 2) * 2;
+const OVERLAP_BYTES = (MAX_MATCH_CHARACTERS + CONTEXT_CHARACTERS + 2) * 2;
+const singleByteDecoder = new TextDecoder("windows-1252", { ignoreBOM: true });
+const utf16Views = [
+  { encoding: "UTF-16LE", decoder: new TextDecoder("utf-16le", { ignoreBOM: true }) },
+  { encoding: "UTF-16BE", decoder: new TextDecoder("utf-16be", { ignoreBOM: true }) },
+] as const;
 
-export async function scanBulkArtifacts(file:Blob,name:string,options:BulkScanOptions={}):Promise<BulkScanResult>{
-  const chunkSize=Math.max(256*1024,options.chunkSize??4*1024*1024),maxItems=Math.max(1,options.maxItems??10000),overlap=4096;const output:BulkArtifact[]=[];const seen=new Set<string>();let offset=0;options.onProgress?.(0,file.size);
-  while(offset<file.size&&output.length<maxItems){if(options.signal?.aborted)throw abortError();const start=Math.max(0,offset-(offset?overlap:0)),end=Math.min(file.size,offset+chunkSize);const bytes=new Uint8Array(await file.slice(start,end).arrayBuffer());if(options.signal?.aborted)throw abortError();
-    const ascii=new TextDecoder("windows-1252").decode(bytes);scanText(ascii,start,"ASCII",1,output,seen,maxItems);
-    const evenStart=start%2===0?start:start+1,localEven=evenStart-start;const u16=bytes.subarray(localEven,bytes.length-((bytes.length-localEven)%2));if(u16.length>=8){scanText(new TextDecoder("utf-16le").decode(u16),evenStart,"UTF-16LE",2,output,seen,maxItems);scanText(decodeUtf16Be(u16),evenStart,"UTF-16BE",2,output,seen,maxItems);}
-    offset=end;options.onProgress?.(offset,file.size);
+type BulkCandidate = { item: BulkArtifact; precededByBom: boolean };
+
+type DecodedRange = { text: string; byteOffset: number; scale: 1 | 2; encoding: BulkEncoding };
+
+function decodeWindow(bytes: Uint8Array): DecodedRange[] {
+  const decoded: DecodedRange[] = [{ text: singleByteDecoder.decode(bytes), byteOffset: 0, scale: 1, encoding: "ASCII" }];
+  // Each supported pattern starts with ASCII. A UTF-16 candidate therefore needs a zero byte.
+  if (!bytes.includes(0)) return decoded;
+  for (const { encoding, decoder } of utf16Views) {
+    for (const byteOffset of [0, 1]) {
+      const end = bytes.length - ((bytes.length - byteOffset) & 1);
+      if (end - byteOffset >= 4) {
+        decoded.push({ text: decoder.decode(bytes.subarray(byteOffset, end)), byteOffset, scale: 2, encoding });
+      }
+    }
   }
-  output.sort((a,b)=>a.offset-b.offset||a.type.localeCompare(b.type));const counts:Record<string,number>={};for(const item of output)counts[item.type]=(counts[item.type]??0)+1;return{name,size:file.size,scannedBytes:Math.min(offset,file.size),items:output,counts,truncated:output.length>=maxItems||offset<file.size};
+  return decoded;
+}
+
+function trimZeroPadding(bytes: Uint8Array) {
+  const words = new Uint32Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.length / 4));
+  let first = 0;
+  while (first < words.length && words[first] === 0) first++;
+  // Preserve enough trailing and leading zeros to keep the text boundary and context unchanged.
+  const trailingBytes = bytes.subarray(words.byteLength);
+  const tailHasData = trailingBytes.some((byte) => byte !== 0);
+  if (first === words.length && !tailHasData) return undefined;
+  let last = words.length;
+  if (!tailHasData) while (last > first && words[last - 1] === 0) last--;
+  const start = Math.max(0, first * 4 - CONTEXT_BYTES);
+  const end = tailHasData ? bytes.length : Math.min(bytes.length, last * 4 + CONTEXT_BYTES);
+  return { start, end };
+}
+
+function* scanPattern(
+  bytes: Uint8Array,
+  windowStart: number,
+  range: DecodedRange,
+  pattern: (typeof bulkPatterns)[number],
+  coreStart: number,
+  coreEnd: number,
+): Generator<BulkCandidate> {
+  for (const match of range.text.matchAll(pattern.regex)) {
+    const localStart = range.byteOffset + match.index * range.scale;
+    const offset = windowStart + localStart;
+    if (offset >= coreEnd) return;
+    // The padding supplies context. Each core range owns only matches that start in it.
+    if (offset < coreStart) continue;
+    const value = match[0].trimEnd();
+    if (!value || (pattern.validate && !pattern.validate(value))) continue;
+    const encoding = range.scale === 1 && /[^\x00-\x7f]/.test(value) ? "Windows-1252" : range.encoding;
+    const firstBomByte = encoding === "UTF-16LE" ? 0xff : 0xfe;
+    const precededByBom = range.scale === 2 && localStart >= 2 &&
+      bytes[localStart - 2] === firstBomByte && bytes[localStart - 1] === (firstBomByte ^ 1);
+    const end = match.index + value.length;
+    const context = range.text.slice(Math.max(0, match.index - CONTEXT_CHARACTERS), end + CONTEXT_CHARACTERS)
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ".")
+      .slice(0, 300);
+    yield { precededByBom, item: { type: pattern.type, value, offset, endOffset: offset + value.length * range.scale, encoding, context } };
+  }
+}
+
+function compareHits(a: BulkArtifact, b: BulkArtifact) {
+  return a.offset - b.offset || a.type.localeCompare(b.type) || a.endOffset - b.endOffset || a.encoding.localeCompare(b.encoding);
+}
+
+function* scanWindow(bytes: Uint8Array, windowStart: number, coreStart: number, coreEnd: number) {
+  const streams = decodeWindow(bytes).flatMap((range) => bulkPatterns.map((pattern) => {
+    const iterator = scanPattern(bytes, windowStart, range, pattern, coreStart, coreEnd);
+    return { iterator, next: iterator.next() };
+  }));
+  // Merge by file offset so a dense type or an encoding cannot take the entire result budget first.
+  while (true) {
+    let earliest: (typeof streams)[number] | undefined;
+    for (const stream of streams) {
+      if (!stream.next.done && (!earliest || compareHits(stream.next.value.item, earliest.next.value.item) < 0)) earliest = stream;
+    }
+    if (!earliest || earliest.next.done) return;
+    yield earliest.next.value;
+    earliest.next = earliest.iterator.next();
+  }
+}
+
+function takeHit(pending: BulkCandidate[]) {
+  const first = pending.shift()!;
+  if (!first.item.encoding.startsWith("UTF-16")) return first.item;
+  const index = pending.findIndex(({ item, precededByBom }) => item.offset === first.item.offset + 1 &&
+    item.encoding.startsWith("UTF-16") && item.encoding !== first.item.encoding &&
+    item.type === first.item.type && (item.value === first.item.value || precededByBom || first.precededByBom));
+  if (index === -1) return first.item;
+
+  // A BOM fixes the byte order. Without one, both interpretations describe the same neighboring bytes.
+  if (pending[index].precededByBom && !first.precededByBom) return undefined;
+  const [second] = pending.splice(index, 1);
+  if (first.precededByBom && !second.precededByBom) return first.item;
+  return {
+    ...first.item,
+    alternateLocation: { offset: second.item.offset, endOffset: second.item.endOffset, encoding: second.item.encoding },
+  };
+}
+
+export async function scanBulkArtifacts(file: Blob, name: string, options: BulkScanOptions = {}): Promise<BulkScanResult> {
+  const { signal, onProgress } = options;
+  const requestedChunk = Number.isFinite(options.chunkSize) ? Math.floor(options.chunkSize!) : DEFAULT_CHUNK_SIZE;
+  const chunkSize = Math.min(MAX_CHUNK_SIZE, Math.max(MIN_CHUNK_SIZE, requestedChunk));
+  const itemLimit = Number.isFinite(options.maxItems) ? Math.max(1, Math.floor(options.maxItems!)) : 10_000;
+  const items: BulkArtifact[] = [];
+  const pending: BulkCandidate[] = [];
+  let firstOmitted: number | undefined;
+  let reported = 0;
+  signal?.throwIfAborted();
+  onProgress?.(0, file.size);
+
+  const report = (processed: number) => {
+    if (processed <= reported) return;
+    reported = processed;
+    onProgress?.(processed, file.size);
+  };
+  const flushBefore = (boundary: number) => {
+    while (pending.length && pending[0].item.offset + 1 < boundary) {
+      const item = takeHit(pending);
+      if (!item) continue;
+      if (items.length === itemLimit) {
+        firstOmitted = item.offset;
+        return false;
+      }
+      items.push(item);
+    }
+    return true;
+  };
+
+  scan: for (let coreStart = 0; coreStart < file.size; coreStart += chunkSize) {
+    signal?.throwIfAborted();
+    const coreEnd = Math.min(coreStart + chunkSize, file.size);
+    const windowStart = Math.max(0, coreStart - OVERLAP_BYTES);
+    const windowEnd = Math.min(file.size, coreEnd + OVERLAP_BYTES);
+    const bytes = new Uint8Array(await file.slice(windowStart, windowEnd).arrayBuffer());
+    signal?.throwIfAborted();
+    const content = trimZeroPadding(bytes);
+    if (content) {
+      for (const candidate of scanWindow(bytes.subarray(content.start, content.end), windowStart + content.start, coreStart, coreEnd)) {
+        if (!flushBefore(candidate.item.offset)) break scan;
+        pending.push(candidate);
+      }
+    }
+    if (!flushBefore(coreEnd)) break;
+    report(pending[0]?.item.offset ?? coreEnd);
+  }
+
+  if (firstOmitted === undefined) flushBefore(Infinity);
+  const scannedBytes = firstOmitted ?? file.size;
+  report(scannedBytes);
+  signal?.throwIfAborted();
+  items.sort(compareHits);
+  const counts: Record<string, number> = {};
+  for (const item of items) counts[item.type] = (counts[item.type] ?? 0) + 1;
+  return { name, size: file.size, scannedBytes, items, counts, truncated: firstOmitted !== undefined, itemLimit };
 }

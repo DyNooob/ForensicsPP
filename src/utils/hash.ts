@@ -20,6 +20,12 @@
  */
 
 import CryptoJS from "crypto-js";
+import { md5, sha1 } from "@noble/hashes/legacy.js";
+import { sha256, sha512 } from "@noble/hashes/sha2.js";
+import { sha3_512, keccak_512 } from "@noble/hashes/sha3.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import { HASH_ALGORITHMS } from "../features/hash/algorithms";
+import { sha256Bytes, sha256BytesAsync } from "./sha256";
 // Import the digest directly: the package root eagerly initializes SM2's
 // Node-only random generator, which throws in production Web Workers.
 import sm3 from "sm-crypto/src/sm3/index.js";
@@ -37,41 +43,43 @@ export async function fileHashes(file: File) {
   return hashSelectedFile(file, ["md5", "sha1", "sha256", "sha512"]);
 }
 
+const streamDigests = { md5, sha1, sha256, sha512, sha3: sha3_512, keccak512: keccak_512 };
+type StreamAlgorithm = keyof typeof streamDigests;
+const streamAlgorithms = Object.keys(streamDigests) as StreamAlgorithm[];
+
+export function digestSha3_512(bytes: Uint8Array) {
+  return bytesToHex(sha3_512(bytes));
+}
+
+export function md5Bytes(bytes: Uint8Array) {
+  return bytesToHex(md5(bytes));
+}
+
+function digestSm3(bytes: Uint8Array) {
+  return sm3(bytes as unknown as number[]);
+}
+
 export function hashBytes(bytes: Uint8Array): HashBundle {
-  const wordArray = bytesToWordArray(bytes);
   return {
-    md5: CryptoJS.MD5(wordArray).toString(),
-    sha1: CryptoJS.SHA1(wordArray).toString(),
-    sha256: CryptoJS.SHA256(wordArray).toString(),
-    sha512: CryptoJS.SHA512(wordArray).toString(),
-    sha3: CryptoJS.SHA3(wordArray).toString(),
-    sm3: sm3(bytes as unknown as number[])
+    md5: md5Bytes(bytes),
+    sha1: bytesToHex(sha1(bytes)),
+    sha256: sha256Bytes(bytes),
+    sha512: bytesToHex(sha512(bytes)),
+    sha3: digestSha3_512(bytes),
+    sm3: digestSm3(bytes),
   };
 }
 
-export function sha256Bytes(bytes: Uint8Array) {
-  return CryptoJS.SHA256(bytesToWordArray(bytes)).toString();
-}
-
-export async function sha256BytesAsync(bytes: Uint8Array) {
-  const source = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-    ? bytes.buffer as ArrayBuffer
-    : bytes.slice().buffer;
-  const digest = await crypto.subtle.digest("SHA-256", source);
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
+export { sha256Bytes, sha256BytesAsync } from "./sha256";
 
 export async function hashSelectedBytes(bytes: Uint8Array, algorithms: string[]) {
   const selected = new Set(algorithms.map((algorithm) => algorithm.toLowerCase()));
   const result: Partial<HashBundle> = {};
-  const cryptoJsAlgorithms = ["md5", "sha1", "sha512", "sha3"].filter((algorithm) => selected.has(algorithm));
-  const wordArray = cryptoJsAlgorithms.length ? bytesToWordArray(bytes) : null;
-  if (selected.has("md5") && wordArray) result.md5 = CryptoJS.MD5(wordArray).toString();
-  if (selected.has("sha1") && wordArray) result.sha1 = CryptoJS.SHA1(wordArray).toString();
-  if (selected.has("sha256")) result.sha256 = await sha256BytesAsync(bytes);
-  if (selected.has("sha512") && wordArray) result.sha512 = CryptoJS.SHA512(wordArray).toString();
-  if (selected.has("sha3") && wordArray) result.sha3 = CryptoJS.SHA3(wordArray).toString();
-  if (selected.has("sm3")) result.sm3 = sm3(bytes as unknown as number[]);
+  for (const id of streamAlgorithms) {
+    if (!selected.has(id)) continue;
+    result[id] = id === "sha256" ? await sha256BytesAsync(bytes) : bytesToHex(streamDigests[id](bytes));
+  }
+  if (selected.has("sm3")) result.sm3 = digestSm3(bytes);
   return result;
 }
 
@@ -98,14 +106,13 @@ export async function hashSelectedFile(file: Blob, algorithms: string[], options
     throw new RangeError(`SM3_FILE_TOO_LARGE:${SM3_FILE_SIZE_LIMIT}`);
   }
 
-  const hashers: Array<{ id: keyof HashBundle; value: ReturnType<typeof CryptoJS.algo.MD5.create> }> = [];
-  if (selected.has("md5")) hashers.push({ id: "md5", value: CryptoJS.algo.MD5.create() });
-  if (selected.has("sha1")) hashers.push({ id: "sha1", value: CryptoJS.algo.SHA1.create() });
-  if (selected.has("sha256")) hashers.push({ id: "sha256", value: CryptoJS.algo.SHA256.create() });
-  if (selected.has("sha512")) hashers.push({ id: "sha512", value: CryptoJS.algo.SHA512.create() });
-  if (selected.has("sha3")) hashers.push({ id: "sha3", value: CryptoJS.algo.SHA3.create({ outputLength: 512 }) });
-
-  const chunkSize = Math.max(64 * 1024, options.chunkSize ?? 4 * 1024 * 1024);
+  const hashers = streamAlgorithms.filter((id) => selected.has(id)).map((id) => ({
+    id, value: streamDigests[id].create(),
+  }));
+  const requestedChunkSize = options.chunkSize;
+  const chunkSize = requestedChunkSize !== undefined && Number.isSafeInteger(requestedChunkSize) && requestedChunkSize > 0
+    ? Math.min(16 * 1024 * 1024, Math.max(64 * 1024, requestedChunkSize))
+    : 4 * 1024 * 1024;
   const sm3Bytes = selected.has("sm3") ? new Uint8Array(file.size) : null;
   let offset = 0;
   options.onProgress?.({ loaded: 0, total: file.size });
@@ -115,20 +122,16 @@ export async function hashSelectedFile(file: Blob, algorithms: string[], options
     const end = Math.min(file.size, offset + chunkSize);
     const chunk = new Uint8Array(await file.slice(offset, end).arrayBuffer());
     if (options.signal?.aborted) throw abortError();
-    const wordArray = bytesToWordArray(chunk);
-    hashers.forEach((hasher) => hasher.value.update(wordArray));
+    for (const { value } of hashers) value.update(chunk);
     sm3Bytes?.set(chunk, offset);
     offset = end;
     options.onProgress?.({ loaded: offset, total: file.size });
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
   }
 
   if (options.signal?.aborted) throw abortError();
   const result: Partial<HashBundle> = {};
-  hashers.forEach((hasher) => {
-    result[hasher.id] = hasher.value.finalize().toString();
-  });
-  if (sm3Bytes) result.sm3 = sm3(sm3Bytes as unknown as number[]);
+  for (const { id, value } of hashers) result[id] = bytesToHex(value.digest());
+  if (sm3Bytes) result.sm3 = digestSm3(sm3Bytes);
   return result;
 }
 
@@ -137,7 +140,7 @@ export function formatHashCase(value: string, mode: "lower" | "upper") {
 }
 
 export function normalizeHashAlgorithms(value: unknown) {
-  const supported = new Set(["md5", "sha1", "sha256", "sha512", "sha3", "sm3"]);
+  const supported = new Set<string>(HASH_ALGORITHMS.map(({ id }) => id));
   const selected = Array.isArray(value)
     ? value.filter((item): item is string => typeof item === "string").map((item) => item.toLowerCase()).filter((item) => supported.has(item))
     : [];
@@ -154,6 +157,6 @@ export function detectHashType(value: string) {
   if (/^[a-f0-9]{32}$/i.test(trimmed)) return "MD5-like";
   if (/^[a-f0-9]{40}$/i.test(trimmed)) return "SHA1 / RIPEMD-160-like";
   if (/^[a-f0-9]{64}$/i.test(trimmed)) return "SHA256-like";
-  if (/^[a-f0-9]{128}$/i.test(trimmed)) return "SHA512 / SHA3-512-like";
+  if (/^[a-f0-9]{128}$/i.test(trimmed)) return "SHA512 / SHA3-512 / Keccak-512-like";
   return "";
 }

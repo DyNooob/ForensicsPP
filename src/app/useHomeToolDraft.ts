@@ -20,11 +20,13 @@
  */
 
 import React from "react";
-import type { TextLaunchTool } from "../core/launchTarget";
+import type { TextLaunchAction, TextLaunchTool } from "../core/launchTarget";
 
 export type HomeDraftTool = TextLaunchTool;
-const keyFor = (tool: HomeDraftTool) => `forensicspp:home-draft:${tool}`;
-const drafts = new Map<HomeDraftTool, { serialized: string; input: string }>();
+const draftPrefix = "forensicspp:home-draft:";
+const keyFor = (tool: HomeDraftTool) => draftPrefix + tool;
+type Draft = { serialized: string; input: string; action?: TextLaunchAction };
+const drafts = new Map<HomeDraftTool, Draft>();
 let sequence = 0;
 
 function legacyStorage(): Storage | undefined {
@@ -34,13 +36,15 @@ function legacyStorage(): Storage | undefined {
 
 // Drafts are transient handoffs, including personal identifiers and JWTs.
 // Keep new values in memory so browser-storage policy cannot break navigation.
-export function saveHomeToolDraft(tool: HomeDraftTool, input: string) {
-  if (!input.trim()) return;
+export function saveHomeToolDraft(tool: HomeDraftTool, input: string, action?: Draft["action"]) {
+  if (!input || (!input.trim() && action !== "inspectText")) return;
   const serialized = JSON.stringify({ input, sequence: ++sequence });
-  drafts.set(tool, { serialized, input });
+  drafts.set(tool, { serialized, input, action });
+  try { legacyStorage()?.removeItem(keyFor(tool)); }
+  catch { /* New input is still available in memory. */ }
 }
 
-export function readHomeToolDraft(tool: HomeDraftTool, storage?: Pick<Storage, "getItem">) {
+export function readHomeToolDraft(tool: HomeDraftTool, storage?: Pick<Storage, "getItem">): Draft | null {
   const pending = drafts.get(tool);
   if (pending) return pending;
   let serialized: string | null | undefined;
@@ -63,18 +67,31 @@ export function consumeHomeToolDraft(tool: HomeDraftTool, serialized: string) {
   } catch { /* Legacy storage is optional. */ }
 }
 
-export function clearHomeToolDrafts() { drafts.clear(); }
+export function clearHomeToolDrafts() {
+  drafts.clear();
+  try {
+    const storage = legacyStorage();
+    if (!storage) return;
+    for (let index = storage.length - 1; index >= 0; index--) {
+      const key = storage.key(index);
+      if (key?.startsWith(draftPrefix)) storage.removeItem(key);
+    }
+  } catch { /* Browser policy may block access to old drafts. */ }
+}
 
-export function useHomeToolDraft(tool: HomeDraftTool, active: boolean, applyDraft: (input: string) => void) {
+export function useHomeToolDraft(tool: HomeDraftTool, active: boolean, applyDraft: (input: string, action?: Draft["action"]) => void) {
   const applyDraftRef = React.useRef(applyDraft);
   applyDraftRef.current = applyDraft;
   React.useEffect(() => {
     if (!active) return;
     const draft = readHomeToolDraft(tool);
     if (!draft) return;
-    applyDraftRef.current(draft.input);
-    // Defer consumption so StrictMode remounts still receive the same payload.
-    const timer = window.setTimeout(() => consumeHomeToolDraft(tool, draft.serialized), 0);
+    // A discarded mount must not start a Worker or consume the pending command.
+    const timer = window.setTimeout(() => {
+      if (readHomeToolDraft(tool)?.serialized !== draft.serialized) return;
+      consumeHomeToolDraft(tool, draft.serialized);
+      applyDraftRef.current(draft.input, draft.action);
+    }, 0);
     return () => window.clearTimeout(timer);
   }, [active, tool]);
 }

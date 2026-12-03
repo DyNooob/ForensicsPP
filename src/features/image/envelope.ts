@@ -169,6 +169,7 @@ export function buildImageEnvelope(image: ImageInfo, meta: ImageEnvelopeMeta = {
     indicators: [],
     artifacts,
     timeline: [],
+    coverage: { status: "structural" },
     limitations,
     data: {
       name: image.name,

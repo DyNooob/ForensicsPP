@@ -27,11 +27,13 @@ Evidence ID identifies a logical source. SHA-256 identifies content when it has 
 
 One requested analysis is one run, even when it emits several findings or derived objects. The result store tracks a sequence for repeated examination of the same evidence/tool. Publishing replacement display state must not silently merge unrelated runs.
 
-A derived artifact is distinct from its parent evidence. Preserve offset, size, boundary confidence and parent/depth information when available. A virtual archive path is useful context but does not replace an absolute byte offset when the extraction method can provide one.
+A derived artifact is distinct from its parent evidence. Preserve offset, size, boundary confidence and parent/depth information when available. An artifact offset refers to the input file. Expanded entries can record a virtual `path` and a one-based `entryNumber` within the parent archive. The firmware manifest records the enclosing object's `containerOffset` for expanded entries.
 
 ## Store and serialization
 
 [`resultStore.ts`](../../src/features/analysis/resultStore.ts) provides current results, per-tool history, subscriptions, case-safe snapshots and snapshot restoration. Binary values are reduced to bounded metadata for case export rather than silently embedding arbitrary source bytes. Functions and unsupported transient state are not serializable results.
+
+The store retains up to eight workbench runs and eight archived runs per evidence and tool. Repeated imports keep one copy of the same run and result identity. Confirming a case replacement replaces the previous archive while preserving current workbench results. Raw file references are released with their producing workspace. The standalone analysis summary records the run ID, sequence, parameters, coverage and findings.
 
 Use `publishAnalysisResult` for analyzer results. Clear or invalidate the result when the current input no longer represents that run. Keep the preserved run history behavior distinct from the current-result panel.
 

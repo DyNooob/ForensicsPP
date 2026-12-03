@@ -81,6 +81,20 @@ describe("buildWindowsEnvelope", () => {
     expect(envelope.findings.some((finding) => finding.title === "Structured records parsed")).toBe(true);
   });
 
+  it("preserves parser findings, physical offsets and partial coverage in the case result", () => {
+    const envelope = buildWindowsEnvelope(makeAnalysis({
+      artifactType: "NTFS $UsnJrnl:$J",
+      records: [makeRecord({ fields: { Offset: "0x80" } }), makeRecord({ fields: { "Expanded offset": "0x90" } })],
+      coverage: { status: "partial", bytesProcessed: 512 },
+      findings: [{ level: "warn", title: "Invalid USN data", detail: "Record is incomplete." }],
+    }));
+    expect(envelope.coverage).toEqual({ status: "partial", bytesProcessed: 512, totalBytes: 1024 });
+    expect(envelope.artifacts[0].offset).toBe(128);
+    expect(envelope.artifacts[1].offset).toBeUndefined();
+    expect(envelope.findings).toContainEqual(expect.objectContaining({ level: "warn", title: "Invalid USN data" }));
+    expect(envelope.limitations).toContainEqual(expect.objectContaining({ code: "WINDOWS_PARTIAL" }));
+  });
+
   it("extracts network indicators from classified strings", () => {
     const envelope = buildWindowsEnvelope(makeAnalysis({
       strings: [

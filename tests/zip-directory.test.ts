@@ -19,8 +19,10 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { describe, expect, it } from "vitest";
-import { parseZipCentralDirectory, validateZipExpansion } from "../src/features/archive/zipDirectory";
+import { describe, expect, it, vi } from "vitest";
+import { strToU8, zipSync } from "fflate";
+import { inflateZipEntry } from "../src/features/archive/zipEntry";
+import { parseZipCentralDirectory, readZipDirectory, readZipEntryPayload, validateZipExpansion } from "../src/features/archive/zipDirectory";
 
 function centralDirectoryFixture(compressed: number, uncompressed: number) {
   const name = new TextEncoder().encode("payload.bin");
@@ -59,5 +61,39 @@ describe("ZIP central-directory preflight", () => {
       maxCompressionRatio: 500,
       ratioGuardMinimum: 16 * 1024 * 1024
     })).toThrow(/compression ratio/i);
+  });
+
+  it("reads a large ZIP and extracts only the selected range", async () => {
+    const payload = "This is the selected file.".repeat(10);
+    const zip = zipSync({ "large.bin": [new Uint8Array(8 * 1024 * 1024), { level: 0 }], "selected.txt": strToU8(payload) });
+    const file = new File([zip], "large.zip");
+    const slice = vi.spyOn(file, "slice");
+    const fullRead = vi.spyOn(file, "arrayBuffer");
+    const directory = await readZipDirectory(file);
+    const entry = directory!.entries[1];
+    const bytes = await readZipEntryPayload(file, entry);
+    const compressed = new Uint8Array(bytes);
+    expect(new TextDecoder().decode(inflateZipEntry(compressed, entry.method, entry.uncompressed, entry.zip!.crc32))).toBe(payload);
+    expect(fullRead).not.toHaveBeenCalled();
+    expect(slice.mock.calls.reduce((sum, [start, end]) => sum + ((end ?? file.size) - (start ?? 0)), 0)).toBeLessThan(70_000);
+    expect(() => inflateZipEntry(compressed, entry.method, entry.uncompressed, 0)).toThrow(/CRC-32/);
+  });
+
+  it("keeps the true directory when a comment contains the end signature", () => {
+    const zip = zipSync({ "found.txt": strToU8("found") });
+    const originalEnd = zip.length - 22;
+    const extended = new Uint8Array(zip.length + 22);
+    extended.set(zip);
+    extended.set([0x50, 0x4b, 0x05, 0x06], zip.length);
+    new DataView(extended.buffer).setUint16(originalEnd + 20, 22, true);
+    expect(parseZipCentralDirectory(extended)).toMatchObject({ entries: [{ name: "found.txt" }], eocdOffset: originalEnd });
+  });
+
+  it("distinguishes an entry limit from an unreadable directory record", () => {
+    const zip = zipSync({ "one": strToU8("first"), "two": strToU8("second") });
+    const first = parseZipCentralDirectory(zip)!.entries[0];
+    expect(parseZipCentralDirectory(zip, 1)).toMatchObject({ skipped: 1, issue: "entry-limit" });
+    zip[first.zip!.directoryOffset + 46 + first.name.length] = 0;
+    expect(parseZipCentralDirectory(zip)).toMatchObject({ skipped: 1, issue: "malformed" });
   });
 });

@@ -28,10 +28,11 @@ import { subscribeToolHandoff, takeToolHandoff } from "../core/toolHandoff";
 import { useStaleRunGuard } from "../core/runtime";
 import { AButton, ALinearProgress, ASegmentedButton, ASegmentedGroup, InfoTable, ToolPanelHeader } from "../components/ui";
 import { copy } from "../i18n";
-import type { AndroidApkEntry, AndroidComponent, AndroidManifestInfo, AndroidSigningInfo } from "../models";
+import type { AndroidApkEntry, AndroidComponent, AndroidManifestInfo } from "../models";
 import { PERM_CATEGORY_META, PERM_SEVERITY_META, type PermCategory, type PermSeverity } from "../features/android/permissionCatalog";
+import { androidPermissionApiRanges, androidPermissionSeverity, hasAndroidPermissionApiBounds, reconcileAndroidPermissionReview, summarizeAndroidPermissions } from "../features/android/permissionReview";
 import { hexPreview } from "../utils/binary";
-import { downloadBlob, downloadTextFile, formatBytes } from "../utils/files";
+import { downloadBlob, downloadJsonFile, downloadTextFile, formatBytes } from "../utils/files";
 import { createTemporaryRepairIdentity, importRepairIdentity, resignApkV2 } from "../features/android/signingRepair";
 import { verifyAndroidV4Idsig, type AndroidV4Verification } from "../features/android/v4Verify";
 import { runWorkerTask } from "../utils/workerTask";
@@ -39,21 +40,27 @@ import { useStoredState } from "../utils/storage";
 import { useToolWorkspace } from "../utils/useToolWorkspace";
 import { clearAnalysisResult, publishAnalysisResult } from "../features/analysis/resultStore";
 import { buildAndroidEnvelope } from "../features/android/envelope";
-
-type Finding = { level: string; title: string; detail: string };
-type AndroidWorkerResult = {
-  xml: string;
-  archiveInfo: { rows: Array<[string, string]>; findings: Finding[]; entries?: AndroidApkEntry[]; signing?: AndroidSigningInfo; axmlRows?: Array<[string, string]>; axmlFindings?: Finding[] };
-};
+import { AndroidSigningDetails } from "../features/android/AndroidSigningDetails";
+import { AndroidApkEntries, type AndroidEntryDirectory } from "../features/android/AndroidApkEntries";
+import { AndroidComponentsDirectory, defaultComponentDirectory } from "../features/android/AndroidComponentsDirectory";
+import { androidTargetApi, reconcileAndroidComponentExposure, summarizeAndroidComponentExposure } from "../features/android/componentExposure";
+import { CopyableValue } from "../components/CertificateDetails";
+import {
+  androidManifestXmlForUtf8Download,
+  reconcileAndroidManifestSource,
+  type AndroidManifestSourceInfo,
+  type AndroidManifestWorkerRequest,
+  type AndroidManifestWorkerResult
+} from "../features/android/manifestSource";
 
 type AndroidWorkspace = {
   info: AndroidManifestInfo;
+  xml?: string;
 };
 
 export type AndroidManifestToolServices = {
-  androidComponentKey: (component: AndroidComponent) => string;
-  componentExportedEffective: (component: Pick<AndroidComponent, "exported" | "actions" | "categories">, targetSdk: string) => string;
-  parseAndroidManifest: (xml: string, name: string, size: number, archiveInfo?: { rows: Array<[string, string]>; findings: Finding[]; entries?: AndroidApkEntry[]; signing?: AndroidSigningInfo; axmlRows?: Array<[string, string]>; axmlFindings?: Finding[] }) => AndroidManifestInfo;
+  readAndroidManifestDocument: (xml: string) => Document;
+  parseAndroidManifest: (xml: string, name: string, size: number, sourceInfo?: AndroidManifestSourceInfo) => AndroidManifestInfo;
   androidComponentsToCsv: (components: AndroidComponent[]) => string;
   androidPermissionsToCsv: (rows: AndroidManifestInfo["permissionRows"]) => string;
   androidApkEntriesToCsv: (entries: AndroidApkEntry[]) => string;
@@ -64,18 +71,17 @@ const MAX_ARCHIVE_SIZE = 256 * 1024 * 1024;
 
 export function AndroidManifestTool({ t, services, active = true }: { t: (typeof copy)["zh"]; services: AndroidManifestToolServices; active?: boolean }) {
   const english = t.waiting === "Waiting";
-  const [info, setInfo] = React.useState<AndroidManifestInfo | null>(null);
-  const [manifestText, setManifestText] = useStoredState("android.manifestText.v2", "");
-  const [sourceName, setSourceName] = useStoredState("android.sourceName.v2", "pasted AndroidManifest.xml");
+  const [snapshot, setSnapshot] = React.useState<AndroidWorkspace | null>(null);
+  const [draftXml, setDraftXml] = useStoredState("android.manifestText.v2", "");
+  const info = snapshot?.info ?? null;
+  const displayedXml = snapshot ? snapshot.xml ?? "" : draftXml;
   const [view, setView] = React.useState<AndroidView>("overview");
-  const [componentFilter, setComponentFilter] = React.useState("");
+  const [componentDirectory, setComponentDirectory] = React.useState(defaultComponentDirectory);
   const [permissionFilter, setPermissionFilter] = React.useState("");
   const [severityFilter, setSeverityFilter] = React.useState<PermSeverity | "all">("all");
-  const [entryFilter, setEntryFilter] = React.useState("");
-  const [selectedComponentKey, setSelectedComponentKey] = React.useState("");
-  const [selectedEntryName, setSelectedEntryName] = React.useState("");
+  const [entryDirectory, setEntryDirectory] = React.useState<AndroidEntryDirectory>({ query: "", page: 1 });
   const [dropActive, setDropActive] = React.useState(false);
-  const [parsing, setParsing] = React.useState(false);
+  const [pendingImport, setPendingImport] = React.useState<File | null>(null);
   const [error, setError] = React.useState("");
   const [sourceFile, setSourceFile] = React.useState<File | null>(null);
   const [repairKeyFile, setRepairKeyFile] = React.useState<File | null>(null);
@@ -87,39 +93,23 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
   const [v4Busy, setV4Busy] = React.useState(false);
   const [v4Result, setV4Result] = React.useState<AndroidV4Verification | null>(null);
   const inputRef = React.useRef<HTMLInputElement | null>(null);
+  const permissionSearchRef = React.useRef<HTMLInputElement>(null);
   const abortRef = React.useRef<AbortController | null>(null);
   const guard = useStaleRunGuard(active);
-  const hasSource = Boolean(info || manifestText.trim() || error);
-  const visibleComponents = React.useMemo(() => {
-    const query = componentFilter.trim().toLowerCase();
-    return (info?.components ?? []).filter((component) => !query || [
-      component.type,
-      component.name,
-      component.exported,
-      component.enabled,
-      component.permission,
-      component.actions.join(" "),
-      component.categories.join(" "),
-      component.data.join(" ")
-    ].join(" ").toLowerCase().includes(query));
-  }, [componentFilter, info?.components]);
-  const visibleEntries = React.useMemo(() => {
-    const query = entryFilter.trim().toLowerCase();
-    return (info?.apkEntries ?? []).filter((entry) => !query || [entry.name, entry.directory, entry.extension, entry.role, entry.signature].join(" ").toLowerCase().includes(query));
-  }, [entryFilter, info?.apkEntries]);
-
+  const hasSource = Boolean(info || draftXml.trim() || error);
+  const signing = info?.signing;
+  const jarSignerPresent = Boolean(signing?.verification?.jarV1?.present);
+  const signingAvailable = Boolean(signing?.present || jarSignerPresent);
+  const exposure = React.useMemo(() => info && summarizeAndroidComponentExposure(info.components), [info]);
   const permissionRows = info?.permissionRows ?? [];
-  const permissionSeverityCounts = React.useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const row of permissionRows) counts[row.severity] = (counts[row.severity] ?? 0) + 1;
-    return counts;
-  }, [permissionRows]);
+  const permissionSeverityCounts = React.useMemo(() => summarizeAndroidPermissions(permissionRows), [permissionRows]);
   const visiblePermissionRows = React.useMemo(() => {
     const query = permissionFilter.trim().toLowerCase();
     return permissionRows.filter((row) => {
-      if (severityFilter !== "all" && row.severity !== severityFilter) return false;
+      if (severityFilter !== "all" && androidPermissionSeverity(row) !== severityFilter) return false;
       if (!query) return true;
-      return [row.permission, row.labelZh, row.labelEn, row.descZh, row.descEn, row.categoryZh, row.categoryEn].join(" ").toLowerCase().includes(query);
+      return [row.permission, row.labelZh, row.labelEn, row.descZh, row.descEn, row.categoryZh, row.categoryEn, androidPermissionApiRanges(row)]
+        .join(" ").toLowerCase().includes(query);
     });
   }, [permissionRows, permissionFilter, severityFilter]);
   const permissionGroups = React.useMemo(() => {
@@ -130,28 +120,40 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
       if (bucket) bucket.push(row);
       else groups.set(key, [row]);
     }
-    const severityRank = (s: string) => PERM_SEVERITY_META[s as PermSeverity]?.order ?? 99;
+    const severityRank = (row: AndroidManifestInfo["permissionRows"][number]) => PERM_SEVERITY_META[androidPermissionSeverity(row)].order;
     return Array.from(groups.entries())
       .map(([key, rows]) => ({
         key,
         meta: PERM_CATEGORY_META[key as PermCategory] ?? PERM_CATEGORY_META.other,
-        rows: [...rows].sort((a, b) => severityRank(a.severity) - severityRank(b.severity) || a.shortName.localeCompare(b.shortName))
+        rows: [...rows].sort((a, b) => severityRank(a) - severityRank(b) || a.shortName.localeCompare(b.shortName))
       }))
       .sort((a, b) => a.meta.order - b.meta.order);
   }, [visiblePermissionRows]);
-  const selectedComponent = selectedComponentKey && info
-    ? info.components.find((component) => services.androidComponentKey(component) === selectedComponentKey) ?? null
-    : null;
-  const selectedEntry = selectedEntryName && info
-    ? info.apkEntries.find((entry) => entry.name === selectedEntryName) ?? null
-    : null;
-
   const resetReview = () => {
     setView("overview");
-    setComponentFilter("");
-    setEntryFilter("");
-    setSelectedComponentKey("");
-    setSelectedEntryName("");
+    setComponentDirectory(defaultComponentDirectory);
+    setEntryDirectory({ query: "", page: 1 });
+    setPermissionFilter("");
+    setSeverityFilter("all");
+  };
+
+  const abortImport = React.useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+  }, []);
+
+  const resetSigningActions = React.useCallback(() => {
+    setRepairBusy(false);
+    setRepairStatus("");
+    setV4Busy(false);
+    setV4File(null);
+    setV4Result(null);
+  }, []);
+
+  const cancelImport = () => {
+    guard.next();
+    abortImport();
+    setPendingImport(null);
   };
 
   const workspace = useToolWorkspace<AndroidWorkspace>({
@@ -160,35 +162,43 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
     isValid: (value): value is AndroidWorkspace => Boolean(
       value && typeof value === "object" &&
       (value as AndroidWorkspace).info &&
-      Array.isArray((value as AndroidWorkspace).info.components)
+      Array.isArray((value as AndroidWorkspace).info.components) &&
+      ((value as AndroidWorkspace).xml === undefined || typeof (value as AndroidWorkspace).xml === "string")
     ),
     onRestore: (value) => {
       setSourceFile(null);
-      setRepairStatus("");
-      setInfo(value.info);
-      publishAnalysisResult("android", buildAndroidEnvelope(value.info));
-      setError("");
+      resetSigningActions();
+      const restored = reconcileAndroidComponentExposure(reconcileAndroidPermissionReview(reconcileAndroidManifestSource(value.info)));
+      setSnapshot({ info: restored, xml: value.xml });
+      publishAnalysisResult("android", buildAndroidEnvelope(restored));
       resetReview();
     }
   });
 
-  const parseText = (text = manifestText, name = sourceName) => {
+  const editManifest = (text: string) => {
+    if (abortRef.current) cancelImport();
+    workspace.clear();
+    setDraftXml(text);
+    setError("");
+    clearAnalysisResult("android");
+  };
+
+  const parseText = () => {
+    cancelImport();
     setSourceFile(null);
-    setRepairStatus("");
-    setV4File(null);
-    setV4Result(null);
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setParsing(false);
+    resetSigningActions();
     setError("");
     try {
-      const next = services.parseAndroidManifest(text, name, new Blob([text]).size);
-      setInfo(next);
+      const next = services.parseAndroidManifest(draftXml, "pasted AndroidManifest.xml", new Blob([draftXml]).size);
+      const analyzed = { info: next, xml: draftXml };
+      setSnapshot(analyzed);
       publishAnalysisResult("android", buildAndroidEnvelope(next));
-      workspace.save({ info: next });
+      workspace.save(analyzed);
       resetReview();
     } catch (caught) {
-      setInfo(null);clearAnalysisResult("android");
+      workspace.clear();
+      setSnapshot(null);
+      clearAnalysisResult("android");
       setError(caught instanceof Error ? caught.message : String(caught));
     }
   };
@@ -196,55 +206,73 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
   const handleFile = async (file?: File) => {
     if (!file || !active) return;
     const requestId = guard.next();
-    setSourceFile(file);
-    setRepairStatus("");
-    setV4File(null);
-    setV4Result(null);
-    workspace.clear();
+    abortImport();
+    if (repairBusy) {
+      setRepairBusy(false);
+      setRepairStatus("");
+    }
+    if (v4Busy) {
+      setV4Busy(false);
+      setV4File(null);
+      setV4Result(null);
+    }
     setDropActive(false);
     setError("");
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setParsing(false);
-    setManifestText("");
-    setSourceName(file.name);
-    setInfo(null);clearAnalysisResult("android");
-    resetReview();
+    const reportImportError = (detail: string) => setError(
+      `${t.androidImportFailedForFile.replace("{name}", () => file.name)}\n${detail}`
+    );
     if (file.size > MAX_ARCHIVE_SIZE) {
-      setError(t.files_larger_than_256_mib_are_not_opened_in_the_browser);
+      setPendingImport(null);
+      reportImportError(t.files_larger_than_256_mib_are_not_opened_in_the_browser);
       return;
     }
-    setParsing(true);
+    setPendingImport(file);
     const controller = new AbortController();
     abortRef.current = controller;
+    let manifestValidation: MessageChannel | undefined;
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      if (!active || controller.signal.aborted) return;
-      const result = await runWorkerTask<{ bytes: Uint8Array; name: string; size: number }, AndroidWorkerResult>({
+      if (!guard.isCurrent(requestId) || controller.signal.aborted) return;
+      const channel = new MessageChannel();
+      manifestValidation = channel;
+      channel.port1.onmessage = ({ data: xml }: MessageEvent<string>) => {
+        if (controller.signal.aborted) return;
+        try {
+          services.readAndroidManifestDocument(xml);
+        } catch {
+          channel.port1.postMessage(false);
+          return;
+        }
+        channel.port1.postMessage(true);
+      };
+      const result = await runWorkerTask<AndroidManifestWorkerRequest, AndroidManifestWorkerResult>({
         createWorker: () => new Worker(new URL("../workers/android.worker.ts", import.meta.url), { type: "module" }),
-        request: { bytes, name: file.name, size: file.size },
-        transfer: [bytes.buffer],
+        request: { bytes, manifestValidation: channel.port2 },
+        transfer: [bytes.buffer, channel.port2],
         signal: controller.signal,
         timeoutMs: 180_000
       });
       if (!guard.isCurrent(requestId) || controller.signal.aborted) return;
-      const next = services.parseAndroidManifest(result.xml, file.name, file.size, result.archiveInfo);
+      const next = services.parseAndroidManifest(result.xml, file.name, file.size, result.sourceInfo);
       guard.commit(requestId, () => {
-        setManifestText(result.xml);
-        setSourceName(file.name);
-        setInfo(next);
-        publishAnalysisResult("android", buildAndroidEnvelope(next));
-        workspace.save({ info: next });
+        setSourceFile(file);
+        resetSigningActions();
+        const analyzed = { info: next, xml: result.xml };
+        setSnapshot(analyzed);
+        setDraftXml("");
+        publishAnalysisResult("android", buildAndroidEnvelope(next), [file]);
+        workspace.save(analyzed);
         resetReview();
       });
     } catch (caught) {
-      if (caught instanceof DOMException && caught.name === "AbortError") return;
-      setInfo(null);clearAnalysisResult("android");
-      setError(caught instanceof Error ? caught.message : String(caught));
+      if (controller.signal.aborted || !guard.isCurrent(requestId)) return;
+      reportImportError(caught instanceof Error ? caught.message : String(caught));
     } finally {
+      manifestValidation?.port1.close();
+      manifestValidation?.port2.close();
       if (abortRef.current === controller) {
         abortRef.current = null;
-        setParsing(false);
+        setPendingImport(null);
       }
     }
   };
@@ -261,68 +289,88 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
     return subscribeToolHandoff("android", consume);
   }, [active]);
 
-  const clear = () => {
-    abortRef.current?.abort();
-    abortRef.current = null;
-    guard.next();
+  const resetWorkspace = (keepDraft = false) => {
+    cancelImport();
     workspace.clear();
-    setParsing(false);
-    setManifestText("");
-    setInfo(null);clearAnalysisResult("android");
+    if (!keepDraft) setDraftXml("");
+    setSnapshot(null);
+    clearAnalysisResult("android");
     setSourceFile(null);
     setRepairKeyFile(null);
     setRepairCertFile(null);
-    setRepairStatus("");
-    setV4File(null);
-    setV4Result(null);
+    resetSigningActions();
     setError("");
-    setSourceName("pasted AndroidManifest.xml");
     resetReview();
     if (inputRef.current) inputRef.current.value = "";
   };
 
-  React.useEffect(() => () => abortRef.current?.abort(), []);
+  React.useEffect(() => () => {
+    guard.next();
+    abortImport();
+  }, [abortImport, guard]);
+
   React.useEffect(() => {
     if (active) return;
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setParsing(false);
-  }, [active]);
+    guard.next();
+    abortImport();
+    setPendingImport(null);
+    resetSigningActions();
+  }, [abortImport, active, guard, resetSigningActions]);
 
   const exportInfoJson = () => {
     if (!info) return;
     downloadTextFile(`android-manifest-${Date.now()}.json`, JSON.stringify({ generatedAt: new Date().toISOString(), ...info }, null, 2), "application/json;charset=utf-8");
   };
 
-  const repairableApk = Boolean(sourceFile && /\.apk$/i.test(sourceFile.name));
-  const runV4Verification = async (file: File | null) => {
+  const inputSource = info?.manifestSource;
+  const localizedManifestEncoding = inputSource?.manifestEncoding === "xml" ? t.androidSourceXml
+    : inputSource?.manifestEncoding === "axml" ? t.androidSourceAxml : t.androidSourceUnknownManifest;
+  const localizedSourceFormat = inputSource?.kind === "apk" ? `APK · ${localizedManifestEncoding}`
+    : inputSource?.kind === "apk-container" ? `${t.androidSourceContainer} · ${localizedManifestEncoding}`
+    : inputSource?.kind === "manifest" ? localizedManifestEncoding : t.androidSourceUnknown;
+  const skippedApks = inputSource?.skippedApks;
+  const skippedApkReasons = {
+    "unreadable-apk": t.androidSkippedApkUnreadable,
+    "missing-manifest": t.androidSkippedApkMissingManifest,
+    "invalid-manifest": t.androidSkippedApkInvalidManifest
+  };
+  const repairableApk = Boolean(sourceFile && inputSource?.kind === "apk");
+  const signerAvailable = repairableApk && pendingImport === null;
+  const runV4Verification = async (file: File) => {
+    if (!sourceFile || !signerAvailable || v4Busy) return;
     setV4File(file);
     setV4Result(null);
-    if (!file || !sourceFile || !repairableApk) return;
+    const requestId = guard.current();
     setV4Busy(true);
     try {
       if (file.size > 32 * 1024 * 1024) throw new Error(t.idsig_files_larger_than_32_mib_are_not_opened);
       const [apkBuffer, idsigBuffer] = await Promise.all([sourceFile.arrayBuffer(), file.arrayBuffer()]);
-      setV4Result(await verifyAndroidV4Idsig(new Uint8Array(apkBuffer), new Uint8Array(idsigBuffer)));
+      if (!guard.isCurrent(requestId)) return;
+      const result = await verifyAndroidV4Idsig(new Uint8Array(apkBuffer), new Uint8Array(idsigBuffer));
+      guard.commit(requestId, () => setV4Result(result));
     } catch (caught) {
-      setV4Result({
+      guard.commit(requestId, () => setV4Result({
         present: true, verified: false, version: null, complete: false, signatureAlgorithmId: null, signatureAlgorithm: "--",
         signatureVerified: false, publicKeyMatchesCertificate: false, rootHashVerified: false, treeVerified: null,
         apkDigestMatchesV2V3: false, certificateMatchesV2V3: false, certificateSha256: "", expectedRootHash: "", actualRootHash: "",
         errors: [caught instanceof Error ? caught.message : String(caught)], warnings: []
-      });
+      }));
     } finally {
-      setV4Busy(false);
+      guard.commit(requestId, () => setV4Busy(false));
     }
   };
   const runGeneratedRepair = async () => {
-    if (!sourceFile || !repairableApk) return;
+    if (!sourceFile || !signerAvailable || repairBusy) return;
+    const requestId = guard.current();
     setRepairBusy(true);
     setRepairStatus(t.generating_a_local_repair_signer_and_rebuilding_the_v2_signature);
     try {
       const input = new Uint8Array(await sourceFile.arrayBuffer());
+      if (!guard.isCurrent(requestId)) return;
       const identity = await createTemporaryRepairIdentity();
+      if (!guard.isCurrent(requestId)) return;
       const result = await resignApkV2(input, identity, { stripJarSignatures: stripV1OnRepair });
+      if (!guard.isCurrent(requestId)) return;
       const base = sourceFile.name.replace(/\.apk$/i, "");
       const readme = new TextEncoder().encode([
         "Forensics++ APK local repair bundle",
@@ -344,40 +392,42 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
         ? `Re-sign complete and self-verified. ${result.strippedJarSignatures.length} JAR/v1 signature entries removed. A repair bundle containing the APK and new signer material was downloaded.`
         : `重签完成并通过自校验。移除了 ${result.strippedJarSignatures.length} 个 JAR/v1 签名条目；已下载包含 APK 与新签名材料的修复包。`);
     } catch (caught) {
-      setRepairStatus(`${t.repair_failed}: ${caught instanceof Error ? caught.message : String(caught)}`);
+      guard.commit(requestId, () => setRepairStatus(`${t.repair_failed}: ${caught instanceof Error ? caught.message : String(caught)}`));
     } finally {
-      setRepairBusy(false);
+      guard.commit(requestId, () => setRepairBusy(false));
     }
   };
 
   const runImportedRepair = async () => {
-    if (!sourceFile || !repairableApk || !repairKeyFile || !repairCertFile) return;
+    if (!sourceFile || !signerAvailable || repairBusy || !repairKeyFile || !repairCertFile) return;
+    const requestId = guard.current();
     setRepairBusy(true);
     setRepairStatus(t.importing_signer_and_rebuilding_the_apk_v2_signature);
     try {
       const [apkBuffer, keyBuffer, certBuffer] = await Promise.all([sourceFile.arrayBuffer(), repairKeyFile.arrayBuffer(), repairCertFile.arrayBuffer()]);
+      if (!guard.isCurrent(requestId)) return;
       const identity = await importRepairIdentity(new Uint8Array(keyBuffer), new Uint8Array(certBuffer), repairCertFile.name);
+      if (!guard.isCurrent(requestId)) return;
       const result = await resignApkV2(new Uint8Array(apkBuffer), identity, { stripJarSignatures: stripV1OnRepair });
+      if (!guard.isCurrent(requestId)) return;
       const base = sourceFile.name.replace(/\.apk$/i, "");
       downloadBlob(`${base}-resigned.apk`, new Blob([result.bytes.slice()], { type: "application/vnd.android.package-archive" }));
       setRepairStatus(english
         ? `Re-sign complete and self-verified with the imported identity. ${result.strippedJarSignatures.length} JAR/v1 signature entries removed.`
         : `已使用导入身份完成重签并通过自校验。移除了 ${result.strippedJarSignatures.length} 个 JAR/v1 签名条目。`);
     } catch (caught) {
-      setRepairStatus(`${t.repair_failed}: ${caught instanceof Error ? caught.message : String(caught)}`);
+      guard.commit(requestId, () => setRepairStatus(`${t.repair_failed}: ${caught instanceof Error ? caught.message : String(caught)}`));
     } finally {
-      setRepairBusy(false);
+      guard.commit(requestId, () => setRepairBusy(false));
     }
   };
 
   return (
     <div className={`tool-grid android-simple-workbench manifest-grid ${hasSource ? "has-android" : "empty-android"}`}>
-      {parsing && <div className="wide-panel"><ALinearProgress /></div>}
-
       <section className="tool-panel wide-panel android-simple-source-panel manifest-input-panel">
         <ToolPanelHeader
           title={t.open_apk_or_manifest}
-          actions={<AButton variant="text" disabled={!manifestText && !info && !error && !parsing} onClick={clear}>{t.clear}</AButton>}
+          actions={<AButton variant="text" disabled={!draftXml && !info && !error && !pendingImport} onClick={() => resetWorkspace()}>{t.clear}</AButton>}
         />
         <input
           className="hidden-file-input"
@@ -385,7 +435,6 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
           type="file"
           aria-hidden="true"
           tabIndex={-1}
-          accept=".apk,.apks,.xapk,.xml,.axml,text/xml,application/xml,application/vnd.android.package-archive"
           onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; void handleFile(file); }}
         />
         <div
@@ -403,35 +452,51 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
           onDragLeave={() => setDropActive(false)}
           onDrop={(event) => { event.preventDefault(); setDropActive(false); void handleFile(event.dataTransfer.files?.[0]); }}
         >
-          <strong>{info ? sourceName : t.uploadManifest}</strong>
-          <span>{info ? `${info.sourceFormat} · ${formatBytes(info.size)}` : (t.apk_xml_or_binary_axml)}</span>
+          <strong>{info ? info.name : t.uploadManifest}</strong>
+          <span>{info ? `${localizedSourceFormat} · ${formatBytes(info.size)}` : (t.apk_xml_or_binary_axml)}</span>
         </div>
-        {info ? <details className="android-xml-details"><summary>{t.view_decoded_xml}</summary><AutoTextarea
-          className="single-textarea android-simple-editor manifest-textarea"
-          aria-label={t.decoded_androidmanifest_xml}
-          value={manifestText}
-          readOnly
-        /></details> : <AutoTextarea
+        {pendingImport && (
+          <div className="android-import-progress">
+            <div>
+              <span role="status">{t.androidImportingFile.replace("{name}", () => pendingImport.name)}</span>
+              <AButton variant="text" onClick={cancelImport}>{t.androidCancelImport}</AButton>
+            </div>
+            <ALinearProgress />
+          </div>
+        )}
+        {!snapshot && <AutoTextarea
           className="single-textarea android-simple-editor manifest-textarea"
           aria-label={t.androidmanifest_xml_input}
-          value={manifestText}
-          onChange={(event) => { setManifestText(event.target.value); setSourceName("pasted AndroidManifest.xml"); setInfo(null);clearAnalysisResult("android"); resetReview(); }}
+          value={draftXml}
+          onChange={(event) => editManifest(event.target.value)}
           placeholder="<manifest xmlns:android=&quot;http://schemas.android.com/apk/res/android&quot; ...>"
         />}
+        {snapshot?.xml !== undefined && <details className="android-xml-details">
+          <summary>{t.view_decoded_xml}</summary>
+          <AutoTextarea className="single-textarea android-simple-editor manifest-textarea"
+            aria-label={t.decoded_androidmanifest_xml} value={displayedXml} readOnly />
+        </details>}
+        {snapshot && snapshot.xml === undefined && (
+          <div className="android-simple-primary-action android-legacy-xml">
+            <span>{t.androidLegacyXmlUnavailable}</span>
+            {draftXml && <AButton variant="text" onClick={() => resetWorkspace(true)}>{t.androidOpenDraft}</AButton>}
+          </div>
+        )}
         <div className="android-simple-primary-action">
-          <AButton variant="filled" disabled={parsing || !manifestText.trim()} onClick={() => parseText()}>{t.parseManifest}</AButton>
-          <AButton variant="outlined" disabled={parsing} onClick={() => inputRef.current?.click()}>{t.uploadManifest}</AButton>
-          <AButton variant="text" disabled={!manifestText} onClick={() => void copyText(manifestText)}>{t.copy} XML</AButton>
-          <AButton variant="text" disabled={!manifestText} onClick={() => downloadTextFile(`decoded-android-manifest-${Date.now()}.xml`, manifestText, "application/xml;charset=utf-8")}>{t.download_xml}</AButton>
+          {!info && <AButton variant="filled" disabled={!draftXml.trim()} onClick={parseText}>{t.parseManifest}</AButton>}
+          <AButton variant="outlined" onClick={() => inputRef.current?.click()}>{t.uploadManifest}</AButton>
+          <AButton variant="text" disabled={!displayedXml} onClick={() => void copyText(displayedXml)}>{t.copy} XML</AButton>
+          <AButton variant="text" disabled={!displayedXml} onClick={() => downloadTextFile(`decoded-android-manifest-${Date.now()}.xml`, androidManifestXmlForUtf8Download(displayedXml), "application/xml;charset=utf-8")}>{t.download_xml}</AButton>
         </div>
-        {error && <pre className="result-box android-simple-error">{error}</pre>}
+        {workspace.state === "failed" && <div className="forensic-inline-note" role="status">{t.androidWorkspaceStorageFailed}</div>}
+        {error && <pre className="result-box android-simple-error" role="alert">{error}</pre>}
       </section>
 
       {info && (
         <section className="tool-panel wide-panel android-simple-results-panel manifest-overview-panel">
           <ToolPanelHeader
             title={t.manifestSummary}
-            subtitle={info.packageName || sourceName}
+            subtitle={info.packageName || info.name}
             actions={<AButton variant="outlined" onClick={exportInfoJson}>{t.exportJson}</AButton>}
           />
           <div className="android-simple-summary">
@@ -444,7 +509,7 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
           </div>
           <ASegmentedGroup className="android-simple-tabs" value={view} selects="single">
             <ASegmentedButton value="overview" onClick={() => setView("overview")}>{t.overview}</ASegmentedButton>
-            <ASegmentedButton value="signing" disabled={!info.signing?.present} onClick={() => setView("signing")}>{t.signing} ({info.signing?.signers.length ?? 0})</ASegmentedButton>
+            <ASegmentedButton value="signing" disabled={!signingAvailable} onClick={() => setView("signing")}>{t.signing} ({(signing?.signers.length ?? 0) + Number(jarSignerPresent)})</ASegmentedButton>
             <ASegmentedButton value="permissions" onClick={() => setView("permissions")}>{t.permissions} ({info.permissionRows.length})</ASegmentedButton>
             <ASegmentedButton value="components" onClick={() => setView("components")}>{t.components} ({info.components.length})</ASegmentedButton>
             <ASegmentedButton value="entries" disabled={!info.apkEntries.length} onClick={() => setView("entries")}>{t.apk_entries} ({info.apkEntries.length})</ASegmentedButton>
@@ -454,15 +519,36 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
             <div className="android-simple-overview">
               <InfoTable rows={[
                 [t.appLabel, info.appLabel || "--"],
+                [t.androidEffectiveTargetSdk, String(androidTargetApi(info.targetSdk, info.minSdk) ?? t.unknown)],
                 [t.launcherActivity, info.launcherActivity || "--"],
                 [t.debuggable, info.debuggable || "--"],
                 [t.allowBackup, info.allowBackup || "--"],
                 [t.cleartextTraffic, info.cleartextTraffic || "--"],
                 ["Network Security", info.networkSecurityConfig || "--"],
                 ["Source", info.name],
-                ["Format", info.sourceFormat],
-                ["AXML", info.axmlRows.length ? `${info.axmlRows.length} rows` : "plain XML"]
+                ["Format", localizedSourceFormat],
+                ...(inputSource?.nestedApkPath ? [[t.androidNestedApk, inputSource.nestedApkPath] as [string, string]] : [])
               ]} />
+              {skippedApks && (
+                <details className="android-xml-details android-skipped-apks">
+                  <summary>{t.androidSkippedApks} ({skippedApks.count})</summary>
+                  <ul className="android-skipped-apk-list" role="list">
+                    {skippedApks.entries.map(({ name, reason }, index) => (
+                      <li key={`${name}-${index}`}><code>{name}</code><span>{skippedApkReasons[reason]}</span></li>
+                    ))}
+                  </ul>
+                  {skippedApks.count > skippedApks.entries.length && (
+                    <p>{t.androidSkippedApkMore.replace("{count}", String(skippedApks.count - skippedApks.entries.length))}</p>
+                  )}
+                </details>
+              )}
+              {exposure && info.components.length > 0 && <InfoTable rows={[
+                [t.androidExportedComponents, String(exposure.exported.length)],
+                [t.androidUnprotectedComponents, String(exposure.unprotected.length)],
+                [t.androidUnresolvedPermissions, String(exposure.permissionUnknown.length)],
+                [t.androidExportedRequiresExplicit, String(exposure.missingDeclaration.length)],
+                [t.androidExportedUnresolved, String(exposure.unresolved.length)],
+              ]} />}
               {(info.features.length || info.libraries.length || info.queries.length) > 0 && (
                 <div className="android-simple-declarations">
                   {[...info.features.map((item) => `feature: ${item}`), ...info.libraries.map((item) => `library: ${item}`), ...info.queries.map((item) => `query: ${item}`)].map((item) => <code key={item}>{item}</code>)}
@@ -472,50 +558,18 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
             </div>
           )}
 
-          {view === "signing" && info.signing && (
+          {view === "signing" && signing && (
             <div className="android-simple-view android-signing-view">
-              <InfoTable rows={[
-                [t.signing_block, info.signing.present ? (t.present) : "--"],
-                [t.signing_block_schemes, info.signing.schemes.join(" + ") || "--"],
-                [t.cryptographically_checked, info.signing.verification?.checkedSchemes.map((scheme) => scheme.toUpperCase()).join(" + ") || "--"],
-                [t.signers, String(info.signing.signers.length)],
-                [t.block_offset, info.signing.blockOffset == null ? "--" : `0x${info.signing.blockOffset.toString(16).toUpperCase()}`],
-                [t.block_size, info.signing.blockSize ? formatBytes(info.signing.blockSize) : "--"],
-                [english ? "Central Directory" : "Central Directory", info.signing.centralDirectoryOffset == null ? "--" : `0x${info.signing.centralDirectoryOffset.toString(16).toUpperCase()}`],
-                [t.unknown_pair_ids, info.signing.unknownPairIds.join(", ") || "--"],
-                [t.integrity_verification, info.signing.verification?.status === "verified" ? (t.verified) : info.signing.verification?.status === "failed" ? (t.failed) : (t.not_available)],
-                [t.verification_time, info.signing.verification ? `${info.signing.verification.durationMs} ms` : "--"]
-              ]} />
-              {info.signing.warnings.length > 0 && <div className="forensic-inline-note">{info.signing.warnings.join(" · ")}</div>}
-              {info.signing.verification?.errors.length ? <ErrorNotice message={info.signing.verification.errors.join(" · ")} /> : null}
-              {info.signing.verification?.warnings.length ? <div className="forensic-inline-note">{info.signing.verification.warnings.join(" · ")}</div> : null}
-              {info.signing.verification?.jarV1?.present ? <div className="tool-panel android-signing-signer">
-                <ToolPanelHeader title="V1 / JAR signer" subtitle={info.signing.verification.jarV1.signerBase || undefined} />
-                <InfoTable rows={[
-                  [t.manifest_entries, `${info.signing.verification.jarV1.verifiedEntries} / ${info.signing.verification.jarV1.manifestEntries}`],
-                  [t.sf_manifest_digest, info.signing.verification.jarV1.sfManifestDigestVerified ? "✓" : "✗"],
-                  [t.cms_signature, info.signing.verification.jarV1.cmsSignatureVerified ? "✓" : "✗"],
-                  [t.signer_certificate_sha_256, info.signing.verification.jarV1.signerCertificateSha256 || "--"],
-                  [t.result, info.signing.verification.jarV1.verified ? (t.verified) : (t.failed)]
-                ]} />
-              </div> : null}
-              {info.signing.verification?.signerResults.length ? <div className="table-scroll"><table className="data-table"><thead><tr><th>Signer</th><th>{t.algorithm}</th><th>{t.signed_data}</th><th>{t.apk_digest}</th><th>{t.cert_key}</th><th>{t.result}</th></tr></thead><tbody>{info.signing.verification.signerResults.map((result) => <tr key={`verify-${result.scheme}-${result.signerIndex}`}><td>{result.scheme.toUpperCase()} #{result.signerIndex}</td><td>{result.selectedAlgorithm}</td><td>{result.signatureVerified ? "✓" : "✗"}</td><td>{result.contentDigestVerified ? "✓" : "✗"}</td><td>{result.publicKeyMatchesCertificate ? "✓" : "✗"}</td><td>{result.verified ? (t.verified) : (t.failed)}</td></tr>)}</tbody></table></div> : null}
-              {info.signing.signers.map((signer) => <div className="tool-panel android-signing-signer" key={`${signer.scheme}-${signer.index}`}>
-                <ToolPanelHeader title={`${signer.scheme.toUpperCase()} signer ${signer.index}`} subtitle={signer.minSdk == null ? undefined : `SDK ${signer.minSdk}–${signer.maxSdk ?? "?"}`} />
-                <InfoTable rows={[
-                  [t.signature_algorithms, signer.signatures.map((item) => item.name).join(", ") || "--"],
-                  [t.digest_algorithms, signer.digests.map((item) => item.name).join(", ") || "--"],
-                  [t.public_key, `${formatBytes(signer.publicKeySize)} · SHA-256 ${signer.publicKeySha256}`],
-                  [t.additional_attributes, signer.attributes.join(", ") || "--"]
-                ]} />
-                {signer.certificates.length ? <div className="table-scroll"><table className="data-table"><thead><tr><th>#</th><th>SHA-256</th><th>{english ? "Subject" : "Subject"}</th><th>{english ? "Issuer" : "Issuer"}</th><th>{t.serial}</th><th>{t.validity}</th></tr></thead><tbody>{signer.certificates.map((certificate, certIndex) => <tr key={`${certificate.sha256}-${certIndex}`}><td>{certIndex + 1}</td><td><button type="button" className="sqlite-fragment-copy" title={certificate.sha256} onClick={() => void copyText(certificate.sha256)}>{certificate.sha256}</button></td><td>{certificate.subject}</td><td>{certificate.issuer}</td><td>{certificate.serial}</td><td>{certificate.validFrom} → {certificate.validTo}</td></tr>)}</tbody></table></div> : <div className="empty-state">{t.no_signer_certificate_parsed}</div>}
-                {signer.notes.length > 0 && <div className="forensic-inline-note">{signer.notes.join(" · ")}</div>}
-              </div>)}
+              <AndroidSigningDetails signing={signing} t={t} />
               <div className="tool-panel android-signing-signer">
                 <ToolPanelHeader title={t.v4_companion_verification} subtitle={t.apk_signature_scheme_v4_is_stored_in_a_separate_idsig_file_and_requires_a_complementary_v2_v3_signer} />
                 {!repairableApk ? <div className="forensic-inline-note">{t.open_a_direct_apk_file_before_selecting_its_idsig_companion}</div> : null}
                 <div className="android-simple-filter-actions">
-                  <label>{t.companion_idsig}<input type="file" accept=".idsig,application/octet-stream" disabled={!repairableApk || v4Busy} onChange={(event) => void runV4Verification(event.currentTarget.files?.[0] ?? null)} /></label>
+                  <label>{t.companion_idsig}<input type="file" accept=".idsig,application/octet-stream" disabled={!signerAvailable || v4Busy} onChange={event => {
+                    const file = event.currentTarget.files?.[0];
+                    event.currentTarget.value = "";
+                    if (file) void runV4Verification(file);
+                  }} /></label>
                   {v4File ? <span className="muted">{v4File.name}</span> : null}
                 </div>
                 {v4Busy ? <ALinearProgress /> : null}
@@ -528,9 +582,10 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
                     [t.merkle_root, v4Result.rootHashVerified ? "✓" : "✗"],
                     [t.merkle_tree, v4Result.treeVerified == null ? (t.recalculated_stripped_idsig) : v4Result.treeVerified ? "✓" : "✗"],
                     [t.apk_digest_v2_v3, v4Result.apkDigestMatchesV2V3 ? "✓" : "✗"],
-                    [t.signer_cert_v2_v3, v4Result.certificateMatchesV2V3 ? "✓" : "✗"],
-                    [t.signer_certificate_sha_256, v4Result.certificateSha256 || "--"]
+                    [t.signer_cert_v2_v3, v4Result.certificateMatchesV2V3 ? "✓" : "✗"]
                   ]} />
+                  {v4Result.certificateSha256 && <CopyableValue label={t.signer_certificate_sha_256} value={v4Result.certificateSha256}
+                    copyLabel={t.copySha256} t={t} />}
                   {v4Result.errors.length ? <ErrorNotice message={v4Result.errors.join(" · ")} /> : null}
                   {v4Result.warnings.length ? <div className="forensic-inline-note">{v4Result.warnings.join(" · ")}</div> : null}
                 </> : null}
@@ -538,14 +593,14 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
               <div className="tool-panel android-signing-signer">
                 <ToolPanelHeader title={t.re_sign_signature_repair} subtitle={t.creates_a_new_valid_v2_signature_it_never_restores_an_unknown_original_private_key} />
                 {!repairableApk && <div className="forensic-inline-note">{t.re_open_a_direct_apk_file_to_enable_re_signing_apks_xapk_containers_are_analyzed_but_are_not_rewritten_here}</div>}
-                <label className="checkbox-row"><input type="checkbox" checked={stripV1OnRepair} onChange={(event) => setStripV1OnRepair(event.currentTarget.checked)} /> <span>{t.remove_existing_jar_v1_signature_entries_before_v2_re_signing_recommended_when_changing_signer}</span></label>
+                <label className="checkbox-row"><input type="checkbox" disabled={repairBusy} checked={stripV1OnRepair} onChange={(event) => setStripV1OnRepair(event.currentTarget.checked)} /> <span>{t.remove_existing_jar_v1_signature_entries_before_v2_re_signing_recommended_when_changing_signer}</span></label>
                 <div className="android-simple-primary-action">
-                  <AButton variant="filled" disabled={!repairableApk || repairBusy} onClick={() => void runGeneratedRepair()}>{t.generate_local_signer_repair}</AButton>
+                  <AButton variant="filled" disabled={!signerAvailable || repairBusy} onClick={() => void runGeneratedRepair()}>{t.generate_local_signer_repair}</AButton>
                 </div>
                 <div className="android-simple-filter-actions">
-                  <label>{t.pkcs_8_private_key}<input type="file" accept=".pk8,.der,.pem" onChange={(event) => setRepairKeyFile(event.currentTarget.files?.[0] ?? null)} /></label>
-                  <label>{t.x_509_certificate}<input type="file" accept=".cer,.crt,.der,.pem" onChange={(event) => setRepairCertFile(event.currentTarget.files?.[0] ?? null)} /></label>
-                  <AButton variant="outlined" disabled={!repairableApk || !repairKeyFile || !repairCertFile || repairBusy} onClick={() => void runImportedRepair()}>{t.re_sign_with_imported_identity}</AButton>
+                  <label>{t.pkcs_8_private_key}<input type="file" accept=".pk8,.der,.pem" disabled={repairBusy} onChange={(event) => setRepairKeyFile(event.currentTarget.files?.[0] ?? null)} /></label>
+                  <label>{t.x_509_certificate}<input type="file" accept=".cer,.crt,.der,.pem" disabled={repairBusy} onChange={(event) => setRepairCertFile(event.currentTarget.files?.[0] ?? null)} /></label>
+                  <AButton variant="outlined" disabled={!signerAvailable || !repairKeyFile || !repairCertFile || repairBusy} onClick={() => void runImportedRepair()}>{t.re_sign_with_imported_identity}</AButton>
                 </div>
                 {repairBusy && <ALinearProgress />}
                 {repairStatus && <div className="forensic-inline-note">{repairStatus}</div>}
@@ -562,6 +617,7 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
                     <button
                       type="button"
                       className={`android-perm-chip sev-all ${severityFilter === "all" ? "is-active" : ""}`}
+                      aria-pressed={severityFilter === "all"}
                       onClick={() => setSeverityFilter("all")}
                     >
                       <span className="android-perm-chip-count">{permissionRows.length}</span>
@@ -574,6 +630,7 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
                           type="button"
                           key={severity}
                           className={`android-perm-chip sev-${severity} ${severityFilter === severity ? "is-active" : ""}`}
+                          aria-pressed={severityFilter === severity}
                           onClick={() => setSeverityFilter(severityFilter === severity ? "all" : severity)}
                         >
                           <span className="android-perm-chip-count">{permissionSeverityCounts[severity]}</span>
@@ -583,7 +640,10 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
                   </div>
                   <div className="android-simple-view-actions android-simple-filter-actions">
                     <input
+                      ref={permissionSearchRef}
+                      type="search"
                       className="text-input"
+                      aria-label={t.filter_by_name_description_or_category}
                       value={permissionFilter}
                       onChange={(event) => setPermissionFilter(event.target.value)}
                       placeholder={t.filter_by_name_description_or_category}
@@ -599,87 +659,53 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
                             <span className="android-perm-group-count">{group.rows.length}</span>
                           </div>
                           <div className="android-perm-list">
-                            {group.rows.map((row) => (
-                              <div className={`android-perm-card sev-${row.severity}`} key={row.permission}>
-                                <div className="android-perm-card-head">
-                                  <span className="android-perm-name">{english ? row.labelEn : row.labelZh}</span>
-                                  <span className={`android-perm-badge sev-${row.severity}`}>{english ? PERM_SEVERITY_META[row.severity as PermSeverity]?.en ?? row.severity : PERM_SEVERITY_META[row.severity as PermSeverity]?.zh ?? row.severity}</span>
+                            {group.rows.map(row => {
+                              const severity = androidPermissionSeverity(row);
+                              return (
+                                <div className={`android-perm-card sev-${severity}`} key={row.permission}>
+                                  <div className="android-perm-card-head">
+                                    <span className="android-perm-name">{english ? row.labelEn : row.labelZh}</span>
+                                    <span className={`android-perm-badge sev-${severity}`}>{english ? PERM_SEVERITY_META[severity].en : PERM_SEVERITY_META[severity].zh}</span>
+                                  </div>
+                                  <code className="android-perm-const" title={row.permission}>{row.permission}</code>
+                                  {hasAndroidPermissionApiBounds(row) && <small className="android-perm-api-range">{androidPermissionApiRanges(row)}</small>}
+                                  {!row.declarations && <small className="android-perm-api-range">{t.androidPermissionApiUnavailable}</small>}
+                                  <p className="android-perm-desc">{english ? row.descEn : row.descZh}</p>
                                 </div>
-                                <code className="android-perm-const" title={row.permission}>{row.permission}</code>
-                                <p className="android-perm-desc">{english ? row.descEn : row.descZh}</p>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         </div>
                       ))}
                     </div>
-                  ) : <div className="empty-state">{t.no_permissions_match_the_filter}</div>}
+                  ) : (
+                    <div className="android-directory-empty">
+                      <span role="status">{t.no_permissions_match_the_filter}</span>
+                      <AButton variant="text" onClick={() => {
+                        setPermissionFilter("");
+                        setSeverityFilter("all");
+                        permissionSearchRef.current?.focus();
+                      }}>{t.androidClearFilters}</AButton>
+                    </div>
+                  )}
                 </>
               ) : <div className="empty-state">{t.this_app_declares_no_permissions}</div>}
             </div>
           )}
 
           {view === "components" && (
-            <div className="android-simple-view">
-              <div className="android-simple-view-actions android-simple-filter-actions">
-                <input className="text-input" value={componentFilter} onChange={(event) => setComponentFilter(event.target.value)} placeholder={t.filter_component_action_or_permission} />
-                <AButton variant="outlined" disabled={!visibleComponents.length} onClick={() => downloadTextFile(`android-components-${Date.now()}.csv`, services.androidComponentsToCsv(visibleComponents), "text/csv;charset=utf-8")}>{t.exportCsv}</AButton>
-              </div>
-              {visibleComponents.length ? (
-                <div className="table-scroll android-simple-table-scroll">
-                  <table className="data-table android-simple-components-table">
-                    <thead><tr><th>{t.componentType}</th><th>{t.componentName}</th><th>{t.exported}</th><th>Effective</th><th>{t.enabled}</th><th>{t.permissions}</th></tr></thead>
-                    <tbody>{visibleComponents.map((component) => <tr className={selectedComponentKey === services.androidComponentKey(component) ? "selected-row" : ""} key={services.androidComponentKey(component)} onClick={() => setSelectedComponentKey(services.androidComponentKey(component))}><td>{component.type}</td><td>{component.name}</td><td>{component.exported}</td><td>{services.componentExportedEffective(component, info.targetSdk)}</td><td>{component.enabled}</td><td>{component.permission || "--"}</td></tr>)}</tbody>
-                  </table>
-                </div>
-              ) : <div className="empty-state">--</div>}
-            </div>
+            <AndroidComponentsDirectory components={info.components} packageName={info.packageName}
+              directory={componentDirectory} onChange={setComponentDirectory}
+              toCsv={services.androidComponentsToCsv} t={t} />
           )}
 
           {view === "entries" && (
-            <div className="android-simple-view">
-              <div className="android-simple-view-actions android-simple-filter-actions">
-                <input className="text-input" value={entryFilter} onChange={(event) => setEntryFilter(event.target.value)} placeholder={t.filter_path_extension_or_role} />
-                <AButton variant="outlined" disabled={!visibleEntries.length} onClick={() => downloadTextFile(`android-apk-entries-${Date.now()}.csv`, services.androidApkEntriesToCsv(visibleEntries), "text/csv;charset=utf-8")}>{t.exportCsv}</AButton>
-              </div>
-              <div className="table-scroll android-simple-table-scroll">
-                <table className="data-table android-simple-entries-table"><thead><tr><th>{t.name}</th><th>{t.role}</th><th>{t.fileSize}</th><th>Signature</th></tr></thead><tbody>{visibleEntries.map((entry) => <tr className={selectedEntryName === entry.name ? "selected-row" : ""} key={entry.name} onClick={() => setSelectedEntryName(entry.name)}><td>{entry.name}</td><td>{entry.role}</td><td>{formatBytes(entry.size)}</td><td>{entry.signature}</td></tr>)}</tbody></table>
-              </div>
-            </div>
+            <AndroidApkEntries entries={info.apkEntries} directory={entryDirectory}
+              onChange={setEntryDirectory} toCsv={services.androidApkEntriesToCsv} t={t} />
           )}
         </section>
       )}
 
-      {info && view === "components" && selectedComponent && (
-        <section className="tool-panel wide-panel android-simple-detail-panel">
-          <ToolPanelHeader title={t.selected_component} />
-          <InfoTable rows={[
-            [t.componentType, selectedComponent.type],
-            [t.componentName, selectedComponent.name],
-            [t.exported, selectedComponent.exported],
-            ["Effective exported", services.componentExportedEffective(selectedComponent, info.targetSdk)],
-            [t.enabled, selectedComponent.enabled],
-            [t.permissions, selectedComponent.permission || "--"],
-            ["Actions", selectedComponent.actions.join(", ") || "--"],
-            ["Categories", selectedComponent.categories.join(", ") || "--"],
-            ["Data", selectedComponent.data.join(", ") || "--"]
-          ]} />
-        </section>
-      )}
-
-      {view === "entries" && selectedEntry && (
-        <section className="tool-panel wide-panel android-simple-detail-panel">
-          <ToolPanelHeader title={t.selected_apk_entry} />
-          <InfoTable rows={[
-            [t.name, selectedEntry.name],
-            [t.directory, selectedEntry.directory || "--"],
-            [t.role, selectedEntry.role],
-            [t.fileSize, formatBytes(selectedEntry.size)],
-            ["Signature", selectedEntry.signature]
-          ]} />
-          {selectedEntry.preview && <pre className="result-box android-simple-entry-preview">{selectedEntry.preview}</pre>}
-        </section>
-      )}
     </div>
   );
 }

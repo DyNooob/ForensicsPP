@@ -22,12 +22,11 @@
 import type { CaseEvidenceFile } from "../../models";
 import { hashFileInWorker } from "../hash/task";
 import { hashSelectedFile } from "../../utils/hash";
+import { describeEvidenceFile } from "../../core/evidence/identity";
 
 const toolFileSources = new WeakMap<HTMLElement, Map<EventTarget, File[]>>();
-
-export function evidenceFileKey(file: Pick<File, "name" | "size" | "lastModified">) {
-  return `${file.name}:${file.size}:${file.lastModified}`;
-}
+const activeToolFiles = new WeakMap<HTMLElement, File[]>();
+const fileHashes = new WeakMap<File, string>();
 
 function toolRoot(target: EventTarget | null) {
   return target instanceof Element ? target.closest<HTMLElement>(".tool-retained-view") : null;
@@ -42,45 +41,57 @@ export function rememberEvidenceFiles(target: EventTarget | null, files: FileLis
   toolFileSources.set(root, sources);
 }
 
+export function setCurrentEvidenceFiles(target: EventTarget | null, files: File[]) {
+  const root = toolRoot(target);
+  if (root) activeToolFiles.set(root, files);
+}
+
 export function rememberedEvidenceFiles(root: HTMLElement) {
+  const active = activeToolFiles.get(root);
+  if (active) return active;
   const sources = toolFileSources.get(root);
   if (!sources) return [];
-  return Array.from(new Map(
-    Array.from(sources.values()).flat().map((file) => [evidenceFileKey(file), file])
-  ).values());
+  return [...new Set(Array.from(sources.values()).flat())];
 }
 
 export type EvidenceFingerprintOptions = {
   signal?: AbortSignal;
 };
 
+export async function fingerprintEvidenceFile(
+  file: File,
+  options: EvidenceFingerprintOptions = {}
+): Promise<CaseEvidenceFile> {
+  const { signal } = options;
+  signal?.throwIfAborted();
+  let sha256 = fileHashes.get(file);
+  if (!sha256) {
+    try {
+      const result = typeof Worker === "undefined"
+        ? await hashSelectedFile(file, ["sha256"], { signal })
+        : await hashFileInWorker(file, ["sha256"], { signal });
+      signal?.throwIfAborted();
+      sha256 = result.sha256;
+      if (sha256) fileHashes.set(file, sha256);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof DOMException && error.name === "AbortError") throw error;
+      // Keep the metadata record when the browser refuses a later read.
+    }
+  }
+  return {
+    ...describeEvidenceFile(file),
+    ...(sha256 ? { sha256 } : {})
+  };
+}
+
 export async function fingerprintEvidenceFiles(
   files: File[],
   options: EvidenceFingerprintOptions = {}
 ): Promise<CaseEvidenceFile[]> {
-  const uniqueFiles = Array.from(new Map(files.map((file) => [evidenceFileKey(file), file])).values());
   const records: CaseEvidenceFile[] = [];
-  for (const file of uniqueFiles) {
-    if (options.signal?.aborted) throw new DOMException("Evidence fingerprinting cancelled", "AbortError");
-    let sha256 = "";
-    try {
-      const result = typeof Worker === "undefined"
-        ? await hashSelectedFile(file, ["sha256"], { signal: options.signal })
-        : await hashFileInWorker(file, ["sha256"], { signal: options.signal });
-      sha256 = result.sha256 ?? "";
-    } catch (error) {
-      if (options.signal?.aborted || (error instanceof DOMException && error.name === "AbortError")) {
-        throw new DOMException("Evidence fingerprinting cancelled", "AbortError");
-      }
-      // Keep the metadata record when the browser refuses a later read.
-    }
-    records.push({
-      name: file.name,
-      size: file.size,
-      type: file.type || "application/octet-stream",
-      lastModified: file.lastModified ? new Date(file.lastModified).toISOString() : "",
-      ...(sha256 ? { sha256 } : {})
-    });
+  for (const file of new Set(files)) {
+    records.push(await fingerprintEvidenceFile(file, options));
   }
   return records;
 }

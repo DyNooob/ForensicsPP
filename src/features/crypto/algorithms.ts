@@ -102,39 +102,32 @@ export function baconDecode(text: string) {
     .join("");
 }
 
+function railAt(index: number, rails: number) {
+  const period = 2 * (rails - 1);
+  const position = index % period;
+  return Math.min(position, period - position);
+}
+
 export function railFence(text: string, rails: number) {
-  if (rails <= 1) return text;
+  if (!Number.isInteger(rails) || rails <= 1 || rails >= text.length) return text;
   const rows = Array.from({ length: rails }, () => "");
-  let row = 0;
-  let step = 1;
+  let index = 0;
   for (const char of text) {
-    rows[row] += char;
-    if (row === 0) step = 1;
-    if (row === rails - 1) step = -1;
-    row += step;
+    rows[railAt(index++, rails)] += char;
   }
   return rows.join("");
 }
 
 export function railFenceDecode(cipher: string, rails: number) {
-  if (rails <= 1) return cipher;
-  const pattern: number[] = [];
-  let row = 0;
-  let step = 1;
-  for (let index = 0; index < cipher.length; index += 1) {
-    pattern.push(row);
-    if (row === 0) step = 1;
-    if (row === rails - 1) step = -1;
-    row += step;
+  if (!Number.isInteger(rails) || rails <= 1 || rails >= cipher.length) return cipher;
+  const characters = Array.from(cipher);
+  const positions = new Uint32Array(rails);
+  for (let index = 0; index < characters.length; index++) positions[railAt(index, rails)]++;
+  let start = 0;
+  for (let rail = 0; rail < rails; rail++) {
+    const length = positions[rail];
+    positions[rail] = start;
+    start += length;
   }
-
-  const counts = Array.from({ length: rails }, (_, rail) => pattern.filter((item) => item === rail).length);
-  const rows: string[][] = [];
-  let offset = 0;
-  counts.forEach((count) => {
-    rows.push(cipher.slice(offset, offset + count).split(""));
-    offset += count;
-  });
-
-  return pattern.map((rail) => rows[rail].shift() ?? "").join("");
+  return characters.map((_, index) => characters[positions[railAt(index, rails)]++]).join("");
 }

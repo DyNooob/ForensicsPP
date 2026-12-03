@@ -19,9 +19,9 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { runWorkerTask, type WorkerTaskOptions } from "../../utils/workerTask";
-import { createManagedTask, type ManagedTask } from "./managedTask";
+import { createManagedTask } from "./managedTask";
 
 /**
  * Wrap {@link runWorkerTask} with automatic abort on tool unmount (beta.6 P1 worker lifecycle).
@@ -32,25 +32,30 @@ import { createManagedTask, type ManagedTask } from "./managedTask";
  * so callers keep their own cancellation semantics.
  */
 export function useWorkerTask() {
-  const managedRef = useRef<ManagedTask>(createManagedTask());
-  useEffect(() => () => managedRef.current.dispose(), []);
+  const [managed] = useState(createManagedTask);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      managed.abortAll();
+    };
+  }, [managed]);
 
   const run = useCallback(
-    <TRequest, TResult, TProgress = never>(options: WorkerTaskOptions<TRequest, TResult, TProgress>): Promise<TResult> => {
-      const controller = managedRef.current.register();
-      const external = options.signal;
-      if (external) {
-        if (external.aborted) controller.abort();
-        else external.addEventListener("abort", () => controller.abort(), { once: true });
-      }
-      const { signal, ...rest } = options;
-      void signal;
-      return runWorkerTask<TRequest, TResult, TProgress>({ ...rest, signal: controller.signal }).finally(() =>
-        managedRef.current.release(controller)
-      );
+    <TRequest, TResult, TProgress = never>({ signal: external, ...options }: WorkerTaskOptions<TRequest, TResult, TProgress>): Promise<TResult> => {
+      if (!mounted.current) return Promise.reject(new DOMException("Task cancelled", "AbortError"));
+      const controller = managed.register();
+      const abort = () => controller.abort();
+      if (external?.aborted) abort();
+      else external?.addEventListener("abort", abort, { once: true });
+      return runWorkerTask<TRequest, TResult, TProgress>({ ...options, signal: controller.signal }).finally(() => {
+        external?.removeEventListener("abort", abort);
+        managed.release(controller);
+      });
     },
-    []
+    [managed]
   );
 
-  return { run, managed: managedRef.current };
+  return { run, managed };
 }

@@ -56,8 +56,11 @@ export function runWorkerTask<TRequest, TResult, TProgress = never>({
     let timeout: ReturnType<typeof setTimeout> | undefined;
 
     const cleanup = () => {
-      if (timeout) clearTimeout(timeout);
+      if (timeout !== undefined) clearTimeout(timeout);
       signal?.removeEventListener("abort", onAbort);
+      worker.onmessage = null;
+      worker.onerror = null;
+      worker.onmessageerror = null;
       worker.terminate();
     };
     const finish = (callback: () => void) => {
@@ -69,6 +72,10 @@ export function runWorkerTask<TRequest, TResult, TProgress = never>({
     const onAbort = () => finish(() => reject(abortError()));
 
     signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
     worker.onmessage = (event: MessageEvent<WorkerTaskMessage<TResult, TProgress>>) => {
       if (settled) return;
       try {

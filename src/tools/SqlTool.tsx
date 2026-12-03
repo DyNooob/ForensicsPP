@@ -178,6 +178,14 @@ export function SqlTool({ t, active = true }: { t: Translation; active?: boolean
     }
   };
 
+  const editFormatInput = (value: string) => {
+    requestRef.current += 1;
+    taskAbortRef.current?.abort();
+    setFormatInput(value);
+    setFormatOutput("");
+    setError("");
+  };
+
   const runFormatter = async (mode: "format" | "minify") => {
     if (!active) return;
     const requestId = ++requestRef.current;
@@ -259,7 +267,7 @@ export function SqlTool({ t, active = true }: { t: Translation; active?: boolean
         </div>
         {!result && <div className="text-panel sql-input-stage">
           <div className="text-panel-title"><strong>{t.paste_sql}</strong><AButton variant="text" disabled={!formatInput} onClick={() => void copyText(formatInput)}>{t.copyInput}</AButton></div>
-          <AutoTextarea className="single-textarea sql-input-textarea" aria-label={t.sql_input} value={formatInput} onChange={(event) => { setFormatInput(event.currentTarget.value); setError(""); }} placeholder={t.paste_a_sql_dump_here} />
+          <AutoTextarea className="single-textarea sql-input-textarea" aria-label={t.sql_input} value={formatInput} onChange={(event) => editFormatInput(event.currentTarget.value)} placeholder={t.paste_a_sql_dump_here} />
         </div>}
         {!result && <ToolStageFeatures items={stageFeatures} />}
         {error && <pre className="result-box">{error}</pre>}
@@ -277,7 +285,7 @@ export function SqlTool({ t, active = true }: { t: Translation; active?: boolean
                 </>
               }
             />
-            <ToolFactGrid className="sql-facts-grid" items={factRows.map(([label, value]) => ({ label, value, copyValue: value }))} />
+            <ToolFactGrid className="sql-facts-grid" copyLabel={t.copy} items={factRows.map(([label, value]) => ({ label, value, copyValue: value }))} />
           </div>
 
           <div className="tool-panel sql-table-panel">
@@ -353,13 +361,14 @@ export function SqlTool({ t, active = true }: { t: Translation; active?: boolean
           <details className="tool-panel wide-panel sql-format-details" open>
             <summary><strong>{t.sqlFormatter}</strong></summary>
             <div className="control-bar">
-              <label>{t.sqlDialect}<ASelect aria-label={t.sqlDialect} value={dialect} onChange={(value) => { setDialect(String(value)); setFormatOutput(""); }} options={["mysql", "postgresql", "sqlite", "transactsql", "mariadb", "plsql", "spark"].map((item) => ({ value: item, label: item }))} /></label>
+              <label>{t.sqlDialect}<ASelect aria-label={t.sqlDialect} value={dialect} onChange={(value) => { setDialect(String(value)); editFormatInput(formatInput); }} options={["mysql", "postgresql", "sqlite", "transactsql", "mariadb", "plsql", "spark"].map((item) => ({ value: item, label: item }))} /></label>
               <AButton disabled={processing} onClick={() => void runFormatter("format")}>{t.formatSql}</AButton>
               <AButton variant="outlined" disabled={processing} onClick={() => void runFormatter("minify")}>{t.minifySql}</AButton>
               <AButton variant="text" disabled={!formatOutput} onClick={() => void copyText(formatOutput)}>{t.copyOutput}</AButton>
+              <AButton variant="outlined" disabled={!formatOutput} onClick={() => downloadTextFile("formatted.sql", formatOutput, "text/plain;charset=utf-8")}>{t.download}</AButton>
             </div>
             <div className="text-columns sql-format-columns">
-              <AutoTextarea className="single-textarea" aria-label={t.sql_input} value={formatInput} onChange={(event) => { setFormatInput(event.target.value); setFormatOutput(""); }} />
+              <AutoTextarea className="single-textarea" aria-label={t.sql_input} value={formatInput} onChange={(event) => editFormatInput(event.currentTarget.value)} />
               <AutoTextarea className="single-textarea" aria-label={t.formatted_sql_output} value={formatOutput} readOnly />
             </div>
           </details>

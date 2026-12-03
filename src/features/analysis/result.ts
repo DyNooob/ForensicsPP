@@ -47,6 +47,8 @@ export type AnalysisArtifact = {
   label: string;
   kind: string;
   offset?: number;
+  path?: string;
+  entryNumber?: number;
   size?: number;
   sha256?: string;
   mime?: string;
@@ -67,6 +69,14 @@ export type AnalysisIndicator = {
 export type AnalysisLimitation = {
   code: string;
   detail: string;
+};
+
+export type AnalysisCoverage = {
+  status: "complete" | "partial" | "structural";
+  /** Bytes consumed by this analysis step, when measured. */
+  bytesProcessed?: number;
+  /** Source bytes against which the measured coverage is compared. */
+  totalBytes?: number;
 };
 
 export type AnalysisSource = CaseEvidenceFile & {
@@ -96,12 +106,22 @@ export type AnalysisEnvelope<T = unknown> = {
     metrics?: Array<{ label: string; value: string }>;
   };
   findings: AnalysisFinding[];
+  coverage?: AnalysisCoverage;
   indicators: AnalysisIndicator[];
   artifacts: AnalysisArtifact[];
   timeline: CaseTimelineEvent[];
   limitations: AnalysisLimitation[];
   data: T;
 };
+
+export function analysisCoverageLabel(coverage: AnalysisCoverage | undefined, t: Translation) {
+  switch (coverage?.status) {
+    case "complete": return t.analysisCoverageComplete;
+    case "partial": return t.analysisCoveragePartial;
+    case "structural": return t.analysisCoverageStructural;
+    default: return t.analysisCoverageUnmeasured;
+  }
+}
 
 export function analysisResultText(result: AnalysisEnvelope, t?: Translation) {
   const L = {
@@ -110,6 +130,12 @@ export function analysisResultText(result: AnalysisEnvelope, t?: Translation) {
     limitations: t?.limitationsSection ?? "Limitations"
   };
   const lines = [result.summary.title, result.summary.text];
+  if (result.coverage) {
+    const { bytesProcessed, totalBytes } = result.coverage;
+    const status = t ? analysisCoverageLabel(result.coverage, t) : result.coverage.status;
+    const bytes = bytesProcessed == null ? "" : ` · ${bytesProcessed}${totalBytes == null ? "" : ` / ${totalBytes}`} B`;
+    lines.push(`${t?.analysisCoverage ?? "Analysis coverage"}: ${status}${bytes}`);
+  }
   if (result.summary.metrics?.length) {
     lines.push("", ...result.summary.metrics.map((metric) => `${metric.label}: ${metric.value}`));
   }
@@ -151,6 +177,12 @@ export function envelopeReportMarkdown(result: AnalysisEnvelope, t: Translation)
     "",
     result.summary.text
   ];
+  if (result.coverage) {
+    const { bytesProcessed, totalBytes } = result.coverage;
+    const status = analysisCoverageLabel(result.coverage, t);
+    const bytes = bytesProcessed == null ? "" : ` · ${bytesProcessed}${totalBytes == null ? "" : ` / ${totalBytes}`} B`;
+    sections.push("", `**${t.analysisCoverage}** — ${status}${bytes}`);
+  }
   if (result.summary.metrics?.length) {
     sections.push(
       "",

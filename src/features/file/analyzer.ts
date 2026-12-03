@@ -22,7 +22,7 @@
 import type { FileAnalysis, FileEmbeddedSignature } from "../../models";
 import { fileSignatures, hexPreview, previewText, readAscii, shannonEntropy } from "../../utils/binary";
 import { archiveExtension, formatBytes } from "../../utils/files";
-import { hashBytes, sha256Bytes } from "../../utils/hash";
+import { md5Bytes, sha256Bytes } from "../../utils/hash";
 import { getImageLogicalEnd, payloadMetaForSignature } from "../image/analyzer";
 import { scanCarvableObjects } from "./carver";
 import { scanRecursiveCarvableObjects } from "./recursiveCarver";
@@ -89,19 +89,21 @@ function canonicalPayloadLabel(label: string) {
 
 function buildFileEmbeddedSignatures(bytes: Uint8Array, includeHashes = true) {
   const recursive = scanRecursiveCarvableObjects(bytes, { maxDepth: 4, maxObjects: 256, maxExpandedBytes: 128 * 1024 * 1024, maxObjectBytes: 16 * 1024 * 1024 });
-  const hits = recursive.filter((hit) => hit.offset > 0 || hit.origin !== "signature");
+  const hits = recursive.filter(hit => hit.sourceOffset !== 0 || hit.origin !== "signature");
   const maxDownloadBytes = 16 * 1024 * 1024;
   const maxTotalDownloadBytes = 48 * 1024 * 1024;
   let retainedBytes = 0;
   return hits.slice(0, 192).map((hit): FileEmbeddedSignature => {
     const sourceBytes = hit.bytes;
     const canRetain = sourceBytes.length > 0 && sourceBytes.length <= maxDownloadBytes && retainedBytes + sourceBytes.length <= maxTotalDownloadBytes;
-    const carvedBytes = canRetain ? sourceBytes.slice() : new Uint8Array();
+    const carvedBytes = canRetain ? sourceBytes : new Uint8Array();
     if (canRetain) retainedBytes += carvedBytes.byteLength;
-    const previewBytes = sourceBytes.length ? sourceBytes.subarray(0, Math.min(sourceBytes.length, 4096)) : bytes.subarray(hit.offset, Math.min(bytes.length, hit.offset + Math.min(hit.size || 4096, 4096)));
+    const sourceOffset = hit.sourceOffset;
+    const previewBytes = sourceBytes.length ? sourceBytes.subarray(0, 4096)
+      : sourceOffset === null ? sourceBytes : bytes.subarray(sourceOffset, sourceOffset + Math.min(hit.size || 4096, 4096));
     const risk = [
-      hit.offset < 64 && hit.origin === "signature" ? "polyglot/header overlap" : "",
-      hit.offset > Math.max(64, Math.floor(bytes.length * 0.1)) && hit.origin === "signature" ? "late embedded payload" : "",
+      sourceOffset !== null && sourceOffset < 64 ? "polyglot/header overlap" : "",
+      sourceOffset !== null && sourceOffset > Math.max(64, Math.floor(bytes.length * 0.1)) ? "late embedded payload" : "",
       hit.extent === "heuristic" || hit.extent === "unknown" ? "unresolved/heuristic boundary" : "",
       /PE|EXE|DLL|script|RTF|PDF|ZIP|RAR|7z/i.test(hit.label) ? "active/container payload" : "",
       !canRetain && hit.size > 0 ? "download omitted by memory guard" : ""
@@ -123,6 +125,10 @@ function buildFileEmbeddedSignatures(bytes: Uint8Array, includeHashes = true) {
       parentOffset: hit.parentOffset,
       depth: hit.depth,
       virtualPath: hit.virtualPath,
+      sourceOffset,
+      objectKey: hit.objectKey,
+      parentKey: hit.parentKey,
+      entryNumber: hit.entryNumber,
       origin: hit.origin,
       bytes: carvedBytes
     };
@@ -314,7 +320,7 @@ function parsePeDetails(bytes: Uint8Array, view: DataView) {
       return [`${libraryName}.${functionName}`];
     });
     if (canonicalImports.length) {
-      rows.push(["Imphash", hashBytes(new TextEncoder().encode(canonicalImports.join(","))).md5]);
+      rows.push(["Imphash", md5Bytes(new TextEncoder().encode(canonicalImports.join(",")))]);
       if (imports.some((item) => /\.#\d+$/.test(item))) {
         rows.push(["Imphash compatibility", "Best-effort for ordinal-only imports; named imports follow the conventional DLL-extension stripping and ordered lower-case import list."]);
       }
@@ -453,7 +459,10 @@ function analyzeFileBytes(bytes: Uint8Array, name: string, size: number, options
   if (primary && extension && !primary.extensions.includes(extension)) findings.push({ level: "warn", title: "Extension mismatch", detail: `.${extension} does not match ${primary.label} (${primary.extensions.join(", ")})` });
   if (nameRisks.length) findings.push({ level: "warn", title: "Filename review marker", detail: nameRisks.join(", ") });
   const embedded = buildFileEmbeddedSignatures(bytes, options.includeEmbeddedHashes !== false);
-  if (embedded.length) findings.push({ level: "warn", title: "Embedded signature", detail: embedded.map((hit) => `${hit.label}@0x${hit.offset.toString(16).toUpperCase()} ${formatBytes(hit.size)}`).join(", ") });
+  if (embedded.length) findings.push({ level: "warn", title: "Embedded signature", detail: embedded.map(hit => {
+    const location = hit.sourceOffset == null ? hit.virtualPath : `0x${hit.sourceOffset.toString(16).toUpperCase()}`;
+    return `${hit.label} · ${location} · ${formatBytes(hit.size)}`;
+  }).join(", ") });
   const logicalEnd = primary ? getImageLogicalEnd(bytes, primary.label.includes("PNG") ? "PNG" : primary.label.includes("JPEG") ? "JPEG" : primary.label.includes("GIF") ? "GIF" : primary.label.includes("WEBP") ? "WEBP" : "") : -1;
   const trailerBytes = logicalEnd > 0 && logicalEnd < bytes.length ? bytes.slice(logicalEnd) : new Uint8Array();
   const trailerHits = trailerBytes.length ? scanCarvableObjects(trailerBytes, { startOffset: 0, maxHits: 32 }) : [];

@@ -23,12 +23,16 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { AnalysisEnvelope, AnalysisSource } from "../src/features/analysis/result";
 import {
   analysisResultHistory,
+  analysisResultSnapshots,
   clearAnalysisHistory,
   clearAnalysisResult,
   clearAnalysisResults,
   currentAnalysisResult,
+  currentAnalysisSourceFiles,
+  currentWorkspaceAnalysisResult,
   currentAnalysisResults,
   publishAnalysisResult,
+  restoreAnalysisResultSnapshots,
   subscribeAnalysisResult
 } from "../src/features/analysis/resultStore";
 
@@ -60,6 +64,35 @@ describe("result store — evidence + run dimensions (beta.6 P0-4)", () => {
     publishAnalysisResult("binary", makeResult("binary", evidenceB, "run-b"));
     expect(currentAnalysisResult("binary")?.id).toBe("binary-run-b");
     expect(analysisResultHistory("binary")).toHaveLength(2);
+  });
+
+  it("binds current source files without storing raw files in case snapshots", () => {
+    const first = new File(["abc"], "sample.bin", { lastModified: 1000 });
+    const second = new File(["xyz"], "sample.bin", { lastModified: 1000 });
+    const source = [{ name: first.name, size: first.size, type: "application/octet-stream" }];
+    publishAnalysisResult("binary", makeResult("binary", source, "first"), [first]);
+    const firstResult = currentAnalysisResult("binary")!;
+    expect(currentAnalysisSourceFiles("binary", firstResult)[0]).toBe(first);
+    publishAnalysisResult("binary", makeResult("binary", source, "second"), [second]);
+    const secondResult = currentAnalysisResult("binary")!;
+    expect(currentAnalysisSourceFiles("binary", secondResult)[0]).toBe(second);
+    expect(secondResult.source[0].id).not.toBe(firstResult.source[0].id);
+    expect(currentAnalysisSourceFiles("binary", firstResult)).toEqual([]);
+    expect(analysisResultSnapshots().map(({ result }) => result.source)).toEqual([
+      firstResult.source,
+      secondResult.source
+    ]);
+    expect(analysisResultHistory("binary")).toHaveLength(2);
+    clearAnalysisResult("binary");
+    expect(currentAnalysisSourceFiles("binary", secondResult)).toEqual([]);
+  });
+
+  it("leaves source metadata intact when the proposed file differs in name or size", () => {
+    const source = [{ name: "sample.bin", size: 4, type: "application/octet-stream" }];
+    publishAnalysisResult("binary", makeResult("binary", source, "first"), [new File(["abc"], "sample.bin")]);
+    const result = currentAnalysisResult("binary")!;
+    expect(currentAnalysisSourceFiles("binary", result)[0]).toBeUndefined();
+    expect(result.source).toEqual(source);
   });
 
   it("numbers repeated runs of the same evidence and stamps a stable runId", () => {
@@ -102,5 +135,20 @@ describe("result store — evidence + run dimensions (beta.6 P0-4)", () => {
     publishAnalysisResult("binary", makeResult("binary", evidenceA, "subscriber"));
     unsubscribe();
     expect(notified).toEqual(["binary"]);
+  });
+
+  it("keeps restored case history out of an open workspace and reports how each result arrived", () => {
+    const notified: string[] = [];
+    const unsubscribe = subscribeAnalysisResult("*", (_toolId, origin) => notified.push(origin));
+    const file = new File([new Uint8Array(10)], "a.bin");
+    publishAnalysisResult("binary", makeResult("binary", evidenceA, "live"), [file]);
+    const live = currentWorkspaceAnalysisResult("binary")!;
+    expect(restoreAnalysisResultSnapshots([{ toolId: "binary", result: makeResult("binary", evidenceB, "archived") }])).toBe(1);
+    expect(currentWorkspaceAnalysisResult("binary")).toBe(live);
+    expect(currentAnalysisSourceFiles("binary", live)).toEqual([file]);
+    clearAnalysisResult("binary");
+    expect(currentWorkspaceAnalysisResult("binary")).toBeNull();
+    unsubscribe();
+    expect(notified).toEqual(["workspace", "archive", "clear"]);
   });
 });

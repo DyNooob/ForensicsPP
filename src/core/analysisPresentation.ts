@@ -24,6 +24,25 @@ export type NoticeLevel = "danger" | "warn" | "info" | "success" | "pending";
 export type PresentedFinding = { level: string; title: string; detail: string };
 // UI copy only. Evidence bytes, EXIF values, filenames, claims and exported analyzer results stay intact.
 const TITLES: Record<string, [string, string?]> = {
+  "Invalid LNK path boundaries": ["LNK 路径边界无效"],
+  "Invalid LNK network section": ["LNK 网络路径区段无效"],
+  "Invalid LNK LinkInfo": ["LNK LinkInfo 区段无效"],
+  "Truncated Shell Link": ["Shell Link 已截断"],
+  "Prefetch decompression failed": ["Prefetch 解压失败"],
+  "MAM payload format": ["MAM 内容格式"],
+  "Partial Prefetch file list": ["Prefetch 文件列表读取不完整"],
+  "Unsupported Prefetch layout": ["未支持的 Prefetch 布局"],
+  "Truncated Prefetch run history": ["Prefetch 执行历史已截断"],
+  "Prefetch size mismatch": ["Prefetch 文件大小不匹配"],
+  "Partial MFT attributes": ["MFT 属性读取不完整"],
+  "Unreadable MFT slots": ["发现不可读的 MFT 槽位"],
+  "Truncated MFT record": ["MFT 记录已截断"],
+  "MFT record limit": ["达到 MFT 记录读取上限"],
+  "Invalid USN data": ["发现无法解析的 USN 字节"],
+  "Unsupported USN records": ["发现未支持的 USN 记录"],
+  "USN record limit": ["达到 USN 记录读取上限"],
+  "Windows timeline limit": ["达到时间线预览上限"],
+  "Windows text analysis limit": ["达到文本解析上限"],
   "Invalid PNG chunk structure": ["PNG 数据块结构异常", "发现无效的宽高、长度或编码字段，或未知关键数据块。请在结构页核对具体字段；CRC 匹配不代表这些字段有效。"],
   "PNG CRC mismatch": ["PNG 校验失败", "文件内容与保存的 CRC 校验值不一致，可能被修改或损坏。若 IHDR 异常，请进入修复页恢复真实宽高。"],
   "CRC mismatch": ["CRC 校验失败", "数据与校验值不一致。先保留原文件，再检查数据块和修复候选。"],
@@ -180,11 +199,29 @@ const TEXT: Record<string, string> = {
   "A secondary file signature appears after the header region; check for appended or polyglot content.": "文件头区域之后出现其他文件特征，请检查附加内容或多格式文件。",
   "Memory triage parses Minidump metadata and performs bounded PE-header discovery; it is not a Volatility-compatible kernel object parser.": "当前检查覆盖 Minidump 元数据和有限范围内的 PE 文件头，不包含基于内核符号的对象还原。",
   "Raw-memory mode performs bounded signature triage only; OS symbol-based process/VAD/network reconstruction is outside this browser-native parser.": "原始内存模式仅在有限范围扫描特征，暂不还原基于系统符号的进程、VAD 和网络对象。",
-  "Extended/logical MBR partitions are identified, but EBR chain traversal is not yet expanded in this view.": "已识别扩展或逻辑 MBR 分区，当前视图尚未展开 EBR 链。",
+  "Primary and backup GPT tables disagree on disk identity, usable range, or partition entries.": "主 GPT 与备份 GPT 的磁盘标识、可用范围或分区条目不一致，请核对原始镜像。",
+  "Primary and backup GPT alternate-LBA pointers disagree with their locations.": "主 GPT 与备份 GPT 的备用位置指针不一致。",
+  "Backup GPT alternate-LBA pointer does not identify the primary header.": "备份 GPT 的备用位置指针没有指向主表。",
+  "GPT protective MBR is missing or invalid.": "GPT 保护性 MBR 缺失或无效。",
+  "GPT usable LBA range extends beyond the available image.": "GPT 可用 LBA 范围超出当前镜像，部分分区数据可能缺失。",
+  "Protective MBR found, but no GPT table could be validated within the analysis limits.": "发现保护性 MBR，但在当前分析范围内无法验证主 GPT 或备份 GPT。",
+  "Validated backup GPT was ignored because legacy MBR partitions are present without a protective entry.": "发现传统 MBR 分区且缺少保护性条目，已忽略可能残留的备份 GPT。",
   "Some object boundaries are heuristic or unresolved; verify them before relying on carved bytes as evidence.": "部分对象边界来自启发式估计或尚未确定，使用提取内容前请核对范围。",
   "Rebuilt PNG critical chunks": "重建 PNG 关键数据块（不恢复宽高）",
   "Rebuilt a PNG candidate from IHDR/PLTE/IDAT and a fresh IEND chunk.": "使用 IHDR、PLTE、IDAT 和新 IEND 重建容器候选；此操作本身不恢复宽高。",
 };
+const GPT_REASON_ZH:Record<string,string> = {
+  "header is missing":"文件头缺失",
+  "header size is outside the sector":"文件头大小超出扇区",
+  "header CRC32 mismatch":"文件头 CRC32 不匹配",
+  "MyLBA does not match the header location":"MyLBA 与文件头位置不一致",
+  "usable LBA range is invalid":"可用 LBA 范围无效",
+  "partition entry geometry is invalid":"分区条目数量或大小无效",
+  "partition entry array exceeds the 16 MiB analysis limit":"分区表超过 16 MiB 分析上限",
+  "partition entry array is outside its reserved area":"分区表超出保留区域",
+  "partition entry array CRC32 mismatch":"分区表 CRC32 不匹配"
+};
+function gptReasonZh(reason:string){return GPT_REASON_ZH[reason]??reason;}
 export function localizeAnalysisText(text: string, english = getUiLang() === "en"): string {
   if (english) return text;
   if (TEXT[text]) return TEXT[text];
@@ -232,6 +269,68 @@ export function localizeAnalysisText(text: string, english = getUiLang() === "en
     [/^Removed (.+) after IEND\.$/, n => `已移除 IEND 后的 ${n} 尾部数据。`],
     [/^Partition (\d+) starts beyond image size\.$/, n => `分区 ${n} 的起点超出镜像文件范围。`],
     [/^Partition (\d+) extends beyond image size; filesystem probe is bounded to available bytes\.$/, n => `分区 ${n} 超出镜像范围，文件系统检查仅使用现有字节。`],
+    [/^Primary GPT (.+); using the validated backup GPT at LBA (\d+)\.$/, (reason,lba) => `主 GPT ${gptReasonZh(reason)}；已使用 LBA ${lba} 的有效备份表。`],
+    [/^Backup GPT (.+)\.$/, reason => `备份 GPT ${gptReasonZh(reason)}。`],
+    [/^(Primary|Backup) GPT \((\d+)-byte sectors\): (.+)\.$/, (source,size,reason) => `${source==="Primary"?"主":"备份"} GPT（${size} 字节扇区）${gptReasonZh(reason)}。`],
+    [/^GPT has (\d+) partition entries; only the first (\d+) are displayed\.$/, (count,limit) => `GPT 有 ${count} 个分区条目，仅显示前 ${limit} 个。`],
+    [/^GPT partition entry (\d+) has an invalid LBA range\.$/, n => `GPT 分区条目 ${n} 的 LBA 范围无效，已跳过。`],
+    [/^Extended partition (\d+) has an EBR outside its bounds at LBA (\d+)\.$/, (n,lba) => `扩展分区 ${n} 的 EBR 位于范围外（LBA ${lba}），已停止遍历。`],
+    [/^Extended partition (\d+) has a cyclic EBR link at LBA (\d+)\.$/, (n,lba) => `扩展分区 ${n} 的 EBR 链在 LBA ${lba} 形成循环，已停止遍历。`],
+    [/^Extended partition (\d+) has an invalid EBR at LBA (\d+)\.$/, (n,lba) => `扩展分区 ${n} 在 LBA ${lba} 的 EBR 无效，已停止遍历。`],
+    [/^Logical partition in EBR (\d+) extends outside the extended partition or image\.$/, lba => `LBA ${lba} 的 EBR 所指向的逻辑分区超出扩展分区或镜像范围，已跳过。`],
+    [/^FAT partition (\d+) has invalid root directory geometry\.$/, n => `FAT 分区 ${n} 的根目录参数无效，已跳过目录读取。`],
+    [/^FAT partition (\d+) root directory starts outside its partition\.$/, n => `FAT 分区 ${n} 的根目录起点超出分区范围，已跳过目录读取。`],
+    [/^FAT partition (\d+) root directory is truncated at the partition boundary\.$/, n => `FAT 分区 ${n} 的根目录在分区边界处被截断，仅显示范围内的条目。`],
+    [/^FAT partition (\d+) root directory has a cyclic FAT32 cluster chain\.$/, n => `FAT 分区 ${n} 的根目录簇链形成循环，已停止读取。`],
+    [/^FAT partition (\d+) root directory FAT32 cluster chain points to a bad cluster\.$/, n => `FAT 分区 ${n} 的根目录簇链指向坏簇，已停止读取。`],
+    [/^FAT partition (\d+) root directory FAT32 cluster chain points outside the data cluster range\.$/, n => `FAT 分区 ${n} 的根目录簇链指向无效数据簇，已停止读取。`],
+    [/^FAT partition (\d+) root directory reached the FAT32 read limit\.$/, n => `FAT 分区 ${n} 的根目录已达到读取上限。`],
+    [/^FAT partition (\d+) root directory reached the (\d+)-entry preview limit\.$/, (n, limit) => `FAT 分区 ${n} 的根目录已达到 ${limit} 条预览上限。`],
+    [/^The root listings contain (\d+) records? marked as deleted\.$/, n => `在根目录中读到 ${n} 条标记为已删除的文件或目录记录。`],
+    [/^FAT root directory listings are partial for partitions (.+)\.$/, ids => `以下分区的 FAT 根目录读取不完整：${ids}。`],
+    [/^Minidump header is incomplete\. Expected at least 32 bytes\.$/, () => "Minidump 文件头不完整，至少需要 32 字节。"],
+    [/^The Minidump stream directory is truncated or outside the file\.$/, () => "Minidump 数据流目录已截断或超出文件范围。"],
+    [/^The Minidump stream directory reached the (\d+)-stream preview limit\.$/, n => `Minidump 数据流目录已达到 ${n} 条预览上限。`],
+    [/^The Minidump module list header is outside its stream or file bounds\.$/, () => "Minidump 模块列表头超出数据流或文件范围。"],
+    [/^The Minidump module list is truncated within its declared range\.$/, () => "Minidump 模块列表在声明范围内被截断，已保留可读记录。"],
+    [/^The Minidump module list reached the (\d+)-record preview limit\.$/, n => `Minidump 模块列表已达到 ${n} 条预览上限。`],
+    [/^Minidump module names unavailable for (\d+) records? within the file or preview limits\.$/, n => `当前文件范围或预览上限内无法读取 ${n} 条模块名称。`],
+    [/^Minidump (system information|exception|Memory64) stream is truncated or outside its declared bounds\.$/, stream => `Minidump ${stream === "system information" ? "系统信息" : stream === "exception" ? "异常" : "Memory64"}数据流已截断或超出声明范围。`],
+    [/^PE candidate scan stopped after (.+) of (.+)\.$/, (scanned, total) => `PE 候选已扫描 ${scanned}，转储文件总计 ${total}。`],
+    [/^PE header candidates located in the dump \((\d+)\)(?: across (.+))?\.$/, (count, machines) => `在转储中发现 ${count} 个 PE 文件头候选${machines ? `（${machines}）` : ""}。`],
+    [/^(\d+) LNK path fields have invalid offsets or lack an in-bounds terminator\.$/, n => `${n} 个 LNK 路径字段的偏移无效，或在字段范围内找不到结束符。`],
+    [/^The network path section exceeds its declared LinkInfo bounds\.$/, () => "LNK 网络路径区段超出 LinkInfo 声明的边界。"],
+    [/^The LinkInfo section is missing or outside the file bounds\.$/, () => "缺少 LinkInfo 区段，或该区段超出文件边界。"],
+    [/^The LinkInfo header size is outside its declared section\.$/, () => "LinkInfo 头部大小超出声明的区段。"],
+    [/^The Shell Link header is shorter than 76 bytes\.$/, () => "Shell Link 文件头不足 76 字节。"],
+    [/^The LinkTargetIDList exceeds the available file bytes\.$/, () => "LinkTargetIDList 超出可读取的文件范围。"],
+    [/^The LNK (.+) string extends beyond the available file bytes\.$/, field => `LNK 字段 ${field} 超出可读取的文件范围。`],
+    [/^The MAM expansion size is invalid or exceeds the 32 MiB limit\.$/, () => "MAM 声明的解压大小无效或超过 32 MiB 上限。"],
+    [/^The MAM checksum field is truncated\.$/, () => "MAM 校验字段已截断。"],
+    [/^The MAM CRC-32 does not match the stored checksum\.$/, () => "MAM 的 CRC-32 与存储值不符。"],
+    [/^The expanded MAM data lacks the SCCA signature\.$/, () => "解压后的 MAM 数据缺少 Prefetch 的 SCCA 签名。"],
+    [/^(?:Truncated XPRESS Huffman (?:stream|table)|Incomplete XPRESS Huffman table)\.$/, () => "XPRESS Huffman 压缩数据或编码表不完整。"],
+    [/^Read (\d+) of (\d+) Prefetch file metrics within the file and preview bounds\.$/, (read, total) => `声明有 ${total} 条 Prefetch 文件记录，在文件和预览范围内读到 ${read} 条。`],
+    [/^Run history is unavailable for Prefetch version (\d+) with metrics offset (.+)\.$/, (version, offset) => `当前无法读取 Prefetch v${version} 的执行历史，文件度量数组偏移为 ${offset}。`],
+    [/^Some run-history fields extend beyond the available Prefetch file information\.$/, () => "部分执行历史字段超出可用的 Prefetch 文件信息范围。"],
+    [/^Header declares (.+), file has (.+)\.$/, (expected, actual) => `文件头声明 ${expected}，实际文件大小为 ${actual}。`],
+    [/^(\d+) MFT records contain truncated or invalid attributes\.$/, n => `${n} 条 MFT 记录的属性无效或已截断。`],
+    [/^(\d+) MFT slots had an invalid record header or update sequence\.$/, n => `${n} 个 MFT 槽位的记录头或更新序列异常。`],
+    [/^(\d+) trailing bytes are shorter than one MFT record\.$/, n => `尾部剩余 ${n} 字节，长度不足一条 MFT 记录。`],
+    [/^The MFT scan stopped after (\d+) of (\d+) complete slots\.$/, (read, total) => `共有 ${total} 个完整的 MFT 槽位，已检查 ${read} 个。`],
+    [/^(\d+) bytes could not be assigned to a complete USN record\.$/, n => `有 ${n} 字节无法归入完整的 USN 记录。`],
+    [/^(\d+) USN v4 range records were skipped\.$/, n => `已跳过 ${n} 条 USN v4 范围记录。`],
+    [/^The USN scan stopped after (\d+) records\.$/, n => `USN 扫描已达到 ${n} 条记录的上限。`],
+    [/^(\d+) timestamp entries were omitted from the preview timeline\.$/, n => `有 ${n} 条时间记录超出预览时间线的上限。`],
+    [/^Text analysis stops at the first 2 MiB\.$/, () => "文本分析覆盖文件开头的 2 MiB。"],
+    [/^The source was read in part\. Parser findings describe unavailable fields or records\.$/, () => "源文件读取不完整，分析提示中列出了不可读取的字段或记录。"],
+    [/^The case timeline includes (\d+) of the (\d+) events available in the artifact view\.$/, (read, total) => `工件视图中有 ${total} 条事件，案件时间线收录了 ${read} 条。`],
+    [/^The case report includes (\d+) of the (\d+) records available in the artifact view\.$/, (read, total) => `工件视图中有 ${total} 条记录，案件报告收录了 ${read} 条。`],
+    [/^The first (\d+) matches were retained\. More matches remain\.$/, limit => `已保留最靠前的 ${limit} 条匹配。后续还有结果。`],
+    [/^Retained (\d+) matches across (\d+) types\. The fully reported match starts cover the first (\d+) of (\d+) bytes\.$/, (matches, types, covered, size) => `保留 ${types} 类共 ${matches} 条匹配，完整返回匹配的起点覆盖前 ${covered} 字节，文件共 ${size} 字节。`],
+    [/^(\d+) matches have two possible UTF-16 alignments\.$/, count => `有 ${count} 条匹配存在两种可能的 UTF-16 对齐。`],
+    [/^The report includes (\d+) of (\d+) matches and (\d+) of (\d+) network matches\.$/, (reported, total, network, networkTotal) => `报告收入 ${total} 条匹配中的 ${reported} 条，以及 ${networkTotal} 条网络匹配中的 ${network} 条。`],
+    [/^Extended partition (\d+) reached the (\d+)-link EBR limit\.$/, (n,limit) => `扩展分区 ${n} 已达到 ${limit} 个 EBR 链接的检查上限，结果可能不完整。`],
     [/^Object list reached the configured limit \((\d+)\)\.$/, n => `对象列表已达到 ${n} 项上限，结果可能不完整。`],
     [/^Automatic recursive expansion reached its (\d+)-byte container-read budget; remaining objects can still be carved and sent to analyzers individually\.$/, n => `自动递归已达到 ${n} 字节读取上限；其余对象仍可单独提取并交给其他工具。`],
     [/^Per-object SHA-256 hashing stopped at the configured budget \((\d+) object\(s\), (\d+) bytes\); source SHA-256 remains complete\.$/, (n,b) => `逐对象 SHA-256 已达到计算上限（${n} 个对象、${b} 字节）；源文件 SHA-256 仍然完整。`],
@@ -264,9 +363,10 @@ export function sortFindings<T extends PresentedFinding>(findings: T[]) {
 /** Only status/check rows receive value translations and severity. User data columns do not. */
 export function statusPresentation(label: string, value: string, english = getUiLang() === "en") {
   if (/^(?:CRC errors|CRC 错误数)$/i.test(label) && /^\d+$/.test(value)) return { value, level: Number(value) > 0 ? "danger" as const : undefined };
-  const controlled = /^(?:CRC|checksum|header checksum|signature status|validation|display|state|status|decode|pixel decode|IEND|repair status|校验和|文件头校验和|签名状态|校验|显示状态|状态|像素解码|修复状态)$/i.test(label.trim());
+  if (label === "GPT source") return { value: english ? value : value === "Primary" ? "主表" : value === "Backup" ? "备份表" : value, level: value === "Backup" ? "warn" as const : undefined };
+  const controlled = /^(?:CRC|checksum|header checksum|signature status|validation|display|state|status|decode|pixel decode|IEND|repair status|GPT header CRC32|GPT partition array CRC32|Backup GPT|Primary GPT|校验和|文件头校验和|签名状态|校验|显示状态|状态|像素解码|修复状态)$/i.test(label.trim());
   if (!controlled) return { value, level: undefined };
-  const vocabulary: Record<string, string> = { "OK": "通过", "Passed": "通过", "Present": "存在", "Missing": "缺失", "Not decoded": "无法解码", "decoded": "解码通过", "failed": "失败", "valid": "有效", "invalid": "无效", "unsupported": "暂不支持", "not checked": "尚未检查", "unknown": "未知", "yes": "是", "no": "否" };
+  const vocabulary: Record<string, string> = { "OK": "通过", "Passed": "通过", "Present": "存在", "Missing": "缺失", "Not decoded": "无法解码", "decoded": "解码通过", "failed": "失败", "valid": "有效", "Valid": "有效", "invalid": "无效", "Invalid": "无效", "unsupported": "暂不支持", "not checked": "尚未检查", "unknown": "未知", "yes": "是", "no": "否" };
   const localized = english ? value : vocabulary[value] ?? (/^\d+ mismatch$/.test(value) ? `${value.split(" ")[0]} 个块校验失败` : localizeAnalysisText(value, false));
   const level: NoticeLevel | undefined = /^(?:not checked|尚未检查|未验证)$/i.test(value) ? "pending" : /(?:mismatch|invalid|failed|missing|not decoded|cannot|校验失败|无法解码|缺失|不匹配|不一致)/i.test(value) ? "danger" : /(?:unsupported|unknown|not checked|未验证|尚未|暂不支持|未知)/i.test(value) ? "warn" : /^(?:OK|Passed|valid|校验通过|通过|有效)$/i.test(value) ? "success" : undefined;
   return { value: localized, level };

@@ -23,26 +23,21 @@ import assert from "node:assert/strict";
 import { readFile, mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { launchSmokeBrowser, prepareSmokePage, serveSmokeDist } from "./browser-smoke.mjs";
+import { readPinnedLookupData } from "./prepare-lookup-data.mjs";
+import sources from "../src/features/lookup/dataSources.json" with { type: "json" };
 
-// Deterministic packs exercise the real persistence path and the real Worker.
-// Set SMOKE_PACK_DIR to use locally fetched copies of the pinned upstream packs.
-const record = Buffer.from("Fixture province|Fixture city|100000|010\0");
-const indexStart = 8 + record.length;
-const phone = Buffer.alloc(indexStart + 9);
-phone.writeUInt32LE(indexStart, 4); record.copy(phone, 8);
-phone.writeUInt32LE(1380013, indexStart); phone.writeUInt32LE(8, indexStart + 4); phone[indexStart + 8] = 1;
-const region = Buffer.from("United States|California|Fixture city|Fixture ISP|US");
-const ipIndex = 256 + 65536 * 8;
-const ip = Buffer.alloc(ipIndex + 14 + region.length);
-const vector = 256 + (8 * 256 + 8) * 8;
-ip.writeUInt32LE(ipIndex, vector); ip.writeUInt32LE(ipIndex, vector + 4);
-ip.set([8,8,8,8,8,8,8,8], ipIndex);
-ip.writeUInt16LE(region.length, ipIndex + 8); ip.writeUInt32LE(ipIndex + 14, ipIndex + 10); region.copy(ip, ipIndex + 14);
-const id = Buffer.from(JSON.stringify({ areas: { "110105": [{ name: "Fixture district", path: "Fixture city/Fixture district", status: "active", start_year: "1980" }] } }));
-const packs = { phone, ip, id };
-if (process.env.SMOKE_PACK_DIR) for (const name of Object.keys(packs)) packs[name] = await readFile(resolve(process.env.SMOKE_PACK_DIR, name));
+const urls = new Map(Object.entries(sources).map(([id, pack]) => [pack.upstream, id]));
+const packCount = urls.size;
+const packs = Object.fromEntries(await Promise.all(Object.keys(sources).map(async (id) => [id,
+  process.env.SMOKE_PACK_DIR ? await readFile(resolve(process.env.SMOKE_PACK_DIR, id)) : await readPinnedLookupData(id)
+])));
 const browser = await launchSmokeBrowser();
 const server = await serveSmokeDist(resolve("dist"));
+const packageVersion = JSON.parse(await readFile(resolve("package.json"), "utf8")).version;
+const cyberChef = JSON.parse(await readFile(new URL("../src/config/cyberchef.json", import.meta.url), "utf8"));
+const configSource = await readFile(resolve("src/config/app.ts"), "utf8");
+const legalVersion = /export const legalVersion = "([^"]+)"/.exec(configSource)?.[1];
+assert(legalVersion, "resolve the current terms version");
 const page = await prepareSmokePage(browser);
 let checks = 0;
 const check = (value, message) => { assert.ok(value, message); checks++; console.log("✓ " + message); };
@@ -50,11 +45,17 @@ let packRequests = 0;
 let failNextPack = true;
 await page.setRequestInterception(true);
 page.on("request", (request) => {
-  if (!request.url().includes("cdn.jsdelivr.net/gh/")) return void request.continue();
+  const name = urls.get(request.url());
+  if (!name) return void request.continue();
   packRequests++;
-  const name = request.url().endsWith(".xdb") ? "ip" : request.url().endsWith(".dat") ? "phone" : "id";
   const failed = failNextPack; failNextPack = false;
-  const respond = () => request.respond({ status: failed ? 503 : 200, headers: { "Access-Control-Allow-Origin": "*", "Content-Length": String(failed ? 5 : packs[name].length) }, body: failed ? "error" : packs[name] });
+  const bytes = failed ? Buffer.from(packs[name]) : packs[name];
+  if (failed) {
+    const division = bytes.indexOf("110105");
+    assert(division >= 0, "the pinned division fixture must contain a numeric division code");
+    bytes[division] ^= 1;
+  }
+  const respond = () => request.respond({ status: 200, headers: { "Access-Control-Allow-Origin": "*", "Content-Length": String(bytes.length) }, body: bytes });
   if (name === "ip") setTimeout(() => { void respond(); }, 1500);
   else void respond();
 });
@@ -81,28 +82,67 @@ const clickSettings = async (label = "Settings") => {
 };
 try {
   await page.setViewport({ width: 1440, height: 1000 });
+  await page.goto(server.base, { waitUntil: "networkidle0" });
+  check(await page.$eval('.home-meta-bar strong', (el, version) => el.textContent.trim() === `v${version}`, packageVersion), "Home shows the current release version");
   await page.goto(server.base + "/tools/cyberchef/", { waitUntil: "networkidle0" });
   await page.waitForSelector('.cyberchef-stage iframe.is-loaded', { timeout: 30000 });
   const frame = await (await page.$('.cyberchef-stage iframe')).contentFrame();
   check(await frame.title() === "CyberChef", "deep link embeds CyberChef rather than the app shell");
   const chefUrl = frame.url();
-  check(new URL(chefUrl).pathname === "/cyberchef/CyberChef_v11.5.0.html", "embedded document resolves from the application root");
+  check(new URL(chefUrl).pathname === `/${cyberChef.entry}`, "embedded document resolves from the application root");
+  await page.locator('.chef-recipe-picker .ant-select-selector').click();
+  await page.locator('.ant-select-item-option[title="Base64 decode"]').click();
+  check(await page.$eval('.chef-recipe-picker .ant-select-selection-item', (label) => label.textContent === 'Base64 decode'), "the starter recipe picker shows the selected recipe");
   await frame.goto(chefUrl + "#recipe=To_Base64('A-Za-z0-9%2B/%3D')&input=Rm9yZW5zaWNzKys", { waitUntil: "networkidle0" });
   await frame.waitForFunction(() => document.querySelector("#output-text")?.textContent.includes("Rm9yZW5zaWNzKys="), { timeout: 30000 });
   check(true, "CyberChef recipe executes through the bundled engine");
+  for (const [width, height] of [[1440, 900], [390, 844]]) {
+    await page.setViewport({ width, height });
+    check(await page.$eval('.cyberchef-panel', (panel) => {
+      const toolbar = panel.querySelector('.chef-toolbar');
+      const iframe = panel.querySelector('iframe');
+      return iframe.getBoundingClientRect().height > innerHeight * 0.6
+        && panel.getBoundingClientRect().bottom <= innerHeight
+        && toolbar.scrollWidth <= toolbar.clientWidth + 1;
+    }), `CyberChef fills the available space at ${width}px without clipping its toolbar`);
+  }
+  await page.$eval('.cyberchef-panel', (panel) => {
+    Object.defineProperty(panel, 'requestFullscreen', {
+      configurable: true,
+      value: () => Promise.reject(new Error('Fullscreen denied by test host')),
+    });
+  });
+  await clickText('.chef-window-actions button', 'Full screen');
+  await page.waitForSelector('.cyberchef-panel.is-expanded');
+  check(await page.$eval('.cyberchef-panel', (panel) => panel.getBoundingClientRect().width >= innerWidth - 1),
+    "CyberChef expands within the page when the host denies fullscreen");
+  await clickText('.chef-window-actions button', 'Exit expanded view');
+  await page.waitForSelector('.cyberchef-panel.is-expanded', { hidden: true });
+  check(await frame.$eval("#output-text", (output) => output.textContent.includes("Rm9yZW5zaWNzKys=")),
+    "Exiting the expanded view preserves the current recipe output");
+  await page.setViewport({ width: 1440, height: 1000 });
   const standaloneChef = await browser.newPage();
   await standaloneChef.goto(chefUrl, { waitUntil: "networkidle0" });
   check(await standaloneChef.title() === "CyberChef", "CyberChef also opens independently");
   await standaloneChef.close();
   await page.goto(server.base + "/tools/lookup/", { waitUntil: "networkidle0" });
   await page.evaluate(async () => { await navigator.serviceWorker.ready; });
+  await page.evaluate(async ({ upstream, bytes }) => {
+    const cache = await caches.open("forensicspp-lookup-data-v1");
+    await cache.put(upstream, new Response(new Uint8Array(bytes)));
+  }, sources.id);
   await clickSettings();
+  await page.waitForSelector('.settings-modal', { visible: true });
+  check(await page.$eval('.settings-modal', (el) => el.classList.contains('settings-page-appearance')), "settings opens on actual preferences");
+  const dialogHeight = () => page.$eval('.settings-modal .ant-modal-content', (el) => el.offsetHeight);
+  const desktopHeight = await dialogHeight();
   await clickText('.settings-sidebar .ant-menu-item', 'Local Data');
   await page.waitForSelector('[data-pack="id"] button[aria-label]');
+  check(!(await page.$('[data-pack="id"] .settings-pack-cached')), "an old damaged cache entry is shown as needing a download");
   await page.locator('[data-pack="id"] button[aria-label]').click();
   await page.waitForSelector('[data-pack="id"] [role="alert"]');
-  check(!(await page.$('[data-pack="id"] .settings-pack-cached')), "failed downloads stay unlocalized with a retry action");
-  for (const name of ["id", "phone", "ip"]) {
+  check(!(await page.$('[data-pack="id"] .settings-pack-cached')), "a same-length damaged download stays unlocalized with a retry action");
+  for (const name of ["id", "phone", "ip", "ip6"]) {
     await page.locator(`[data-pack="${name}"] button[aria-label]`).click();
     if (name === "ip") {
       await page.waitForSelector('[data-pack="ip"] [role="status"]');
@@ -112,7 +152,7 @@ try {
     }
     await page.waitForSelector(`[data-pack="${name}"] .settings-pack-cached`, { timeout: 30000 });
   }
-  check(packRequests === 4, "localization downloads each pack once, plus the explicit retry");
+  check(packRequests === packCount + 1, "localization downloads each pack once, plus the explicit retry");
   check(true, "downloads continue when settings closes and progress survives reopening");
   await capture("storage.png");
   await clickText('.settings-sidebar .ant-menu-item', 'Appearance');
@@ -120,12 +160,27 @@ try {
   await clickText('.settings-main .ant-segmented-item', 'Dark');
   await capture("appearance-dark.png");
   await clickText('.settings-main .ant-segmented-item', 'Light');
+  await clickText('.settings-sidebar .ant-menu-item', 'About');
+  check(await page.$eval('.settings-release-badge', (el, version) => el.textContent.trim() === `v${version}`, packageVersion), "About shows the current release version");
+  await capture("about.png");
+  await clickText('.settings-sidebar .ant-menu-item', 'Open Source');
+  check(await page.$$eval('.settings-dependency-group', (items) => items.length === 3), "open-source projects have readable categories");
+  for (const name of ['Appearance', 'Local Data', 'About', 'Open Source']) {
+    await clickText('.settings-sidebar .ant-menu-item', name);
+    assert.equal(await dialogHeight(), desktopHeight, `desktop Settings height changed on ${name}`);
+  }
+  check(true, "the desktop Settings dialog keeps its height on every tab");
+  await capture("opensource.png");
   await page.setViewport({ width: 390, height: 844 });
+  const mobileHeight = await dialogHeight();
   check(await page.$$eval(".settings-sidebar .ant-menu-item", (items) => new Set(items.map(el => Math.round(el.getBoundingClientRect().top))).size === 1), "mobile navigation stays in one row");
   for (const name of ['Appearance', 'Local Data', 'About', 'Open Source']) {
     await clickText('.settings-sidebar .ant-menu-item', name);
+    assert.equal(await dialogHeight(), mobileHeight, `mobile Settings height changed on ${name}`);
     check(await page.$eval('.settings-main', (el) => el.scrollWidth <= el.clientWidth + 1), `mobile ${name} has no horizontal overflow`);
+    await capture(`${name.toLowerCase().replaceAll(' ', '-')}-mobile.png`);
   }
+  check(await page.$eval('.settings-main', (el) => el.scrollHeight > el.clientHeight), "long Settings pages scroll inside the mobile dialog");
   await clickText('.settings-sidebar .ant-menu-item', 'Local Data');
   await capture("storage-mobile.png");
   await page.setViewport({ width: 1440, height: 1000 });
@@ -142,23 +197,46 @@ try {
   await query('13800138000');
   await page.setOfflineMode(true);
   await page.reload({ waitUntil: 'networkidle0' });
-  for (const value of ['13800138000', '11010519491231002X', '8.8.8.8']) {
+  for (const value of ['13800138000', '11010519491231002X', '8.8.8.8', '2001:4860:4860::8888']) {
     const output = await query(value);
-    check(!output.includes('No match') && !output.includes('Prefix not found'), `fresh offline Worker queries localized ${value}`);
+    check(await page.$eval('.lookup-status', el => el.textContent.trim() === 'Pass'), `fresh offline Worker queries localized ${value}: ${output}`);
   }
-  check(packRequests === 4, "reload and subsequent lookups issue no new pack download requests");
+  check(packRequests === packCount + 1, "reload and subsequent lookups issue no new pack download requests");
   await page.setOfflineMode(false);
   await clickSettings();
   await clickText('.settings-sidebar .ant-menu-item', 'Local Data');
-  await page.waitForFunction(() => document.querySelectorAll('.settings-pack-cached').length === 3);
-  check(true, "all three localized statuses survive reload");
+  await page.waitForFunction((count) => document.querySelectorAll('.settings-pack-cached').length === count, {}, packCount);
+  check(true, "all four verified cache statuses survive reload");
   const legal = await (await fetch(server.base + '/legal.html')).text();
-  check(legal.includes('2026-10-13-v4') && legal.includes('本地化') && legal.includes('CyberChef'), 'updated terms describe the shipped behavior');
+  check(legal.includes(legalVersion) && legal.includes('本地化') && legal.includes('CyberChef') && legal.includes('一键解码'), 'updated terms match the consent revision and describe the shipped behavior');
+  await clickText('.settings-action-line .ant-segmented-item', 'JSON');
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem('forensicspp:app.defaultExportFormat') || 'null') === 'json');
+  check(true, 'default export format updates immediately');
+  await page.locator('.settings-action-line .ant-switch').click();
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem('forensicspp:app.autoSaveEvidence') || 'null') === true);
+  check(true, 'automatic evidence saving updates immediately');
+  const defaultFormatOption = await page.$('.settings-action-line .ant-segmented-item');
+  assert.ok(defaultFormatOption);
+  await defaultFormatOption.click();
+  await page.locator('.settings-action-line .ant-switch').click();
+  await page.locator('.settings-danger-line .ant-btn').click();
+  check(Boolean(await page.$('.settings-clear-confirm[role="alert"]')), 'clear action names the data that would be removed');
+  await page.waitForSelector('.settings-clear-confirm', { hidden: true, timeout: 6000 });
+  check(true, 'clear confirmation expires without deleting data');
+  await clickText('.settings-sidebar .ant-menu-item', 'Appearance');
+  await clickText('.settings-main .ant-segmented-item', 'Dark');
+  const colorOptions = await page.$$('.settings-color-swatch');
+  assert.ok(colorOptions.length > 1);
+  await colorOptions[1].click();
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem('forensicspp:app.themeColor') || 'null') === '#245F73');
+  await clickText('.settings-main button', 'Reset');
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem('forensicspp:app.themeColor') || 'null') === '#4457A6' && JSON.parse(localStorage.getItem('forensicspp:app.themeMode') || 'null') === 'light');
+  check(true, 'Reset restores both theme mode and accent color');
   await closeSettings();
   await clickText('.language-switch button', '中文');
   await clickSettings("设置");
   await clickText('.settings-sidebar .ant-menu-item', '本地数据');
-  await page.waitForFunction(() => document.querySelectorAll('.settings-pack-cached').length === 3);
+  await page.waitForFunction((count) => document.querySelectorAll('.settings-pack-cached').length === count, {}, packCount);
   await capture('storage-localized-zh.png');
   await page.evaluate(async () => { const cache = await caches.open('forensicspp-lookup-data-v1'); for (const request of await cache.keys()) if (request.url.endsWith('/areas.json')) await cache.delete(request); });
   await clickText('.settings-main button', '检查状态');

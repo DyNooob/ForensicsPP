@@ -31,15 +31,22 @@ function safeDownloadFilename(filename: string) {
   return normalized || "download";
 }
 
+export function downloadJsonFile(filename: string, data: unknown) {
+  downloadTextFile(filename, JSON.stringify(data, null, 2), "application/json;charset=utf-8");
+}
+
 export function downloadBlob(filename: string, blob: Blob) {
-  const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
-  anchor.href = url;
   anchor.download = safeDownloadFilename(filename);
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const url = URL.createObjectURL(blob);
+  try {
+    anchor.href = url;
+    document.body.append(anchor);
+    anchor.click();
+  } finally {
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
 }
 
 export function formatBytes(bytes: number) {

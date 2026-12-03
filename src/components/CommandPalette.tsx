@@ -44,31 +44,39 @@ export function CommandPalette({
 }) {
   const inputRef = React.useRef<HTMLInputElement | null>(null);
   const resultRef = React.useRef<HTMLDivElement | null>(null);
+  const listId = React.useId();
   const [selectedIndex, setSelectedIndex] = React.useState(0);
   const selectedCommand = commands[Math.min(selectedIndex, Math.max(commands.length - 1, 0))];
-  const grouped = commands.reduce<Array<{ group: string; items: AppCommand[] }>>((groups, command) => {
-    const current = groups.find((group) => group.group === command.group);
-    if (current) current.items.push(command);
-    else groups.push({ group: command.group, items: [command] });
-    return groups;
+
+  React.useLayoutEffect(() => {
+    inputRef.current?.focus({ preventScroll: true });
   }, []);
 
-  React.useEffect(() => {
-    inputRef.current?.focus();
-  }, []);
-  React.useEffect(() => {
-    setSelectedIndex(0);
-  }, [query]);
-  React.useEffect(() => {
-    if (!commands.length) {
-      setSelectedIndex(0);
-      return;
-    }
-    setSelectedIndex((value) => Math.min(value, commands.length - 1));
-  }, [commands.length]);
-  React.useEffect(() => {
-    resultRef.current?.querySelector<HTMLElement>(".command-item.active")?.scrollIntoView({ block: "nearest" });
-  }, [selectedIndex]);
+  React.useLayoutEffect(() => {
+    const results = resultRef.current;
+    if (!results) return;
+    if (selectedIndex === 0) results.scrollTop = 0;
+    else results.querySelector(".command-item.active")?.scrollIntoView({ block: "nearest" });
+  }, [query, selectedCommand?.id, selectedIndex]);
+
+  const renderOption = (command: AppCommand) => (
+    <button
+      className={command.id === selectedCommand?.id ? "command-item active" : "command-item"}
+      id={`${listId}-${command.id}`}
+      key={command.id}
+      type="button"
+      role="option"
+      tabIndex={-1}
+      aria-selected={command.id === selectedCommand?.id}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={() => onRun(command)}
+    >
+      <span className="command-item-main">
+        <strong>{command.label}</strong>
+        <span>{command.hint}</span>
+      </span>
+    </button>
+  );
 
   return (
     <div
@@ -79,7 +87,25 @@ export function CommandPalette({
         onClose();
       }}
     >
-      <div className="modal-panel command-panel" role="dialog" aria-modal="true" aria-labelledby="command-title" onClick={(event) => event.stopPropagation()}>
+      <div
+        className="modal-panel command-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="command-title"
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+          if (event.key === "Escape") {
+            event.preventDefault();
+            onClose();
+          }
+          if (event.key === "Tab") {
+            const close = event.currentTarget.querySelector<HTMLButtonElement>(".modal-close-button");
+            const next = event.target === close ? inputRef.current : close;
+            event.preventDefault();
+            next?.focus();
+          }
+        }}
+      >
         <div className="command-title-row">
           <h2 id="command-title">{t.commandPalette}</h2>
           <AButton className="modal-close-button" variant="text" icon={<CloseOutlined aria-hidden="true" />} aria-label={t.close} title={t.close} onClick={onClose} />
@@ -88,18 +114,27 @@ export function CommandPalette({
           ref={inputRef}
           className="command-search"
           value={query}
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={commands.length > 0}
+          aria-controls={listId}
+          aria-activedescendant={selectedCommand ? `${listId}-${selectedCommand.id}` : undefined}
           aria-label={t.commandPlaceholder}
           placeholder={t.commandPlaceholder}
-          onChange={(event) => onQueryChange(event.target.value)}
+          onChange={(event) => {
+            setSelectedIndex(0);
+            onQueryChange(event.target.value);
+          }}
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
             if (event.key === "ArrowDown") {
               event.preventDefault();
-              setSelectedIndex((value) => commands.length ? (value + 1) % commands.length : 0);
+              setSelectedIndex((value) => commands.length ? (Math.min(value, commands.length - 1) + 1) % commands.length : 0);
               return;
             }
             if (event.key === "ArrowUp") {
               event.preventDefault();
-              setSelectedIndex((value) => commands.length ? (value - 1 + commands.length) % commands.length : 0);
+              setSelectedIndex((value) => commands.length ? (Math.min(value, commands.length - 1) - 1 + commands.length) % commands.length : 0);
               return;
             }
             if (event.key === "Enter" && selectedCommand) {
@@ -107,37 +142,17 @@ export function CommandPalette({
               onRun(selectedCommand);
               return;
             }
-            if (event.key === "Escape") {
-              event.preventDefault();
-              onClose();
-            }
           }}
         />
-        <div className="command-results" ref={resultRef}>
-          {grouped.map((group) => (
-            <section key={group.group}>
-              <h3>{group.group}</h3>
-              {group.items.map((command) => (
-                <button
-                  className={command.id === selectedCommand?.id ? "command-item active" : "command-item"}
-                  key={command.id}
-                  type="button"
-                  onMouseEnter={() => {
-                    const index = commands.findIndex((item) => item.id === command.id);
-                    if (index >= 0) setSelectedIndex(index);
-                  }}
-                  onClick={() => onRun(command)}
-                >
-                  <div className="command-item-main">
-                    <strong>{command.label}</strong>
-                    <span>{command.hint}</span>
-                  </div>
-                </button>
-              ))}
+        <div className="command-results" id={listId} role="listbox" aria-label={t.commandPlaceholder} ref={resultRef} hidden={!commands.length}>
+          {query.trim() ? commands.map(renderOption) : [t.commandGroupTools, t.commandGroupActions].map((group) => (
+            <section key={group} role="group" aria-label={group}>
+              <h3 aria-hidden="true">{group}</h3>
+              {commands.filter((command) => command.group === group).map(renderOption)}
             </section>
           ))}
-          {!commands.length && <div className="command-empty">{t.commandNoResults}</div>}
         </div>
+        {!commands.length && <div className="command-empty" role="status">{t.commandNoResults}</div>}
       </div>
     </div>
   );

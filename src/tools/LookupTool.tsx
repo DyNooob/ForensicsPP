@@ -20,15 +20,18 @@
  */
 
 import React from "react";
+import { Dropdown } from "antd";
+import { DownOutlined } from "@ant-design/icons";
 import { AutoTextarea } from "../components/AutoTextarea";
 import { useHomeToolDraft } from "../app/useHomeToolDraft";
 import { AButton, ALinearProgress, ASelect, ASegmentedButton, ASegmentedGroup, ToolPanelHeader } from "../components/ui";
 import { copyText } from "../utils/clipboard";
-import { downloadTextFile, formatBytes } from "../utils/files";
+import { downloadBlob, downloadTextFile, formatBytes } from "../utils/files";
 import { clearAnalysisResult, publishAnalysisResult } from "../features/analysis/resultStore";
 import { buildLookupEnvelope } from "../features/lookup/envelope";
-import { lookupDataPackMessage } from "../features/lookup/dataPacks";
-import { splitLookupInput } from "../features/lookup/rules";
+import { lookupFieldLabel, lookupFieldValue, lookupResultsToCsv, lookupResultsToXlsx } from "../features/lookup/export";
+import { loadOfflineLookupPayload, lookupDataPackMessage, type LookupDataPackId } from "../features/lookup/dataPacks";
+import { lookupResultStatus, normalizeLookupValue, splitLookupInput } from "../features/lookup/rules";
 import type { LookupKind, LookupResult, ResolvedLookupKind } from "../features/lookup/rules";
 import type { Translation } from "../i18n";
 import type { Lang } from "../models";
@@ -38,47 +41,14 @@ const PAGE_SIZE = 100;
 
 type PackState = { state: "idle" | "loading" | "ready" | "error"; detail: string };
 type WorkerMessage =
-  | { type: "progress"; requestId: number; pack: ResolvedLookupKind; state: PackState["state"]; detail?: string }
+  | { type: "progress"; requestId: number; pack: LookupDataPackId; state: PackState["state"]; detail?: string }
+  | { type: "offline-pack"; requestId: number; pack: LookupDataPackId; port: MessagePort }
   | { type: "batch-progress"; requestId: number; completed: number; total: number }
   | { type: "result"; requestId: number; results: LookupResult[] }
   | { type: "error"; requestId: number; error: string };
 
-function csvCell(value: unknown) {
-  const text = String(value ?? "");
-  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
-}
-
-function resultsToCsv(results: LookupResult[]) {
-  const fieldNames = Array.from(new Set(results.flatMap((result) => Object.keys(result.fields))));
-  const header = ["input", "normalized", "kind", "valid", "matched", "summary", ...fieldNames, "notes", "source", "dataVersion"];
-  return [
-    header.join(","),
-    ...results.map((result) => [
-      result.input,
-      result.normalized,
-      result.kind,
-      result.valid,
-      result.matched,
-      result.summary,
-      ...fieldNames.map((name) => result.fields[name] ?? ""),
-      result.notes.join(" | "),
-      result.source,
-      result.dataVersion
-    ].map(csvCell).join(","))
-  ].join("\n");
-}
-
 function displayFields(result: LookupResult, lang: Lang) {
-  const names: Record<string, [string, string]> = {
-    country: ["国家/地区", "Country"], province: ["省份", "Province"], city: ["城市", "City"], isp: ["运营商", "ISP"],
-    carrier: ["运营商", "Carrier"], zipCode: ["邮编", "Postal code"], areaCode: ["区号", "Area code"],
-    birthDate: ["出生日期", "Birth date"], gender: ["性别", "Gender"], region: ["行政区划", "Division"],
-    regionCode: ["区划代码", "Division code"], regionStatus: ["区划状态", "Division status"], newRegionCode: ["现行代码", "Current code"],
-    bank: ["发卡行", "Issuer"], bankCode: ["银行代码", "Bank code"], cardType: ["卡种", "Card type"], bin: ["BIN", "BIN"],
-    network: ["卡组织", "Network"], luhn: ["Luhn", "Luhn"], length: ["长度", "Length"], expectedLength: ["预期长度", "Expected length"],
-    checkCode: ["校验位", "Check digit"], expectedCheckCode: ["预期校验位", "Expected digit"], reason: ["原因", "Reason"], scope: ["地址范围", "Address scope"]
-  };
-  return Object.entries(result.fields).filter(([, value]) => value).map(([key, value]) => [names[key]?.[lang === "zh" ? 0 : 1] ?? key, value] as const);
+  return Object.entries(result.fields).filter(([, value]) => value).map(([key, value]) => [lookupFieldLabel(key, lang), lookupFieldValue(key, value, lang)] as const);
 }
 
 export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang; active?: boolean }) {
@@ -86,14 +56,17 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
   const labels = React.useMemo(() => zh ? {
     title: "归属地与规则核验",
     subtitle: "每行一条，最多 5,000 条。IP、手机号与行政区划数据按类型加载并缓存。",
-    placeholder: "例如：\n113.118.113.77\n13800138000\n11010519491231002X\n622202…",
+    placeholder: "例如：\n113.118.113.77\n2001:4860:4860::8888\n13800138000\n11010519491231002X\n622202…",
     run: "开始查询",
     running: "正在查询",
     clear: "清空",
     sample: "载入示例",
     results: "查询结果",
-    exportCsv: "导出全部 CSV",
-    copyJson: "复制全部 JSON",
+    exportResults: "导出结果",
+    exportXlsx: "Excel (.xlsx) · 保留号码原文",
+    exportCsv: "CSV · 原始数据",
+    exportTooLong: "部分内容超过 Excel 单元格容量，可改用原始 CSV 导出。",
+    copyJson: "复制 JSON",
     searchResults: "搜索查询结果",
     allStatuses: "全部状态",
     failedOnly: "规则未通过",
@@ -108,14 +81,17 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
     status: "状态",
     summary: "结果摘要",
     details: "详情与依据",
+    originalInput: "原始输入",
     valid: "通过",
     invalid: "未通过",
-    unmatched: "规则有效 / 库无记录",
+    unconfirmed: "待核验",
+    unmatched: "通过·未命中",
     empty: "输入后执行查询。自动模式按行识别 IP、手机号、身份证号和银行卡号。",
     source: "数据源",
     cached: "已加载",
     loadingPack: "正在加载数据包",
     error: "查询失败",
+    unavailable: "查询未完成",
     limit: "超过 5,000 条，请拆分批次后查询。",
     auto: "自动识别",
     ip: "IP 地址",
@@ -125,14 +101,17 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
   } : {
     title: "Local Attribution & Rule Checks",
     subtitle: "Enter one or many values, one per line. Processing stays in the browser; large static packs load only when their type is first used and are cached.",
-    placeholder: "Examples:\n113.118.113.77\n13800138000\n11010519491231002X\n622202…",
+    placeholder: "Examples:\n113.118.113.77\n2001:4860:4860::8888\n13800138000\n11010519491231002X\n622202…",
     run: "Run lookup",
     running: "Looking up",
     clear: "Clear",
     sample: "Load samples",
     results: "Results",
-    exportCsv: "Export all CSV",
-    copyJson: "Copy all JSON",
+    exportResults: "Export results",
+    exportXlsx: "Excel (.xlsx) · Keep identifiers as text",
+    exportCsv: "CSV · Raw data",
+    exportTooLong: "Some values exceed Excel’s cell limits. Export as raw CSV to keep the full text.",
+    copyJson: "Copy JSON",
     searchResults: "Search results",
     allStatuses: "All statuses",
     failedOnly: "Rules failed",
@@ -147,14 +126,17 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
     status: "Status",
     summary: "Summary",
     details: "Details & basis",
+    originalInput: "Original input",
     valid: "Pass",
     invalid: "Failed",
+    unconfirmed: "Unconfirmed",
     unmatched: "Rules pass; no database match",
     empty: "Enter values to begin. Auto mode recognizes IPs, mobile numbers, Chinese IDs, and bank cards per line.",
     source: "Source",
     cached: "Loaded",
     loadingPack: "Loading data pack",
     error: "Lookup failed",
+    unavailable: "Lookup incomplete",
     limit: "More than 5,000 values. Split the input into smaller batches.",
     auto: "Auto detect",
     ip: "IP address",
@@ -168,31 +150,70 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
   const [resultQuery, setResultQuery] = React.useState("");
   const [resultStatus, setResultStatus] = React.useState("all");
   const [resultPage, setResultPage] = React.useState(0);
-  const deferredQuery = React.useDeferredValue(resultQuery);
-  const filteredResults = React.useMemo(() => {
-    const query = deferredQuery.trim().toLowerCase();
-    return results.filter((result) => {
-      if (resultStatus === "failed" && result.valid) return false;
-      if (resultStatus === "unmatched" && (!result.valid || result.matched)) return false;
-      return !query || [result.input, result.normalized, result.summary, ...Object.values(result.fields)].join(" ").toLowerCase().includes(query);
+  const [exportLimit, setExportLimit] = React.useState(false);
+  const resultsScroll = React.useRef<HTMLDivElement>(null);
+  const resultIndex = React.useMemo(() => results.map((result) => {
+    const fields = Object.entries(result.fields).flatMap(([key, value]) => {
+      const displayed = lookupFieldValue(key, value, lang);
+      return displayed === value ? [value] : [value, displayed];
     });
-  }, [results, deferredQuery, resultStatus]);
+    return {
+      result,
+      status: lookupResultStatus(result),
+      text: [result.input, result.normalized, result.summary, result.source, result.dataVersion, ...fields, ...result.notes].join(" ").toLowerCase(),
+    };
+  }), [results, lang]);
+  const filteredResults = React.useMemo(() => {
+    const query = normalizeLookupValue(resultQuery).toLowerCase();
+    if (resultStatus === "all" && !query) return results;
+    return resultIndex
+      .filter(({ status, text }) => (resultStatus === "all" || status === resultStatus) && (!query || text.includes(query)))
+      .map(({ result }) => result);
+  }, [results, resultIndex, resultQuery, resultStatus]);
   const pageCount = Math.max(1, Math.ceil(filteredResults.length / PAGE_SIZE));
   const currentPage = Math.min(resultPage, pageCount - 1);
   const visibleResults = filteredResults.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
-  const resetResultView = () => { setResultQuery(""); setResultStatus("all"); setResultPage(0); };
+  const resultCount = filteredResults.length === results.length
+    ? results.length.toLocaleString()
+    : `${filteredResults.length.toLocaleString()} / ${results.length.toLocaleString()}`;
+  React.useLayoutEffect(() => {
+    if (resultsScroll.current) resultsScroll.current.scrollTop = 0;
+  }, [currentPage, filteredResults]);
+  const resetResultView = () => { setResultQuery(""); setResultStatus("all"); setResultPage(0); setExportLimit(false); };
+
+  const exportResults = (format: string) => {
+    const filename = `lookup-${Date.now()}`;
+    setExportLimit(false);
+    if (format === "csv") {
+      downloadTextFile(`${filename}.csv`, lookupResultsToCsv(filteredResults), "text/csv;charset=utf-8");
+      return;
+    }
+    const workbook = lookupResultsToXlsx(filteredResults, lang);
+    if (!workbook) {
+      setExportLimit(true);
+      return;
+    }
+    downloadBlob(`${filename}.xlsx`, new Blob([workbook], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
+  };
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const [progress, setProgress] = React.useState(0);
-  const [packStates, setPackStates] = React.useState<Partial<Record<ResolvedLookupKind, PackState>>>({});
+  const [packStates, setPackStates] = React.useState<Partial<Record<LookupDataPackId, PackState>>>({});
   const workerRef = React.useRef<Worker | null>(null);
+  const packAbortRef = React.useRef<AbortController | null>(null);
+  const workerBusyRef = React.useRef(false);
   const requestIdRef = React.useRef(0);
   const runContextRef = React.useRef<{ startedAt: string; kind: LookupKind; lang: Lang }>({ startedAt: "", kind: "auto", lang });
 
-  const stop = React.useCallback(() => {
+  const stop = React.useCallback((releaseWorker = false) => {
     requestIdRef.current += 1;
-    workerRef.current?.terminate();
-    workerRef.current = null;
+    if (releaseWorker || workerBusyRef.current) {
+      packAbortRef.current?.abort();
+      workerRef.current?.terminate();
+      workerRef.current = null;
+      packAbortRef.current = null;
+    }
+    workerBusyRef.current = false;
     setBusy(false);
     setProgress(0);
     setPackStates({});
@@ -201,15 +222,26 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
   const ensureWorker = () => {
     if (workerRef.current) return workerRef.current;
     const worker = new Worker(new URL("../features/lookup/lookup.worker.ts", import.meta.url), { type: "module" });
+    const packController = new AbortController();
+    packAbortRef.current = packController;
     workerRef.current = worker;
     worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
       const message = event.data;
-      if (message.requestId !== requestIdRef.current) return;
-      if (message.type === "progress") {
+      if (message.requestId !== requestIdRef.current) {
+        if (message.type === "offline-pack") message.port.close();
+        return;
+      }
+      if (message.type === "offline-pack") {
+        void loadOfflineLookupPayload(message.pack, packController.signal).catch(() => null).then((payload) => {
+          if (!packController.signal.aborted) message.port.postMessage(payload);
+          message.port.close();
+        });
+      } else if (message.type === "progress") {
         setPackStates((current) => ({ ...current, [message.pack]: { state: message.state, detail: message.detail ?? "" } }));
       } else if (message.type === "batch-progress") {
         setProgress(Math.round(message.completed / Math.max(1, message.total) * 100));
       } else if (message.type === "result") {
+        workerBusyRef.current = false;
         resetResultView();
         setResults(message.results);
         setProgress(100);
@@ -220,12 +252,13 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
           startedAt: runContextRef.current.startedAt || new Date().toISOString()
         }));
       } else if (message.type === "error") {
+        workerBusyRef.current = false;
         setError(message.error);
         setBusy(false);
       }
     };
     worker.onerror = (event) => {
-      stop();
+      stop(true);
       setError(event.message || "Lookup worker failed");
     };
     return worker;
@@ -233,6 +266,7 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
 
   React.useEffect(() => () => {
     requestIdRef.current += 1;
+    packAbortRef.current?.abort();
     workerRef.current?.terminate();
     workerRef.current = null;
   }, []);
@@ -249,7 +283,7 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
 
   React.useEffect(() => {
     if (active) return;
-    stop();
+    stop(true);
   }, [active, stop]);
 
   const values = React.useMemo(() => splitLookupInput(input, MAX_BATCH + 1), [input]);
@@ -259,12 +293,14 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
     if (busy) stop();
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
+    workerBusyRef.current = true;
     setBusy(true);
     setError("");
     resetResultView();
     setResults((current) => current.length ? [] : current);
     clearAnalysisResult("lookup");
     setProgress(0);
+    setPackStates({});
     runContextRef.current = { startedAt: new Date().toISOString(), kind, lang };
     try {
       ensureWorker().postMessage({ requestId, kind, values, lang });
@@ -274,15 +310,23 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
     }
   };
   const samples: Record<LookupKind, string> = {
-    auto: "113.118.113.77\n13800138000\n11010519491231002X\n6222021001116240533",
-    ip: "113.118.113.77\n8.8.8.8\n192.168.1.1",
+    auto: "113.118.113.77\n13800138000\n11010519491231002X\n6222020000000000000",
+    ip: "113.118.113.77\n8.8.8.8\n192.168.1.1\n2001:4860:4860::8888\n2001:db8::1",
     phone: "13800138000\n18957509123",
     id: "11010519491231002X\n110103198001010016",
-    bank: "6222021001116240533\n4111111111111111"
+    bank: "6222020000000000000\n4111111111111111"
   };
   const modeLabels: Record<LookupKind, string> = { auto: labels.auto, ip: labels.ip, phone: labels.phone, id: labels.id, bank: labels.bank };
   const kindLabels: Record<ResolvedLookupKind, string> = { ip: labels.ip, phone: labels.phone, id: labels.id, bank: labels.bank };
-  const activePacks = Object.entries(packStates).filter(([, state]) => state && state.state !== "idle") as Array<[ResolvedLookupKind, PackState]>;
+  const resultBadges = {
+    matched: { label: labels.valid, tone: "ok" },
+    unmatched: { label: labels.unmatched, tone: "partial" },
+    invalid: { label: labels.invalid, tone: "bad" },
+    unconfirmed: { label: labels.unconfirmed, tone: "partial" },
+    unavailable: { label: labels.unavailable, tone: "partial" },
+  };
+  const activePacks = Object.entries(packStates).filter(([, state]) => state && state.state !== "idle") as Array<[LookupDataPackId, PackState]>;
+  const packLabels: Record<LookupDataPackId, string> = { ip: "IPv4", ip6: "IPv6", phone: labels.phone, id: labels.id };
 
   return (
     <div className={`tool-grid lookup-workbench ${results.length ? "has-lookup" : "empty-lookup"}`}>
@@ -314,7 +358,7 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
         <div className="lookup-pack-row" aria-live="polite">
           {activePacks.map(([pack, state]) => (
             <span key={pack} className={`lookup-pack lookup-pack--${state.state}`}>
-              {kindLabels[pack]} · {state.state === "loading" ? labels.loadingPack : state.state === "ready" ? `${labels.cached}${state.detail ? ` · ${pack === "id" ? `${Number(state.detail).toLocaleString()} codes` : formatBytes(Number(state.detail))}` : ""}` : lookupDataPackMessage(state.detail, lang)}
+              {packLabels[pack]} · {state.state === "loading" ? labels.loadingPack : state.state === "ready" ? `${labels.cached}${state.detail ? ` · ${pack === "id" ? `${Number(state.detail).toLocaleString()} codes` : formatBytes(Number(state.detail))}` : ""}` : lookupDataPackMessage(state.detail, lang)}
             </span>
           ))}
         </div>
@@ -322,51 +366,77 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
 
       <section className="tool-panel lookup-results-panel">
         <ToolPanelHeader
-          title={`${labels.results}${results.length ? ` · ${results.length.toLocaleString()}` : ""}`}
+          title={results.length ? `${labels.results} · ${resultCount}` : labels.results}
           actions={
             <>
-            <AButton variant="outlined" disabled={!results.length} onClick={() => downloadTextFile(`lookup-${Date.now()}.csv`, resultsToCsv(results), "text/csv;charset=utf-8")}>{labels.exportCsv}</AButton>
-            <AButton variant="text" disabled={!results.length} onClick={() => void copyText(JSON.stringify(results, null, 2))}>{labels.copyJson}</AButton>
+            <Dropdown placement="bottomRight" trigger={["click"]} disabled={!filteredResults.length} menu={{
+              items: [{ key: "xlsx", label: labels.exportXlsx }, { key: "csv", label: labels.exportCsv }],
+              onClick: ({ key }) => exportResults(key),
+            }}>
+              <AButton variant="outlined" disabled={!filteredResults.length} aria-haspopup="menu" icon={<DownOutlined aria-hidden="true" />} iconPosition="end">{labels.exportResults}</AButton>
+            </Dropdown>
+            <AButton variant="text" disabled={!filteredResults.length} onClick={() => void copyText(JSON.stringify(filteredResults, null, 2))}>{labels.copyJson}</AButton>
             </>
           }
         />
+        {exportLimit && <p className="empty-state" role="status">{labels.exportTooLong}</p>}
         {!results.length ? <div className="empty-state">{labels.empty}</div> : (
           <>
           <div className="lookup-result-controls">
-            <input type="search" className="text-input lookup-result-search" aria-label={labels.searchResults} placeholder={labels.searchResults} value={resultQuery} onChange={(event) => { setResultQuery(event.currentTarget.value); setResultPage(0); }} />
-            <ASelect aria-label={labels.filterStatus} value={resultStatus} onChange={(value) => { setResultStatus(String(value)); setResultPage(0); }} options={[
-              { value: "all", label: labels.allStatuses }, { value: "failed", label: labels.failedOnly }, { value: "unmatched", label: labels.unmatchedOnly }
+            <input type="search" className="text-input lookup-result-search" aria-label={labels.searchResults} placeholder={labels.searchResults} value={resultQuery} onChange={(event) => { setResultQuery(event.currentTarget.value); setResultPage(0); setExportLimit(false); }} />
+            <ASelect aria-label={labels.filterStatus} value={resultStatus} onChange={(value) => { setResultStatus(String(value)); setResultPage(0); setExportLimit(false); }} options={[
+              { value: "all", label: labels.allStatuses },
+              { value: "matched", label: labels.valid },
+              { value: "invalid", label: labels.failedOnly },
+              { value: "unconfirmed", label: labels.unconfirmed },
+              { value: "unmatched", label: labels.unmatchedOnly },
+              { value: "unavailable", label: labels.unavailable },
             ]} />
             {(resultQuery || resultStatus !== "all") && <AButton variant="text" onClick={resetResultView}>{labels.resetFilter}</AButton>}
           </div>
           {!filteredResults.length && <div className="empty-state" role="status">{labels.noMatches}</div>}
-          <div className="table-scroll lookup-result-scroll">
-            <table className="data-table lookup-result-table">
-              <thead><tr><th>{labels.input}</th><th>{labels.type}</th><th>{labels.status}</th><th>{labels.summary}</th><th>{labels.details}</th></tr></thead>
-              <tbody>{visibleResults.map((result, index) => (
-                <tr key={`${result.kind}-${result.normalized}-${index}`}>
-                  <td className="mono-cell">{result.normalized || result.input}</td>
-                  <td><span className="lookup-kind-chip">{kindLabels[result.kind]}</span></td>
-                  <td><span className={`lookup-status lookup-status--${result.valid ? (result.matched ? "ok" : "partial") : "bad"}`}>{result.valid ? (result.matched ? labels.valid : labels.unmatched) : labels.invalid}</span></td>
-                  <td><strong>{result.summary}</strong>{result.notes[0] && <small>{result.notes[0]}</small>}</td>
-                  <td>
-                    <details className="lookup-row-details">
-                      <summary>{labels.details}</summary>
-                      <dl>{displayFields(result, lang).map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}</dl>
-                      {result.notes.slice(1).map((note) => <p key={note}>{note}</p>)}
-                      <p><strong>{labels.source}：</strong>{result.source} · {result.dataVersion}</p>
-                    </details>
-                  </td>
-                </tr>
-              ))}</tbody>
-            </table>
-          </div>
-          <div className="lookup-pagination">
-            <span aria-live="polite">{filteredResults.length ? currentPage * PAGE_SIZE + 1 : 0}–{Math.min((currentPage + 1) * PAGE_SIZE, filteredResults.length)} / {filteredResults.length.toLocaleString()}</span>
+          {pageCount > 1 && <div className="lookup-pagination">
+            <span aria-live="polite">{currentPage * PAGE_SIZE + 1}–{Math.min((currentPage + 1) * PAGE_SIZE, filteredResults.length)} / {filteredResults.length.toLocaleString()}</span>
             <div className="button-row">
               <AButton variant="outlined" disabled={currentPage === 0} onClick={() => setResultPage(currentPage - 1)}>{labels.previous}</AButton>
               <AButton variant="outlined" disabled={currentPage >= pageCount - 1} onClick={() => setResultPage(currentPage + 1)}>{labels.next}</AButton>
             </div>
+          </div>}
+          <div className="table-scroll lookup-result-scroll" ref={resultsScroll}>
+            <table className="data-table lookup-result-table" role="table" aria-label={labels.results}>
+              <thead role="rowgroup"><tr role="row">
+                <th scope="col" role="columnheader">{labels.input}</th>
+                <th scope="col" role="columnheader">{labels.status}</th>
+                <th scope="col" role="columnheader">{labels.summary}</th>
+              </tr></thead>
+              <tbody role="rowgroup">{visibleResults.map((result) => {
+                const badge = resultBadges[lookupResultStatus(result)];
+                const value = result.normalized || result.input;
+                const fields = displayFields(result, lang);
+                return <tr key={result.input} role="row">
+                  <td className="lookup-result-input" role="cell">
+                    <code>{value}</code>
+                    <span className="lookup-kind-chip">{kindLabels[result.kind]}</span>
+                  </td>
+                  <td className="lookup-result-status" role="cell">
+                    <span className={`lookup-status lookup-status--${badge.tone}`}>{badge.label}</span>
+                  </td>
+                  <td className="lookup-result-summary" role="cell">
+                    <strong>{result.summary}</strong>
+                    {result.notes[0] && <small>{result.notes[0]}</small>}
+                    <details className="lookup-row-details">
+                      <summary>{labels.details}</summary>
+                      <dl>
+                        {value !== result.input && <div><dt>{labels.originalInput}</dt><dd>{result.input}</dd></div>}
+                        {fields.map(([name, field]) => <div key={name}><dt>{name}</dt><dd>{field}</dd></div>)}
+                        <div><dt>{labels.source}</dt><dd>{result.source} · {result.dataVersion}</dd></div>
+                      </dl>
+                      {result.notes.slice(1).map((note) => <p key={note}>{note}</p>)}
+                    </details>
+                  </td>
+                </tr>;
+              })}</tbody>
+            </table>
           </div>
           </>
         )}

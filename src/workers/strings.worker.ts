@@ -25,11 +25,17 @@
  */
 
 import { extractPrintableStrings } from "../features/strings/analyzer";
+import { analyzeBinaryStrings } from "../features/strings/binaryStrings";
 
-self.onmessage = (event: MessageEvent<{ bytes: Uint8Array; minLength: number }>) => {
+export type StringsWorkerRequest = { bytes: Uint8Array; minLength: number; binarySource?: string };
+
+self.onmessage = (event: MessageEvent<StringsWorkerRequest>) => {
   const { bytes, minLength } = event.data;
   try {
-    self.postMessage({ type: "result", result: extractPrintableStrings(bytes, minLength) });
+    const result = event.data.binarySource === undefined
+      ? extractPrintableStrings(bytes, minLength)
+      : analyzeBinaryStrings(bytes, minLength, event.data.binarySource);
+    self.postMessage({ type: "result", result });
   } catch (caught) {
     self.postMessage({ type: "error", error: caught instanceof Error ? caught.message : String(caught) });
   }

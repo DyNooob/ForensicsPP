@@ -26,8 +26,10 @@ import { clearToolSessions, readToolSessionResult, removeToolSession, writeToolS
 const INDEXED_STATE_THRESHOLD = 128 * 1024;
 const indexedStateKeys = new Set<string>();
 const indexedStateQueues = new Map<string, Promise<unknown>>();
+const indexedStateWrites = new Map<string, symbol>();
 const storageClearedEvent = "forensicspp:storage-cleared";
 let storageClearGeneration = 0;
+let storageClear: Promise<void> | undefined;
 
 type IndexedStateEnvelope<T> = {
   version: 1;
@@ -53,17 +55,13 @@ function indexedStateMarkerKey(storageKey: string) {
 
 function enqueueIndexedState<T>(storageKey: string, task: () => Promise<T>) {
   const previous = indexedStateQueues.get(storageKey) ?? Promise.resolve();
-  const next = previous.catch(() => undefined).then(task);
-  indexedStateQueues.set(storageKey, next.then(() => undefined, () => undefined));
-  return next;
-}
-
-function enqueueIndexedStateAtCurrentGeneration<T>(storageKey: string, task: () => Promise<T>) {
-  const generation = storageClearGeneration;
-  return enqueueIndexedState(storageKey, () => {
-    if (generation !== storageClearGeneration) return Promise.resolve(undefined as T);
-    return task();
+  const next = previous.then(task);
+  const tail = next.then(() => undefined, () => undefined);
+  indexedStateQueues.set(storageKey, tail);
+  void tail.then(() => {
+    if (indexedStateQueues.get(storageKey) === tail) indexedStateQueues.delete(storageKey);
   });
+  return next;
 }
 
 export function shouldUseIndexedState(serialized: string) {
@@ -118,6 +116,7 @@ export function useStoredState<T>(key: string, initialValue: T, isValid?: Stored
 
   React.useEffect(() => {
     let active = true;
+    const generation = storageClearGeneration;
     let hasLocalValue = false;
     try {
       hasLocalValue = parseStoredState<T>(window.localStorage.getItem(storageKey), validateStoredValue).found;
@@ -128,15 +127,21 @@ export function useStoredState<T>(key: string, initialValue: T, isValid?: Stored
       setHydrated(true);
       return () => { active = false; };
     }
-    void enqueueIndexedState(storageKey, () => readToolSessionResult<IndexedStateEnvelope<T>>(indexedStateId(storageKey))).then(({ value: stored }) => {
+    void enqueueIndexedState(storageKey, () => readToolSessionResult<IndexedStateEnvelope<T>>(indexedStateId(storageKey))).then(({ value: stored, error }) => {
       if (!active) return;
+      if (generation !== storageClearGeneration || storageClear) {
+        setHydrated(true);
+        return;
+      }
+      if (error && !userInteractedRef.current) persistenceEnabledRef.current = false;
       const validStored = stored?.version === 1 && validateStoredValue(stored.value);
       if (validStored && !userInteractedRef.current) {
         setValue(stored.value);
         indexedStateKeys.add(storageKey);
       } else if (stored && !validStored) {
         // Do not keep an obsolete workspace that will fail validation on every load.
-        void enqueueIndexedStateAtCurrentGeneration(storageKey, () => removeToolSession(indexedStateId(storageKey))).catch(() => undefined);
+        // The read entered the queue before later state writes.
+        if (!userInteractedRef.current) void removeToolSession(indexedStateId(storageKey)).catch(() => undefined);
         try {
           window.localStorage.removeItem(indexedStateMarkerKey(storageKey));
         } catch {
@@ -149,35 +154,45 @@ export function useStoredState<T>(key: string, initialValue: T, isValid?: Stored
   }, [storageKey, validateStoredValue]);
 
   const persistValue = React.useCallback(() => {
-    if (!hydrated || !persistenceEnabledRef.current || storageClearGenerationRef.current !== storageClearGeneration) return;
+    if (!hydrated || !persistenceEnabledRef.current || storageClear || storageClearGenerationRef.current !== storageClearGeneration) return;
     const indexedId = indexedStateId(storageKey);
-    let serialized = "";
+    let serialized: string | undefined;
     try {
       serialized = JSON.stringify(value);
-      if (shouldUseIndexedState(serialized)) {
-        window.localStorage.removeItem(storageKey);
-        window.localStorage.setItem(indexedStateMarkerKey(storageKey), "1");
-        indexedStateKeys.add(storageKey);
-        void enqueueIndexedStateAtCurrentGeneration(storageKey, () => writeToolSession<IndexedStateEnvelope<T>>(indexedId, { version: 1, value })).catch(() => undefined);
-        return;
-      }
-      const hadIndexedState = indexedStateKeys.has(storageKey) || window.localStorage.getItem(indexedStateMarkerKey(storageKey)) === "1";
-      window.localStorage.setItem(storageKey, serialized);
-      window.localStorage.removeItem(indexedStateMarkerKey(storageKey));
-      indexedStateKeys.delete(storageKey);
-      if (hadIndexedState) void enqueueIndexedStateAtCurrentGeneration(storageKey, () => removeToolSession(indexedId)).catch(() => undefined);
     } catch {
-      // A quota failure can leave an older localStorage value behind. Remove it
-      // before using IndexedDB, otherwise the next load will prefer stale data.
+      return;
+    }
+    if (serialized === undefined) return;
+
+    const generation = storageClearGeneration;
+    const write = Symbol();
+    indexedStateWrites.set(storageKey, write);
+    const isCurrent = () => generation === storageClearGeneration && indexedStateWrites.get(storageKey) === write;
+    if (!shouldUseIndexedState(serialized)) {
+      let storedLocally = false;
       try {
-        window.localStorage.removeItem(storageKey);
+        const hadIndexedState = indexedStateKeys.has(storageKey) || window.localStorage.getItem(indexedStateMarkerKey(storageKey)) === "1";
+        window.localStorage.setItem(storageKey, serialized);
+        storedLocally = true;
+        indexedStateKeys.delete(storageKey);
+        if (hadIndexedState) void enqueueIndexedState(storageKey, async () => {
+          if (generation === storageClearGeneration) await removeToolSession(indexedId);
+        }).catch(() => undefined);
         window.localStorage.removeItem(indexedStateMarkerKey(storageKey));
       } catch {
-        // Continue with the IndexedDB fallback.
+        // A quota or access error can still allow the IndexedDB write.
       }
-      indexedStateKeys.add(storageKey);
-      void enqueueIndexedStateAtCurrentGeneration(storageKey, () => writeToolSession<IndexedStateEnvelope<T>>(indexedId, { version: 1, value })).catch(() => undefined);
+      if (storedLocally) return;
     }
+    indexedStateKeys.add(storageKey);
+    void enqueueIndexedState(storageKey, async () => {
+      if (!isCurrent()) return;
+      const saved = await writeToolSession<IndexedStateEnvelope<T>>(indexedId, { version: 1, value });
+      if (!saved || !isCurrent()) return;
+      // Keep the last committed local copy until the replacement commits.
+      window.localStorage.removeItem(storageKey);
+      window.localStorage.setItem(indexedStateMarkerKey(storageKey), "1");
+    }).catch(() => undefined);
   }, [hydrated, storageKey, value]);
   persistValueRef.current = persistValue;
 
@@ -218,19 +233,26 @@ export function useStoredState<T>(key: string, initialValue: T, isValid?: Stored
     setValue(nextValue);
   }, []);
 
-  return [value, updateValue] as const;
+  return [value, updateValue, hydrated] as const;
 }
 
-export async function clearForensicsStorage() {
+export function clearForensicsStorage(): Promise<void> {
+  if (storageClear) return storageClear;
   storageClearGeneration += 1;
-  window.dispatchEvent(new Event(storageClearedEvent));
-  Object.keys(window.localStorage)
-    .filter((key) => key.startsWith(storagePrefix))
-    .forEach((key) => window.localStorage.removeItem(key));
-  await Promise.allSettled(indexedStateQueues.values());
-  await clearToolSessions();
-  await clearForensicsDataCaches();
+  indexedStateWrites.clear();
   indexedStateKeys.clear();
+  const sessions = clearToolSessions();
+  storageClear = (async () => {
+    const clearLocalState = async () => {
+      const storage = window.localStorage;
+      for (const key of Object.keys(storage)) if (key.startsWith(storagePrefix)) storage.removeItem(key);
+    };
+    const outcomes = await Promise.allSettled([clearLocalState(), sessions, clearForensicsDataCaches()]);
+    const failed = outcomes.find(result => result.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
+  })().finally(() => { storageClear = undefined; });
+  window.dispatchEvent(new Event(storageClearedEvent));
+  return storageClear;
 }
 
 const legacyEvidenceKeys = [
@@ -262,7 +284,12 @@ const legacyEvidenceCleanupKey = `${storagePrefix}storage.legacyEvidenceCleanupV
 
 export function clearLegacyEvidenceStorage() {
   if (typeof window === "undefined") return;
-  if (window.localStorage.getItem(legacyEvidenceCleanupKey) === JSON.stringify(legacyEvidenceCleanupVersion)) return;
-  legacyEvidenceKeys.forEach((key) => window.localStorage.removeItem(`${storagePrefix}${key}`));
-  window.localStorage.setItem(legacyEvidenceCleanupKey, JSON.stringify(legacyEvidenceCleanupVersion));
+  try {
+    const storage = window.localStorage;
+    if (storage.getItem(legacyEvidenceCleanupKey) === JSON.stringify(legacyEvidenceCleanupVersion)) return;
+    legacyEvidenceKeys.forEach((key) => storage.removeItem(`${storagePrefix}${key}`));
+    storage.setItem(legacyEvidenceCleanupKey, JSON.stringify(legacyEvidenceCleanupVersion));
+  } catch {
+    // The workbench can start when browser policy disables local storage.
+  }
 }

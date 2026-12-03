@@ -46,14 +46,17 @@ function filetimeToIso(view: DataView, offset: number) {
   return Number.isNaN(date.getTime()) ? "--" : date.toISOString();
 }
 
+const compressedNames = new TextDecoder("windows-1252");
+const registryUnicode = new TextDecoder("utf-16le");
+
 function decodeName(bytes: Uint8Array, compressed: boolean) {
-  return new TextDecoder(compressed ? "windows-1252" : "utf-16le").decode(bytes).replace(/\0+$/g, "");
+  return (compressed ? compressedNames : registryUnicode).decode(bytes).replace(/\0+$/g, "");
 }
 
 function decodeRegistryData(type: number, bytes: Uint8Array) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (type === 1 || type === 2 || type === 6) return new TextDecoder("utf-16le").decode(bytes).replace(/\0+$/g, "");
-  if (type === 7) return new TextDecoder("utf-16le").decode(bytes).split("\0").filter(Boolean).join("\n");
+  if (type === 1 || type === 2 || type === 6) return registryUnicode.decode(bytes).replace(/\0+$/g, "");
+  if (type === 7) return registryUnicode.decode(bytes).split("\0").filter(Boolean).join("\n");
   if (type === 4 && bytes.byteLength >= 4) return String(view.getUint32(0, true));
   if (type === 5 && bytes.byteLength >= 4) return String(view.getUint32(0, false));
   if (type === 11 && bytes.byteLength >= 8) return view.getBigUint64(0, true).toString();
@@ -110,7 +113,7 @@ export function parseRegistryHive(bytes: Uint8Array): RegistryHive {
     const dataSize = rawDataSize & 0x7fffffff;
     let data = new Uint8Array();
     if (dataSize && dataSize <= 0x10000000) {
-      if (rawDataSize & 0x80000000) data = bytes.slice(cell.offset + 8, cell.offset + 8 + Math.min(dataSize, 4));
+      if (rawDataSize & 0x80000000) data = bytes.subarray(cell.offset + 8, cell.offset + 8 + Math.min(dataSize, 4));
       else {
         const dataCell = cellData(dataOffset);
         if (signature(bytes, dataCell.offset) === "db" && dataCell.size >= 8) {
@@ -127,7 +130,7 @@ export function parseRegistryHive(bytes: Uint8Array): RegistryHive {
           data = new Uint8Array(collected);
           let cursor = 0;
           for (const chunk of chunks) { data.set(chunk, cursor); cursor += chunk.byteLength; }
-        } else data = bytes.slice(dataCell.offset, dataCell.offset + Math.min(dataSize, dataCell.size));
+        } else data = bytes.subarray(dataCell.offset, dataCell.offset + Math.min(dataSize, dataCell.size));
       }
     }
     return { name, type: registryTypes[type] ?? `REG_${type}`, value: decodeRegistryData(type, data), size: dataSize };

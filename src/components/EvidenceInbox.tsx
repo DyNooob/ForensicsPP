@@ -20,11 +20,11 @@
  */
 
 import React from "react";
-import { Badge, Button, Card, Drawer, Empty, Popconfirm, Select, Space, Tag, Tooltip } from "antd";
-import { CopyOutlined, DeleteOutlined, InboxOutlined, SendOutlined } from "@ant-design/icons";
+import { Badge, Button, Card, Drawer, Empty, Input, Pagination, Popconfirm, Select, Space, Tooltip } from "antd";
+import { CopyOutlined, DeleteOutlined, InboxOutlined, SearchOutlined, SendOutlined } from "@ant-design/icons";
 import { useEvidenceInbox } from "../app/useEvidenceInbox";
-import { clearEvidenceInbox, noteEvidenceUsed, type EvidenceInboxItem } from "../core/evidence/inbox";
-import { dispatchToolHandoff } from "../core/toolHandoff";
+import { analyzerForCapturedFile, clearEvidenceInbox, handoffCapturedEvidence, type EvidenceInboxItem } from "../core/evidence/inbox";
+import { useStaleRunGuard } from "../core/runtime/useToolRuntime";
 import { copy, type Translation } from "../i18n";
 import { getToolTitle, tools, type ToolId, type ToolDefinition } from "../config/app";
 import type { Lang } from "../models";
@@ -40,6 +40,8 @@ import { copyText } from "../utils/clipboard";
 const HANDOFF_TARGETS: ToolId[] = tools
   .filter((tool: ToolDefinition) => tool.supportsHandoff && !tool.hidden)
   .map((tool) => tool.id);
+type OpenWithTarget = ToolId | "auto";
+const INBOX_PAGE_SIZE = 12;
 
 function formatBytes(n: number): string {
   if (!n) return "0 B";
@@ -67,24 +69,13 @@ type EvidenceCardProps = {
   t: Translation;
   lang: Lang;
   titleMap: Map<ToolId, string>;
+  opening: boolean;
+  onOpenWith: (item: EvidenceInboxItem, target: OpenWithTarget) => void;
   onOpenTool: (toolId: ToolId) => void;
 };
 
-function EvidenceCard({ item, t, lang, titleMap, onOpenTool }: EvidenceCardProps) {
-  const [openWith, setOpenWith] = React.useState<ToolId | undefined>(undefined);
+function EvidenceCard({ item, t, lang, titleMap, opening, onOpenWith, onOpenTool }: EvidenceCardProps) {
   const [copied, setCopied] = React.useState(false);
-
-  const handleOpenWith = (target: ToolId) => {
-    dispatchToolHandoff({
-      sourceTool: "evidence-inbox",
-      targetTool: target,
-      file: item.file,
-      label: item.name
-    });
-    noteEvidenceUsed(item.key, target);
-    onOpenTool(target);
-    setOpenWith(undefined);
-  };
 
   const handleCopyHash = () => {
     if (!item.sha256) return;
@@ -103,7 +94,7 @@ function EvidenceCard({ item, t, lang, titleMap, onOpenTool }: EvidenceCardProps
       <div className="evidence-inbox-card__meta">
         <span>{formatBytes(item.size)}</span>
         <span className="evidence-inbox-card__dot">·</span>
-        <span>{item.source === "paste" ? (t.waiting === "Waiting" ? "Clipboard" : "剪贴板") : item.source === "drop" ? t.evidenceSourceDrop : t.evidenceSourceUpload}</span>
+        <span>{item.source === "paste" ? t.evidenceSourcePaste : item.source === "drop" ? t.evidenceSourceDrop : t.evidenceSourceUpload}</span>
         <span className="evidence-inbox-card__dot">·</span>
         <span>{formatLoadedAt(item.acquiredAt, lang)}</span>
       </div>
@@ -111,7 +102,7 @@ function EvidenceCard({ item, t, lang, titleMap, onOpenTool }: EvidenceCardProps
       <div className="evidence-inbox-card__hash">
         <span className="evidence-inbox-card__hash-label">{t.evidenceSha256}</span>
         <code className="evidence-inbox-card__hash-value">
-          {item.sha256 ? item.sha256 : t.evidenceHashing}
+          {item.sha256 || (item.hashing ? t.evidenceHashing : t.evidenceUnverified)}
         </code>
         <Tooltip title={t.evidenceCopyHash}>
           <Button
@@ -132,29 +123,35 @@ function EvidenceCard({ item, t, lang, titleMap, onOpenTool }: EvidenceCardProps
           <span className="evidence-inbox-card__used-label">{t.evidenceUsedBy}</span>
           <Space size={[4, 4]} wrap>
             {item.usedByTools.map((toolId) => (
-              <Tag
+              <Button
                 key={toolId}
                 className="evidence-inbox-card__chip"
-                color="blue"
+                size="small"
                 onClick={() => onOpenTool(toolId)}
-                style={{ cursor: "pointer" }}
               >
                 {titleMap.get(toolId) ?? toolId}
-              </Tag>
+              </Button>
             ))}
           </Space>
         </div>
       )}
 
       <div className="evidence-inbox-card__open">
-        <Select<ToolId>
+        <Select<OpenWithTarget>
           size="small"
-          value={openWith}
-          placeholder={t.evidenceOpenWith}
-          onChange={handleOpenWith}
+          value={null}
+          aria-label={t.evidenceOpenWith}
+          placeholder={opening ? t.loadingTool : t.evidenceOpenWith}
+          onChange={(target) => onOpenWith(item, target)}
+          loading={opening}
+          showSearch
+          optionFilterProp="label"
           className="evidence-inbox-card__select"
           popupMatchSelectWidth={false}
-          options={HANDOFF_TARGETS.map((id) => ({ value: id, label: titleMap.get(id) ?? id }))}
+          options={[
+            { value: "auto", label: t.evidenceOpenAutomatically },
+            ...HANDOFF_TARGETS.map((id) => ({ value: id, label: titleMap.get(id) ?? id }))
+          ]}
         />
         <Tooltip title={t.evidenceOpenWithHint}>
           <SendOutlined className="evidence-inbox-card__open-hint" aria-hidden="true" />
@@ -174,6 +171,34 @@ type EvidenceInboxProps = {
 
 export function EvidenceInbox({ open, onClose, t, lang, onOpenTool }: EvidenceInboxProps) {
   const { items, count } = useEvidenceInbox();
+  const openGuard = useStaleRunGuard(open);
+  const [openingKey, setOpeningKey] = React.useState<string | null>(null);
+  const [query, setQuery] = React.useState("");
+  const [page, setPage] = React.useState(1);
+  const listRef = React.useRef<HTMLDivElement>(null);
+  const needle = query.trim().toLowerCase();
+  const matches = React.useMemo(() => needle ? items.filter(item =>
+    item.name.toLowerCase().includes(needle) || item.sha256?.includes(needle)) : items, [items, needle]);
+  const currentPage = Math.min(page, Math.max(1, Math.ceil(matches.length / INBOX_PAGE_SIZE)));
+  const start = (currentPage - 1) * INBOX_PAGE_SIZE;
+  const updatePage = (nextPage: number) => {
+    setPage(nextPage);
+    if (listRef.current) listRef.current.scrollTop = 0;
+  };
+  const stopOpening = () => {
+    openGuard.next();
+    setOpeningKey(null);
+  };
+  const openWith = async (item: EvidenceInboxItem, selected: OpenWithTarget) => {
+    const request = openGuard.next();
+    setOpeningKey(selected === "auto" ? item.key : null);
+    const target = selected === "auto" ? (await analyzerForCapturedFile(item.file)).target : selected;
+    openGuard.commit(request, () => {
+      handoffCapturedEvidence(item.file, "evidence-inbox", target);
+      setOpeningKey(null);
+      onOpenTool(target);
+    });
+  };
 
   const titleMap = React.useMemo(() => {
     const map = new Map<ToolId, string>();
@@ -191,8 +216,9 @@ export function EvidenceInbox({ open, onClose, t, lang, onOpenTool }: EvidenceIn
         </span>
       }
       open={open}
-      onClose={onClose}
+      onClose={() => { stopOpening(); onClose(); }}
       width={440}
+      classNames={{ body: "evidence-inbox-body" }}
       extra={
         <Popconfirm
           title={t.evidenceClearInboxConfirm}
@@ -200,7 +226,12 @@ export function EvidenceInbox({ open, onClose, t, lang, onOpenTool }: EvidenceIn
           cancelText={t.cancelEdit}
           okButtonProps={{ danger: true }}
           disabled={!count}
-          onConfirm={() => clearEvidenceInbox()}
+          onConfirm={() => {
+            stopOpening();
+            clearEvidenceInbox();
+            setQuery("");
+            updatePage(1);
+          }}
         >
           <Button type="text" size="small" danger disabled={!count} icon={<DeleteOutlined />}>
             {t.evidenceClearInbox}
@@ -211,18 +242,48 @@ export function EvidenceInbox({ open, onClose, t, lang, onOpenTool }: EvidenceIn
       {items.length === 0 ? (
         <Empty description={t.evidenceInboxEmpty} image={Empty.PRESENTED_IMAGE_SIMPLE} />
       ) : (
-        <div className="evidence-inbox-list">
-          {items.map((item) => (
-            <EvidenceCard
-              key={item.key}
-              item={item}
-              t={t}
-              lang={lang}
-              titleMap={titleMap}
-              onOpenTool={onOpenTool}
+        <>
+          <div className="evidence-inbox-toolbar">
+            <Input
+              allowClear
+              aria-label={t.evidenceSearch}
+              placeholder={t.evidenceSearch}
+              prefix={<SearchOutlined aria-hidden="true" />}
+              value={query}
+              onChange={event => { setQuery(event.target.value); updatePage(1); }}
             />
-          ))}
-        </div>
+            {(needle || matches.length > INBOX_PAGE_SIZE) && (
+              <div className="evidence-inbox-navigation">
+                <span role="status">{t.evidenceMatchCount.replace("{count}", String(matches.length))}</span>
+                {matches.length > INBOX_PAGE_SIZE && (
+                  <Pagination
+                    simple
+                    current={currentPage}
+                    total={matches.length}
+                    pageSize={INBOX_PAGE_SIZE}
+                    onChange={updatePage}
+                    aria-label={t.evidencePages}
+                  />
+                )}
+              </div>
+            )}
+          </div>
+          <div className="evidence-inbox-list" ref={listRef}>
+            {matches.length === 0 && <Empty description={t.evidenceNoMatches} image={Empty.PRESENTED_IMAGE_SIMPLE} />}
+            {matches.slice(start, start + INBOX_PAGE_SIZE).map((item) => (
+              <EvidenceCard
+                key={item.key}
+                item={item}
+                t={t}
+                lang={lang}
+                titleMap={titleMap}
+                opening={item.key === openingKey}
+                onOpenWith={openWith}
+                onOpenTool={(target) => { stopOpening(); onOpenTool(target); }}
+              />
+            ))}
+          </div>
+        </>
       )}
     </Drawer>
   );

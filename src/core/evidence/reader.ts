@@ -33,11 +33,14 @@ export interface EvidenceReader {
 function normalizeRange(size: number, offset: number, length?: number) {
   if (!Number.isSafeInteger(offset) || offset < 0) throw new RangeError("Evidence offset must be a non-negative safe integer.");
   if (offset > size) throw new RangeError("Evidence offset exceeds source size.");
+  if (length !== undefined && (!Number.isSafeInteger(length) || length < 0)) {
+    throw new RangeError("Evidence length must be a non-negative safe integer.");
+  }
   const remaining = size - offset;
-  const normalizedLength = length == null ? remaining : Math.min(remaining, length);
-  if (!Number.isSafeInteger(normalizedLength) || normalizedLength < 0) throw new RangeError("Evidence length must be a non-negative safe integer.");
-  return { offset, length: normalizedLength };
+  return { offset, length: Math.min(remaining, length ?? remaining) };
 }
+
+const MEMORY_STREAM_CHUNK_BYTES = 64 * 1024;
 
 export class BlobEvidenceReader implements EvidenceReader {
   readonly size: number;
@@ -75,7 +78,7 @@ export class MemoryEvidenceReader implements EvidenceReader {
   async read(offset: number, length: number, options: EvidenceReadOptions = {}) {
     const range = normalizeRange(this.size, offset, length);
     if (options.signal?.aborted) throw new DOMException("Evidence read cancelled", "AbortError");
-    return this.bytes.slice(range.offset, range.offset + range.length);
+    return new Uint8Array(this.bytes.subarray(range.offset, range.offset + range.length));
   }
 
   slice(offset: number, length?: number) {
@@ -85,13 +88,19 @@ export class MemoryEvidenceReader implements EvidenceReader {
 
   stream(offset = 0, length?: number) {
     const range = normalizeRange(this.size, offset, length);
-    const chunk = this.bytes.slice(range.offset, range.offset + range.length);
+    const source = this.bytes;
+    let position = range.offset;
+    const end = position + range.length;
     return new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(chunk);
-        controller.close();
-      }
-    });
+      pull(controller) {
+        if (position < end) {
+          const next = Math.min(end, position + MEMORY_STREAM_CHUNK_BYTES);
+          controller.enqueue(new Uint8Array(source.subarray(position, next)));
+          position = next;
+        }
+        if (position === end) controller.close();
+      },
+    }, { highWaterMark: 0 });
   }
 }
 

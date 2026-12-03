@@ -27,6 +27,7 @@ import { openSourceProjects } from "../src/config/openSource";
 const packageToProject = {
   "@ant-design/icons": "Ant Design Icons",
   "@ant-design/v5-patch-for-react-19": "Ant Design React 19 Patch",
+  "@noble/hashes": "noble-hashes",
   "@rc-component/qrcode": "rc-component QRCode",
   "@ts-evtx/core": "TS-EVTX",
   "@types/crypto-js": "DefinitelyTyped: CryptoJS",
@@ -41,6 +42,7 @@ const packageToProject = {
   bcryptjs: "bcrypt.js",
   cfb: "CFB",
   "crypto-js": "CryptoJS",
+  entities: "entities",
   exifr: "exifr",
   "heic-to": "heic-to",
   "opencc-js": "OpenCC JS",

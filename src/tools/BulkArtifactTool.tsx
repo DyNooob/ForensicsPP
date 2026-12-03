@@ -19,15 +19,173 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { ErrorNotice } from "../components/AnalysisNotice";
 import React from "react";
-import { AButton, ALinearProgress, InfoTable, PanelTitle, ToolPanelHeader } from "../components/ui";
-import { scanBulkArtifacts, type BulkScanResult } from "../features/bulk/analyzer";
+import { ErrorNotice, WarningNotice } from "../components/AnalysisNotice";
+import { AButton, ALinearProgress, ASelect, InfoTable, PanelTitle, ResponsiveDataTable, ToolPanelHeader } from "../components/ui";
+import type { BulkLocation, BulkScanResult } from "../features/bulk/analyzer";
+import type { BulkWorkerProgress, BulkWorkerRequest } from "../features/bulk/bulk.worker";
 import { useToolRuntime } from "../core/runtime";
 import { buildBulkEnvelope } from "../features/bulk/envelope";
 import { subscribeToolHandoff, takeToolHandoff } from "../core/toolHandoff";
-import { publishAnalysisResult } from "../features/analysis/resultStore";
-import { copy } from "../i18n";
-import { formatBytes } from "../utils/files";
+import { clearAnalysisResult, publishAnalysisResult } from "../features/analysis/resultStore";
+import type { Translation } from "../i18n";
+import { copyText } from "../utils/clipboard";
+import { downloadJsonFile, formatBytes } from "../utils/files";
+import { runWorkerTask } from "../utils/workerTask";
 
-export function BulkArtifactTool({t,active=true}:{t:(typeof copy)["zh"];active?:boolean}){const english=t.waiting==="Waiting";const[result,setResult]=React.useState<BulkScanResult|null>(null);const[progress,setProgress]=React.useState(0);const[filter,setFilter]=React.useState("");const input=React.useRef<HTMLInputElement|null>(null);const rt=useToolRuntime("bulk",active);const reqRef=React.useRef(0);const loading=rt.status==="running";const error=rt.error?.error??"";const load=async(file?:File)=>{if(!file||!active)return;const myReq=++reqRef.current;rt.cancel();setResult(null);setProgress(0);try{const r=await rt.run(({signal})=>scanBulkArtifacts(file,file.name,{signal,maxItems:10000,onProgress:(n,total)=>{if(myReq===reqRef.current)setProgress(total?n/total:0)}}),{stage:"bulk artifact scan",recovery:"reset"});if(myReq!==reqRef.current)return;setResult(r);publishAnalysisResult("bulk",buildBulkEnvelope(r,{}));}catch{}};const items=React.useMemo(()=>{const q=filter.trim().toLowerCase();return(result?.items??[]).filter(i=>!q||i.type.toLowerCase().includes(q)||i.value.toLowerCase().includes(q));},[result,filter]);const loadRef=React.useRef(load);loadRef.current=load;React.useEffect(()=>{if(!active)return;const consume=()=>{const h=takeToolHandoff("bulk");if(h)void loadRef.current(h.file)};consume();return subscribeToolHandoff("bulk",consume)},[active]);return <div className="tool-grid bulk-artifact-workbench"><div className="tool-panel wide-panel"><PanelTitle title={t.bulk_artifact_scanner}/><input ref={input} type="file" aria-hidden="true" tabIndex={-1} onChange={e=>{const f=e.currentTarget.files?.[0];e.currentTarget.value="";void load(f)}}/><div className="desktop-drop-zone" role="button" tabIndex={0} onClick={()=>input.current?.click()} onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();void load(e.dataTransfer.files?.[0])}}><strong>{result?.name??(t.open_any_large_file)}</strong><span>{result?`${formatBytes(result.scannedBytes)} / ${formatBytes(result.size)}`:(t.streaming_extraction_of_ioc_like_and_forensic_strings_with_byte_offsets)}</span></div><div className="action-row"><AButton variant="filled" onClick={()=>input.current?.click()}>{t.selectFile}</AButton><AButton variant="text" disabled={!loading&&!result&&!error} onClick={()=>{rt.reset();setResult(null);setProgress(0)}}>{t.clear}</AButton></div>{loading&&<><ALinearProgress/><small>{(progress*100).toFixed(1)}%</small></>}{error&&<ErrorNotice message={error} />}</div>{result&&<div className="tool-panel wide-panel"><ToolPanelHeader title={t.extracted_artifacts} subtitle={`${result.items.length}${result.truncated?"+":""}`}/><InfoTable rows={[[t.scanned,`${formatBytes(result.scannedBytes)} / ${formatBytes(result.size)}`],[t.encodings,"ASCII / UTF-16LE / UTF-16BE"],[t.counts,Object.entries(result.counts).map(([k,v])=>`${k}: ${v}`).join(" · ")||"--"],[t.truncated,result.truncated?"yes":"no"]]}/><input className="text-input" value={filter} onChange={e=>setFilter(e.currentTarget.value)} placeholder={t.filter_type_value}/><div className="table-scroll compact-scroll"><table className="data-table"><thead><tr><th>{t.stringOffset}</th><th>{t.componentType}</th><th>{t.stringEncoding}</th><th>{t.httpHeaderValue}</th><th>{t.regexContext}</th></tr></thead><tbody>{items.slice(0,5000).map((item,i)=><tr key={`${item.offset}-${item.type}-${i}`}><td>0x{item.offset.toString(16).toUpperCase()}</td><td>{item.type}</td><td>{item.encoding}</td><td>{item.value}</td><td>{item.context}</td></tr>)}</tbody></table></div></div>}</div>}
+const pageSize = 100;
+
+const hexadecimal = (offset: number) => `0x${offset.toString(16).toUpperCase()}`;
+const byteRange = ({ offset, endOffset }: BulkLocation) => `${hexadecimal(offset)}–${hexadecimal(endOffset - 1)}`;
+
+function Location({ location }: { location: BulkLocation }) {
+  return <div className="bulk-location"><code>{byteRange(location)}</code><small>{location.encoding}</small></div>;
+}
+
+export function BulkArtifactTool({ t, active = true }: { t: Translation; active?: boolean }) {
+  const [result, setResult] = React.useState<BulkScanResult | null>(null);
+  const [progress, setProgress] = React.useState(0);
+  const [filter, setFilter] = React.useState("");
+  const [kind, setKind] = React.useState("");
+  const [page, setPage] = React.useState(0);
+  const input = React.useRef<HTMLInputElement>(null);
+  const runtime = useToolRuntime("bulk", active);
+  const loading = runtime.status === "running";
+  const error = runtime.error?.error ?? "";
+
+  const clearResults = () => {
+    setResult(null);
+    setProgress(0);
+    setFilter("");
+    setKind("");
+    setPage(0);
+    clearAnalysisResult("bulk");
+  };
+
+  const load = async (file?: File) => {
+    if (!file || !active) return;
+    runtime.cancel();
+    clearResults();
+    const startedAt = new Date().toISOString();
+    try {
+      let requestId = 0;
+      const next = await runtime.run(context => {
+        requestId = context.requestId;
+        return runWorkerTask<BulkWorkerRequest, BulkScanResult, BulkWorkerProgress>({
+          createWorker: () => new Worker(new URL("../features/bulk/bulk.worker.ts", import.meta.url), { type: "module" }),
+          request: { file },
+          signal: context.signal,
+          onProgress: ({ bytes, total }) => runtime.commit(requestId, () => setProgress(total ? bytes / total : 0)),
+        });
+      }, { stage: "bulk artifact scan", recovery: "reset" });
+      runtime.commit(requestId, () => {
+        setResult(next);
+        publishAnalysisResult("bulk", buildBulkEnvelope(next, { startedAt, completedAt: new Date().toISOString() }), [file]);
+      });
+    } catch {
+      // The runtime exposes scan errors and discards canceled scans.
+    }
+  };
+
+  const loadRef = React.useRef(load);
+  loadRef.current = load;
+  React.useEffect(() => {
+    if (!active) return;
+    const consume = () => {
+      const handoff = takeToolHandoff("bulk");
+      if (handoff) void loadRef.current(handoff.file);
+    };
+    consume();
+    return subscribeToolHandoff("bulk", consume);
+  }, [active]);
+
+  const items = React.useMemo(() => {
+    const query = filter.trim().toLowerCase();
+    return (result?.items ?? []).filter((item) => {
+      if (kind && item.type !== kind) return false;
+      if (!query) return true;
+      const locations = item.alternateLocation ? [item, item.alternateLocation] : [item];
+      return item.type.toLowerCase().includes(query) || item.value.toLowerCase().includes(query) ||
+        locations.some((location) => [String(location.offset), byteRange(location), location.encoding]
+          .some((value) => value.toLowerCase().includes(query)));
+    });
+  }, [result, filter, kind]);
+  const start = page * pageSize;
+  const end = Math.min(start + pageSize, items.length);
+  const filtered = Boolean(kind || filter.trim());
+
+  const exportFiltered = () => {
+    if (!result) return;
+    const counts: BulkScanResult["counts"] = {};
+    for (const item of items) counts[item.type] = (counts[item.type] ?? 0) + 1;
+    downloadJsonFile("bulk-artifacts-filtered.json", {
+      ...result, items, counts, filter: { text: filter.trim(), type: kind }, totalItemCount: result.items.length,
+    });
+  };
+
+  return <div className="tool-grid bulk-artifact-workbench">
+    <div className="tool-panel wide-panel">
+      <PanelTitle title={t.bulk_artifact_scanner} />
+      <input ref={input} type="file" aria-hidden="true" tabIndex={-1} onChange={(event) => {
+        const file = event.currentTarget.files?.[0];
+        event.currentTarget.value = "";
+        void load(file);
+      }} />
+      <button type="button" className="desktop-drop-zone" onClick={() => input.current?.click()}
+        onDragOver={(event) => event.preventDefault()} onDrop={(event) => {
+          event.preventDefault();
+          void load(event.dataTransfer.files?.[0]);
+        }}>
+        <strong>{result?.name ?? t.open_any_large_file}</strong>
+        <span>{result ? `${formatBytes(result.scannedBytes)} / ${formatBytes(result.size)}` : t.streaming_extraction_of_ioc_like_and_forensic_strings_with_byte_offsets}</span>
+      </button>
+      <div className="action-row">
+        <AButton variant="filled" onClick={() => input.current?.click()}>{t.selectFile}</AButton>
+        <AButton variant="text" disabled={!loading && !result && !error} onClick={() => {
+          runtime.reset();
+          clearResults();
+        }}>{loading ? t.binary_strings_cancel : t.clear}</AButton>
+      </div>
+      {loading && <><ALinearProgress /><small>{(progress * 100).toFixed(1)}%</small></>}
+      {error && <ErrorNotice message={error} />}
+    </div>
+    {result && <div className="tool-panel wide-panel bulk-result-panel">
+      <ToolPanelHeader title={t.extracted_artifacts} subtitle={result.items.length.toLocaleString()}
+        actions={<AButton variant="outlined" onClick={() => downloadJsonFile("bulk-artifacts.json", result)}>{t.exportJson}</AButton>} />
+      <InfoTable rows={[
+        [t.bulkCoveredPrefix, `${formatBytes(result.scannedBytes)} / ${formatBytes(result.size)}`],
+        [t.counts, Object.entries(result.counts).map(([label, count]) => `${label} (${count})`).join(" · ") || "--"],
+      ]} />
+      {result.truncated && <WarningNotice text={t.bulkItemLimit.replace("{limit}", result.itemLimit.toLocaleString())}
+        english={t.waiting === "Waiting"} />}
+      <div className="bulk-result-filters">
+        <input className="text-input" value={filter} aria-label={t.bulkFilter} placeholder={t.bulkFilter}
+          onChange={(event) => { setFilter(event.currentTarget.value); setPage(0); }} />
+        <ASelect aria-label={t.componentType} value={kind} onChange={(value) => { setKind(String(value)); setPage(0); }} options={[
+          { value: "", label: t.all }, ...Object.entries(result.counts).filter(([, count]) => count > 0)
+            .map(([value, count]) => ({ value, label: `${value} (${count})` }))
+        ]} />
+      </div>
+      {filtered && <div className="action-row"><AButton variant="outlined" onClick={exportFiltered}>{t.bulkExportFiltered}</AButton></div>}
+      {items.length ? <>
+        <ResponsiveDataTable className="bulk-results-table"
+          headings={[t.httpHeaderValue, t.bulkByteRange, t.componentType, t.regexContext]}
+          rows={items.slice(start, end).map((item, index) => ({
+            key: start + index,
+            cells: [
+              <>{item.value} <AButton variant="text" size="small" onClick={() => void copyText(item.value)}>{t.copy}</AButton></>,
+              <><Location location={item} />
+                {item.alternateLocation && <><Location location={item.alternateLocation} /><small>{t.bulkAmbiguousEncoding}</small></>}</>,
+              item.type,
+              <details><summary>{t.bulkShowContext}</summary><div className="bulk-context">{item.context}</div></details>,
+            ],
+          }))} />
+        <div className="button-row bulk-pagination">
+          <span role="status">{start + 1}–{end} / {items.length.toLocaleString()}</span>
+          <AButton disabled={!page} onClick={() => setPage(page - 1)}>{t.previous}</AButton>
+          <AButton disabled={end === items.length} onClick={() => setPage(page + 1)}>{t.next}</AButton>
+        </div>
+      </> : <div className="empty-state">{filtered ? t.no_matching_entries : t.bulkNoArtifacts}</div>}
+    </div>}
+  </div>;
+}

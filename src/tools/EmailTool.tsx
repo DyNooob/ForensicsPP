@@ -33,10 +33,10 @@ import {
 import { buildEmailEnvelope } from "../features/email/envelope";
 import { isMsgFile } from "../features/email/msg";
 import { useStaleRunGuard } from "../core/runtime";
-import { publishAnalysisResult } from "../features/analysis/resultStore";
+import { clearAnalysisResult, publishAnalysisResult } from "../features/analysis/resultStore";
 import { copy } from "../i18n";
 import type { EmailAnalysis } from "../models";
-import { downloadBlob, downloadTextFile, formatBytes, limitReportText } from "../utils/files";
+import { downloadBlob, downloadJsonFile, downloadTextFile, formatBytes, limitReportText } from "../utils/files";
 import { hashBytesInWorker } from "../features/hash/task";
 import { useToolWorkspace } from "../utils/useToolWorkspace";
 import { runWorkerTask } from "../utils/workerTask";
@@ -132,6 +132,7 @@ Attachment: invoice.js
 
 export function EmailTool({ t, active = true }: { t: (typeof copy)["zh"]; active?: boolean }) {
   const [input, setInput] = React.useState("");
+  const originalEml = React.useRef<File | null>(null);
   const [sourceFormat, setSourceFormat] = React.useState<"eml" | "msg">("eml");
   const [sourceBytes, setSourceBytes] = React.useState<Uint8Array | null>(null);
   const [parsed, setParsed] = React.useState<EmailAnalysis | null>(null);
@@ -186,6 +187,7 @@ export function EmailTool({ t, active = true }: { t: (typeof copy)["zh"]; active
     if (!source.trim() || !active) return;
     if (new TextEncoder().encode(source).byteLength > MAX_EMAIL_TEXT_INPUT_BYTES) {
       setParsed(null);
+      clearAnalysisResult("email");
       setError(t.pasted_email_text_is_limited_to_16_mib);
       return;
     }
@@ -209,6 +211,7 @@ export function EmailTool({ t, active = true }: { t: (typeof copy)["zh"]; active
       if (caught instanceof DOMException && caught.name === "AbortError") return;
       if (abortRef.current === controller && active) {
         setParsed(null);
+        clearAnalysisResult("email");
         setError(caught instanceof Error ? caught.message : String(caught));
       }
     } finally {
@@ -229,9 +232,11 @@ export function EmailTool({ t, active = true }: { t: (typeof copy)["zh"]; active
     setDropActive(false);
     setLoading(true);
     setInput("");
+    originalEml.current = null;
     setSourceBytes(null);
     setSourceFormat("eml");
     setParsed(null);
+    clearAnalysisResult("email");
     resetAttachmentHashes();
     setBodyMode("text");
     if (file.size > EMAIL_FILE_LIMIT) {
@@ -255,7 +260,7 @@ export function EmailTool({ t, active = true }: { t: (typeof copy)["zh"]; active
           setParsed(result.analysis);
           setError("");
           workspace.save(persistableEmailWorkspace({ input: result.source, sourceFormat: "msg", sourceBytes: bytes, parsed: result.analysis }));
-          publishAnalysisResult("email", buildEmailEnvelope(result.analysis, { sourceName: file.name, sourceSize: file.size, format: "msg" }));
+          publishAnalysisResult("email", buildEmailEnvelope(result.analysis, { sourceName: file.name, sourceSize: file.size, format: "msg" }), [file]);
         });
       } else {
         const source = new TextDecoder().decode(bytes);
@@ -263,11 +268,12 @@ export function EmailTool({ t, active = true }: { t: (typeof copy)["zh"]; active
         if (abortRef.current !== controller || controller.signal.aborted) return;
         guard.commit(requestId, () => {
           setInput(source);
+          originalEml.current = file;
           setSourceBytes(null);
           setSourceFormat("eml");
           setParsed(result.analysis);
           workspace.save(persistableEmailWorkspace({ input: source, sourceFormat: "eml", sourceBytes: null, parsed: result.analysis }));
-          publishAnalysisResult("email", buildEmailEnvelope(result.analysis, { sourceName: file.name, sourceSize: file.size, format: "eml" }));
+          publishAnalysisResult("email", buildEmailEnvelope(result.analysis, { sourceName: file.name, sourceSize: file.size, format: "eml" }), [file]);
         });
       }
     } catch (caught) {
@@ -303,9 +309,11 @@ export function EmailTool({ t, active = true }: { t: (typeof copy)["zh"]; active
     abortRef.current = null;
     setLoading(false);
     setInput("");
+    originalEml.current = null;
     setSourceFormat("eml");
     setSourceBytes(null);
     setParsed(null);
+    clearAnalysisResult("email");
     resetAttachmentHashes();
     setError("");
     setBodyMode("text");
@@ -333,6 +341,8 @@ export function EmailTool({ t, active = true }: { t: (typeof copy)["zh"]; active
     if (sourceFormat === "msg" && sourceBytes) {
       const bytes = sourceBytes.slice();
       downloadBlob(`email-source-${Date.now()}.msg`, new Blob([bytes.buffer], { type: "application/vnd.ms-outlook" }));
+    } else if (originalEml.current) {
+      downloadBlob(originalEml.current.name, originalEml.current);
     } else if (input.trim()) downloadTextFile(`email-source-${Date.now()}.eml`, input, "message/rfc822;charset=utf-8");
   };
 
@@ -440,7 +450,7 @@ export function EmailTool({ t, active = true }: { t: (typeof copy)["zh"]; active
         <div className="action-row">
           <AButton variant="filled" onClick={() => inputRef.current?.click()}>{t.selectFile}</AButton>
           <AButton variant="outlined" disabled={!input.trim() || loading || sourceFormat === "msg"} onClick={() => void parseSource()}>{t.parse}</AButton>
-          <AButton variant="text" onClick={() => { setInput(EMAIL_SAMPLE); void parseSource(EMAIL_SAMPLE); }}>{t.load_sample}</AButton>
+          <AButton variant="text" onClick={() => { originalEml.current = null; setInput(EMAIL_SAMPLE); void parseSource(EMAIL_SAMPLE); }}>{t.load_sample}</AButton>
           <AButton variant="text" disabled={!input.trim() || (sourceFormat === "msg" && !sourceBytes)} onClick={downloadRawEmail}>{sourceFormat.toUpperCase()}</AButton>
           <AButton variant="text" disabled={!input.trim() && !parsed && !error && !loading} onClick={clearEmail}>{t.clear}</AButton>
         </div>
@@ -454,6 +464,7 @@ export function EmailTool({ t, active = true }: { t: (typeof copy)["zh"]; active
                 setError(t.pasted_email_text_is_limited_to_16_mib);
                 return;
               }
+              originalEml.current = null;
               setInput(next);
               setParsed(null);
               setError("");
@@ -496,7 +507,10 @@ export function EmailTool({ t, active = true }: { t: (typeof copy)["zh"]; active
           </div>
 
           <div className="tool-panel wide-panel email-route-panel">
-            <PanelTitle title={t.receivedChain} />
+            <ToolPanelHeader title={t.receivedChain} actions={<AButton variant="outlined" disabled={!parsed.receivedHops.length}
+              onClick={() => downloadJsonFile("email-received-chain.json", {
+                messageId: emailSummaryValue(parsed, "Message-ID"), hops: parsed.receivedHops
+              })}>{t.exportJson}</AButton>} />
             {parsed.receivedHops.length ? (
               <div className="table-scroll compact-scroll">
                 <table className="data-table">

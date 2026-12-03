@@ -22,6 +22,7 @@
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { createHash } from "node:crypto";
+import { unpackLookupPackScript } from "./lookup-pack-script.mjs";
 import { unzipSync } from "fflate";
 
 const index = process.argv.indexOf("--package");
@@ -44,7 +45,8 @@ const sources = JSON.parse(await readFile(new URL("../src/features/lookup/dataSo
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const validated = [];
 for (const source of Object.values(sources)) {
-  const bytes = files[prefix + source.path];
+  const script = files[`${prefix}${source.path}.js`];
+  const bytes = script ? unpackLookupPackScript(script, source.bytes) : files[prefix + source.path];
   if (!bytes || bytes.length !== source.bytes || digest(bytes) !== source.sha256) throw new Error(`Pinned lookup input mismatch: ${source.path}`);
   validated.push([join("release/lookup-data", source.sha256), bytes]);
 }
@@ -54,4 +56,4 @@ validated.push(["release/offline-inputs/heic-sources.tar.gz", codec]);
 await mkdir("release/lookup-data", { recursive: true });
 await mkdir("release/offline-inputs", { recursive: true });
 for (const [path, bytes] of validated) await writeFile(path, bytes);
-console.log("Prepared three pinned lookup inputs and HEIC corresponding sources from the local archive. No downloads performed.");
+console.log(`Prepared ${Object.keys(sources).length} pinned lookup inputs and HEIC corresponding sources from the local archive. No downloads performed.`);

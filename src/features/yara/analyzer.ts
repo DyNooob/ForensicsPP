@@ -22,6 +22,14 @@
 import type { YaraBatchRow, YaraRuleDef, YaraRuleResult, YaraScanResult, YaraStringDef, YaraStringHit } from "../../models";
 import { hexPreview, previewText } from "../../utils/binary";
 import { formatBytes } from "../../utils/files";
+import { readYaraRuleDefinitions } from "./ruleSource";
+
+export const MAX_YARA_SAMPLE_BYTES = 32 * 1024 * 1024;
+export const YARA_ENGINE_MATCH_LIMIT = 16_384;
+export const YARA_OFFSET_LIMIT = 200;
+const YARA_CONTEXT_LIMIT = 12;
+
+export type YaraSample = { sourceBytes: number; sampleOffset: number };
 
 export type YaraXPatternMatch = { offset: number; length: number; xorKey?: number };
 export type YaraXPattern = {
@@ -46,82 +54,72 @@ export type YaraXScanOutput = {
   matches: YaraXRuleMatch[];
 };
 
-function splitYaraRules(ruleText: string): YaraRuleDef[] {
-  const rules: YaraRuleDef[] = [];
-  const regex = /\b(?:private\s+|global\s+)?rule\s+([A-Za-z_][\w]*)\s*([^{}]*)\{/g;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(ruleText))) {
-    const name = match[1];
-    const tagText = match[2] ?? "";
-    let cursor = regex.lastIndex;
-    let depth = 1;
-    while (cursor < ruleText.length && depth > 0) {
-      const char = ruleText[cursor];
-      if (char === "{") depth += 1;
-      if (char === "}") depth -= 1;
-      cursor += 1;
-    }
-    const body = ruleText.slice(regex.lastIndex, cursor - 1);
-    regex.lastIndex = cursor;
-    rules.push(parseYaraRuleBody(name, tagText, body));
-  }
-  return rules;
+function hitContext(data: Uint8Array, { offset, length }: YaraXPatternMatch) {
+  const start = Math.max(0, offset - 32);
+  const end = Math.min(data.length, offset + Math.min(Math.max(1, length), 128) + 48);
+  const bytes = data.subarray(start, end);
+  return previewText(bytes, 180).replace(/\s+/g, " ").trim() || hexPreview(bytes, 96);
 }
 
-function parseYaraRuleBody(name: string, tagText: string, body: string): YaraRuleDef {
-  const normalizedBody = body.replace(/\s+(?=(?:meta|strings|condition)\s*:)/gi, "\n");
-  const section = (label: string) => normalizedBody.match(new RegExp(`${label}:([\\s\\S]*?)(?=\\n\\s*(?:meta|string|condition)s?:|$)`, "i"))?.[1] ?? "";
-  const meta = Array.from(section("meta").matchAll(/([A-Za-z_]\w*)\s*=\s*("(?:\\"|[^"])*"|-?\d+(?:\.\d+)?|true|false)/gi))
-    .map((item) => [item[1], item[2].replace(/^"|"$/g, "")] as [string, string]);
-  const strings: YaraStringDef[] = [];
-  const definitions = section("strings").matchAll(/(\$[A-Za-z_][\w]*)\s*=\s*("(?:\\"|[^"])*"|\{[^}]+\}|\/(?:\\\/|[^/])+\/)([\s\S]*?)(?=\s+\$[A-Za-z_][\w]*\s*=|$)/g);
-  for (const item of definitions) {
-    const id = item[1];
-    const value = item[2].trim();
-    const modifiers = item[3].trim().split(/\s+/).filter(Boolean);
-    if (value.startsWith('"')) strings.push({ id, kind: "text", pattern: value.slice(1, -1).replace(/\\"/g, '"'), modifiers });
-    else if (value.startsWith("{")) strings.push({ id, kind: "hex", pattern: value.slice(1, -1).trim(), modifiers });
-    else strings.push({ id, kind: "regex", pattern: value.slice(1, -1), modifiers });
-  }
-  return {
-    name,
-    namespace: "default",
-    tags: tagText.split(":").slice(1).join(":").trim().split(/\s+/).filter(Boolean),
-    meta,
-    strings,
-    condition: section("condition").trim(),
-    errors: []
-  };
+function hexOffset(offset: number) {
+  return `0x${offset.toString(16).toUpperCase()}`;
 }
 
-function hitContexts(data: Uint8Array, matches: YaraXPatternMatch[]) {
-  return matches.slice(0, 12).map(({ offset, length }) => {
-    const start = Math.max(0, offset - 32);
-    const end = Math.min(data.length, offset + Math.max(1, length) + 48);
-    const bytes = data.slice(start, end);
-    const text = previewText(bytes, 180).replace(/\s+/g, " ").trim();
-    return `0x${offset.toString(16).toUpperCase()}: ${text || hexPreview(bytes, 96)}`;
-  });
-}
-
-function displayPattern(definition: YaraStringDef | undefined, pattern: YaraXPattern) {
-  if (!definition) return pattern.identifier;
+export function displayYaraPattern(definition: YaraStringDef) {
   if (definition.kind === "hex") return `{ ${definition.pattern} }`;
-  if (definition.kind === "regex") return `/${definition.pattern}/`;
+  if (definition.kind === "regex") return `/${definition.pattern}/${definition.regexFlags ?? ""}`;
   return definition.pattern;
 }
 
-function matchedRuleResult(rule: YaraRuleDef, match: YaraXRuleMatch, data: Uint8Array): YaraRuleResult {
-  const definitionById = new Map(rule.strings.map((item) => [item.id, item]));
+const metadataDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function displayMetadata(value: unknown) {
+  if (!Array.isArray(value)) return String(value);
+  const bytes = Uint8Array.from(value);
+  try {
+    return metadataDecoder.decode(bytes);
+  } catch {
+    return Array.from(bytes, byte => `\\x${byte.toString(16).padStart(2, "0").toUpperCase()}`).join("");
+  }
+}
+
+function matchedRuleResult(rule: YaraRuleDef, match: YaraXRuleMatch, data: Uint8Array, coverage: YaraScanResult["coverage"]): YaraRuleResult {
+  const patternKey = (id: string, kind: string) => `${id}:${kind === "regexp" ? "regex" : kind}`;
+  const definitions = new Map<string, YaraStringDef[]>();
+  for (const definition of rule.strings) {
+    const key = patternKey(definition.id, definition.kind);
+    const group = definitions.get(key) ?? [];
+    group.push(definition);
+    definitions.set(key, group);
+  }
+  const reported = new Map<string, number>();
+  for (const pattern of match.patterns) {
+    const key = patternKey(pattern.identifier, pattern.kind);
+    reported.set(key, (reported.get(key) ?? 0) + 1);
+  }
+  const positions = new Map<string, number>();
   const hits: YaraStringHit[] = match.patterns.map((pattern) => {
-    const matches = pattern.matches.slice(0, 200);
+    const key = patternKey(pattern.identifier, pattern.kind);
+    const candidates = definitions.get(key);
+    const index = positions.get(key) ?? 0;
+    positions.set(key, index + 1);
+    // The scanner omits patterns without occurrences, so a lone hit from several anonymous
+    // declarations of the same kind cannot be attributed to one of those declarations.
+    const definition = candidates?.length === reported.get(key) ? candidates?.[index] : undefined;
+    const matches = pattern.matches.slice(0, YARA_OFFSET_LIMIT).map((entry, index) => ({
+      offset: entry.offset + coverage.sampleOffset,
+      length: entry.length,
+      ...(index < YARA_CONTEXT_LIMIT ? { context: hitContext(data, entry) } : {})
+    }));
     return {
       id: pattern.identifier,
-      pattern: displayPattern(definitionById.get(pattern.identifier), pattern),
-      count: matches.length,
+      pattern: definition ? displayYaraPattern(definition) : pattern.identifier,
+      count: pattern.matches.length,
+      countIsLowerBound: coverage.countConditionsMayBeLimited && pattern.matches.length >= coverage.engineMatchLimit,
       offsets: matches.map((item) => item.offset),
-      preview: matches.map((item) => `0x${item.offset.toString(16).toUpperCase()}`).join(", ") || "--",
-      contexts: hitContexts(data, matches)
+      matches,
+      preview: matches.map((item) => hexOffset(item.offset)).join(", ") || "--",
+      contexts: matches.flatMap(item => item.context ? [`${hexOffset(item.offset)}: ${item.context}`] : [])
     };
   });
   return {
@@ -129,10 +127,12 @@ function matchedRuleResult(rule: YaraRuleDef, match: YaraXRuleMatch, data: Uint8
       ...rule,
       namespace: match.namespace || rule.namespace,
       tags: match.tags,
-      meta: match.metadata.map((item) => [item.identifier, String(item.value)] as [string, string])
+      meta: match.metadata.map(item => [item.identifier, displayMetadata(item.value)]),
+      ...(match.isPrivate ? { isPrivate: true } : {}),
+      ...(match.isGlobal ? { isGlobal: true } : {})
     },
     matched: true,
-    score: `${hits.filter((item) => item.count > 0).length}/${hits.length}`,
+    score: `${hits.filter(item => item.count > 0).length}/${rule.strings.length || hits.length}`,
     hits,
     condition: rule.condition,
     errors: []
@@ -143,27 +143,34 @@ function unmatchedRuleResult(rule: YaraRuleDef): YaraRuleResult {
   return {
     rule,
     matched: false,
-    score: `0/${rule.strings.length}`,
-    hits: rule.strings.map((item) => ({
-      id: item.id,
-      pattern: item.kind === "hex" ? `{ ${item.pattern} }` : item.kind === "regex" ? `/${item.pattern}/` : item.pattern,
-      count: 0,
-      offsets: [],
-      preview: "--",
-      contexts: []
-    })),
+    score: "—",
+    hits: [],
     condition: rule.condition,
     errors: []
   };
 }
 
-export function normalizeYaraXScan(ruleText: string, data: Uint8Array, name: string, output: YaraXScanOutput, compilerWarnings: string[] = []): YaraScanResult {
-  const definitions = splitYaraRules(ruleText);
+export function normalizeYaraXScan(
+  ruleText: string,
+  data: Uint8Array,
+  name: string,
+  output: YaraXScanOutput,
+  compilerWarnings: string[] = [],
+  sample: YaraSample = { sourceBytes: data.length, sampleOffset: 0 }
+): YaraScanResult {
+  if (!output.valid) throw new Error(output.errors?.join("\n") || "YARA-X could not complete the scan.");
+  const coverage = {
+    ...sample,
+    scannedBytes: data.length,
+    engineMatchLimit: YARA_ENGINE_MATCH_LIMIT,
+    countConditionsMayBeLimited: data.length >= YARA_ENGINE_MATCH_LIMIT
+  };
+  const definitions = readYaraRuleDefinitions(ruleText);
   const definitionByName = new Map(definitions.map((rule) => [rule.name, rule]));
   const matchByName = new Map(output.matches.map((match) => [match.identifier, match]));
   const results = definitions.map((rule) => {
     const match = matchByName.get(rule.name);
-    return match ? matchedRuleResult(rule, match, data) : unmatchedRuleResult(rule);
+    return match ? matchedRuleResult(rule, match, data, coverage) : unmatchedRuleResult(rule);
   });
   for (const match of output.matches) {
     if (definitionByName.has(match.identifier)) continue;
@@ -171,15 +178,17 @@ export function normalizeYaraXScan(ruleText: string, data: Uint8Array, name: str
       name: match.identifier,
       namespace: match.namespace || "default",
       tags: match.tags,
-      meta: match.metadata.map((item) => [item.identifier, String(item.value)]),
+      meta: [],
       strings: [],
       condition: "",
       errors: []
-    }, match, data));
+    }, match, data, coverage));
   }
 
-  const warnings = [...compilerWarnings, ...(output.warnings ?? []), ...(output.errors ?? [])];
+  const warnings = [...new Set([...compilerWarnings, ...(output.warnings ?? []), ...(output.errors ?? [])])];
   const matched = results.filter((item) => item.matched);
+  const hits = matched.flatMap(item => item.hits);
+  const hitCount = hits.reduce((sum, hit) => sum + hit.count, 0);
   return {
     rows: [
       ["Sample", name],
@@ -187,14 +196,15 @@ export function normalizeYaraXScan(ruleText: string, data: Uint8Array, name: str
       ["Engine", "YARA-X"],
       ["Rules", String(results.length)],
       ["Matched", String(matched.length)],
-      ["Pattern hits", String(matched.reduce((sum, item) => sum + item.hits.reduce((count, hit) => count + hit.count, 0), 0))],
+      ["Pattern hits", `${hitCount}${hits.some(hit => hit.countIsLowerBound) ? "+" : ""}`],
       ["Warnings", String(warnings.length)]
     ],
     results,
     findings: matched.length
       ? [{ level: "info", title: "YARA rules matched", detail: matched.map((item) => item.rule.name).join(", ") }]
       : [{ level: "info", title: "No YARA rule matched", detail: `${results.length} rule(s) scanned.` }],
-    warnings
+    warnings,
+    coverage
   };
 }
 
@@ -204,15 +214,17 @@ export function yaraHitsToCsv(results: YaraRuleResult[]) {
     return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
   };
   return [
-    ["rule", "matched", "string_id", "pattern", "count", "offsets", "contexts"].join(","),
+    ["rule", "matched", "string_id", "pattern", "count", "offsets", "contexts", "count_is_lower_bound", "retained_offsets"].join(","),
     ...results.flatMap((result) => result.hits.map((hit) => [
       result.rule.name,
       result.matched ? "yes" : "no",
       hit.id,
-      hit.pattern,
+      /^\s*[=+@-]/.test(hit.pattern) ? `'${hit.pattern}` : hit.pattern,
       hit.count,
       hit.preview,
-      hit.contexts.join(" | ")
+      hit.contexts.join(" | "),
+      hit.countIsLowerBound ? "yes" : "no",
+      hit.offsets.length
     ].map(escape).join(",")))
   ].join("\n");
 }

@@ -104,6 +104,7 @@ export function useAppearance() {
   };
 
   const resetThemeAppearance = () => {
+    setThemeMode("light");
     const fallback = themePresets[0].hex;
     setThemeColor(fallback);
   };

@@ -19,22 +19,33 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { readFile, writeFile, mkdir, rm } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, mkdtemp, rm, readdir } from 'node:fs/promises';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { strFromU8, unzipSync } from 'fflate';
 await mkdir('tmp', { recursive: true });
-import {launchSmokeBrowser,prepareSmokePage,serveSmokeDist} from './browser-smoke.mjs';
+import {clickLabel,launchSmokeBrowser,prepareSmokePage,serveSmokeDist,verifyHomeTextActions,verifyCodecWorkflow,verifyEvidenceWorkflow,verifyFileIntakeWorkflow,verifyFrameInspectorKeyboard,verifyPcapFrameNavigation,verifyPcapIpv6Endpoints,verifyPcapPublicEndpoints,verifyPcapUdpConversations,verifyTcpDns,verifyTcpStreamSelection,verifySqliteInputWorkflow,verifySqliteWideRows} from './browser-smoke.mjs';
 import {TOOL_SLUG} from '../src/seo/toolRoutes.mjs';
 const source=await readFile('src/config/app.ts','utf8');const defs=source.slice(source.indexOf('const toolDefinitions = ['),source.indexOf('] as const;'));
-const ids=defs.split('\n').filter(l=>l.includes('{ id: "')&&!l.includes('hidden: true')).map(l=>/id: "([^"]+)"/.exec(l)?.[1]).filter(Boolean);
+const configuredIds=defs.split('\n').filter(l=>l.includes('{ id: "')&&!l.includes('hidden: true')).map(l=>/id: "([^"]+)"/.exec(l)?.[1]).filter(Boolean);
 const server = process.env.USABILITY_URL ? null : await serveSmokeDist(resolve('dist'));
 const base=process.env.USABILITY_URL || server.base;const prefix='usability';
 const browser=await launchSmokeBrowser();const page=await prepareSmokePage(browser);const results=[];
-try{for(const viewport of (process.env.USABILITY_FLOWS_ONLY ? [] : [{width:1280,height:640},{width:390,height:844}])){
+try {
+await page.setViewport({ width: 1280, height: 900 });
+await page.goto(base + '/', { waitUntil: 'domcontentloaded' });
+await page.waitForSelector('.tool-nav [data-tool-nav-id]');
+const ids = await page.$$eval('.tool-nav [data-tool-nav-id]', (items) => items.map((item) => item.dataset.toolNavId));
+assert.deepEqual([...ids].sort(), [...configuredIds].sort(), 'The ordered audit must visit every visible tool once');
+for(const viewport of (process.env.USABILITY_FLOWS_ONLY ? [] : [
+ {width:1280,height:640}, {width:768,height:900}, {width:390,height:844}, {width:320,height:740},
+])){
  await page.setViewport(viewport);
  for(const id of ids){
  try{
- await page.goto(`${base}/${id==='home'?'':`tools/${TOOL_SLUG[id]||id}/`}`,{waitUntil:'networkidle2',timeout:30000});
+ await page.goto(`${base}/${id==='home'?'':`tools/${TOOL_SLUG[id]||id}/`}`,{waitUntil:'domcontentloaded',timeout:30000});
  await page.waitForSelector(`[data-tool-id="${id}"]:not([hidden])`);
  await page.waitForFunction(()=>!document.querySelector('.tool-loading-state'));
  await page.evaluate(()=>{
@@ -47,24 +58,560 @@ try{for(const viewport of (process.env.USABILITY_FLOWS_ONLY ? [] : [{width:1280,
  });
  await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
  const state=await page.evaluate(()=>({overflow:document.documentElement.scrollWidth-document.documentElement.clientWidth,editors:[...document.querySelectorAll('[data-tool-id]:not([hidden]) textarea')].filter(e=>e.getBoundingClientRect().width).map(e=>({class:e.className,readonly:e.readOnly,valueLength:e.value.length,height:Math.round(e.getBoundingClientRect().height),lineHeight:parseFloat(getComputedStyle(e).lineHeight),scrollHeight:e.scrollHeight,auto:e.dataset.autoSize})),error:document.querySelector('.tool-error-state')?.textContent}));
- results.push({id,viewport,...state});
+ const toolbarIssues = await page.evaluate(() => {
+   const issues = [];
+   for (const selector of ['.tool-topbar', '.home-category-tabs']) {
+     const container = document.querySelector(selector);
+     if (!container) continue;
+     const bounds = container.getBoundingClientRect();
+     const controls = [...container.querySelectorAll('button, a[href]')].map((element) => ({
+       rect: element.getBoundingClientRect(),
+       label: element.getAttribute('aria-label') || element.textContent.trim(),
+     })).filter(({ rect }) => rect.width && rect.height);
+     for (const [index, { rect, label }] of controls.entries()) {
+       if (rect.left < Math.max(bounds.left, 0) - 1 || rect.right > Math.min(bounds.right, innerWidth) + 1) {
+         issues.push(`${selector}: ${label} extends outside its container`);
+       }
+       for (const other of controls.slice(index + 1)) {
+         if (Math.min(rect.right, other.rect.right) - Math.max(rect.left, other.rect.left) > 1 &&
+             Math.min(rect.bottom, other.rect.bottom) - Math.max(rect.top, other.rect.top) > 1) {
+           issues.push(`${selector}: ${label} overlaps ${other.label}`);
+         }
+       }
+     }
+   }
+   return issues;
+ });
+ results.push({id,viewport,...state,toolbarIssues});
  if(['http','json'].includes(id)&&viewport.width===1280)await page.screenshot({path:`tmp/ui-${prefix}-${id}.png`,fullPage:true});
  }catch(e){results.push({id,viewport,error:e.message})}
  }
  console.log(prefix,viewport.width,'complete');await writeFile(`tmp/ui-editors-${prefix}.json`,JSON.stringify(results,null,2));
 }console.log(JSON.stringify({tools:ids.length,cases:results.length,errors:results.filter(r=>r.error),small:results.flatMap(r=>r.editors?.filter(e=>e.height<e.lineHeight*5&&!e.readonly).map(e=>({id:r.id,viewport:r.viewport,...e}))||[])}));
 
-assert.equal(results.filter(r => r.error || r.overflow > 1 || r.editors?.some(e => e.valueLength > 1000 && !e.readonly && e.height < 150)).length, 0, 'all visible editors must remain readable at both viewport sizes');
+assert.deepEqual(results.filter(r => r.error || r.overflow > 1 || r.toolbarIssues?.length || r.editors?.some(e => e.valueLength > 1000 && !e.readonly && e.height < 150)), [], 'tool controls and editors must fit at every tested viewport size');
+await verifyToolNavigation(page, base);
+await verifyToolResultDetails(page, base);
+await verifyAnalysisVisuals(page, base);
+await verifyFrameInspectorKeyboard(page, () => page.goto(`${base}/tools/${TOOL_SLUG.pcap}/`));
+await verifyTcpStreamSelection(page, () => page.goto(`${base}/tools/${TOOL_SLUG.pcap}/`));
+await verifyPcapFrameNavigation(page, () => page.goto(`${base}/tools/${TOOL_SLUG.pcap}/`));
+await verifyPcapIpv6Endpoints(page, () => page.goto(`${base}/tools/${TOOL_SLUG.pcap}/`));
+await verifyPcapPublicEndpoints(page, () => page.goto(`${base}/tools/${TOOL_SLUG.pcap}/`));
+await verifyPcapUdpConversations(page, () => page.goto(`${base}/tools/${TOOL_SLUG.pcap}/`));
+await verifyTcpDns(page, () => page.goto(`${base}/tools/${TOOL_SLUG.pcap}/`));
+await verifyCoverageAndCaseCapacity(browser, base);
+await page.goto(`${base}/tools/${TOOL_SLUG.codec || 'codec'}/`, { waitUntil: 'networkidle2' });
+await verifyCodecWorkflow(page);
 await verifyClipboardAndImage(page, base);
-}finally{await browser.close(); await server?.close()}
+await page.goto(base + '/', { waitUntil: 'networkidle2' });
+await verifyFileIntakeWorkflow(page);
+await verifySqliteInputWorkflow(page, () => page.goto(base + '/', { waitUntil: 'networkidle2' }));
+await verifySqliteWideRows(page);
+await page.goto(`${base}/tools/${TOOL_SLUG.binary}/`, { waitUntil: 'networkidle2' });
+await verifyEvidenceWorkflow(page);
+}finally{await page.close(); await browser.close(); await server?.close()}
 
+async function verifyToolNavigation(page, base) {
+  const palette = '.command-panel';
+  const search = '.command-search';
+  const activeOptionId = () => page.$eval(search, (input) => document.getElementById(input.getAttribute('aria-activedescendant'))?.id);
+  const expectOption = async (id) => assert.match(await activeOptionId(), new RegExp(`-${id}$`));
+  const query = async (value) => {
+    await page.$eval(search, (input) => input.select());
+    await page.keyboard.sendCharacter(value);
+  };
+  const openWithShortcut = async () => {
+    await page.keyboard.down('Control');
+    await page.keyboard.press('k');
+    await page.keyboard.up('Control');
+    await page.waitForSelector(palette, { visible: true });
+  };
 
-async function clickLabel(page, selector, label) {
-  const handle = await page.evaluateHandle((selector, label) => [...document.querySelectorAll(selector + ' button')].find((button) => button.textContent.trim() === label), selector, label);
-  const button = handle.asElement();
-  assert(button, `Missing button: ${label}`);
-  await button.click();
-  await handle.dispose();
+  await page.setViewport({ width: 320, height: 740 });
+  await page.goto(`${base}/tools/${TOOL_SLUG.pcap}/`, { waitUntil: 'networkidle2' });
+  const trigger = '.tool-topbar .command-toggle';
+  await page.waitForSelector(trigger, { visible: true });
+  await page.click(trigger);
+  assert.equal(await page.$eval(search, (input) => document.activeElement === input), true);
+  assert.equal(await page.$eval('#main-content', (main) => main.inert), true);
+  await query('SHA-256');
+  await expectOption('tool:hash');
+  await query('.pcapng');
+  await expectOption('tool:pcap');
+  await query('凯撒');
+  await expectOption('tool:codec');
+  await page.$eval(search, (input) => input.dispatchEvent(new KeyboardEvent('keydown', {
+    key: 'Enter', isComposing: true, bubbles: true, cancelable: true,
+  })));
+  await expectOption('tool:codec');
+  await page.keyboard.press('Tab');
+  assert.equal(await page.$eval('.command-panel .modal-close-button', (button) => document.activeElement === button), true);
+  await page.keyboard.press('Tab');
+  assert.equal(await page.$eval(search, (input) => document.activeElement === input), true);
+  await page.keyboard.press('Escape');
+  await page.waitForSelector(palette, { hidden: true });
+  assert.equal(await page.$eval(trigger, (button) => document.activeElement === button), true);
+
+  await openWithShortcut();
+  assert.equal(await page.$eval(search, (input) => input.value), '');
+  await query('zzzz-no-such-tool');
+  await page.waitForSelector('.command-empty[role="status"]', { visible: true });
+  await query('strings');
+  await expectOption('tool:binary');
+  await query('JSON minify');
+  await expectOption('tool:json');
+  await query('theme');
+  const options = await page.$$eval(`${palette} [role=option]`, (items) => items.map((item) => item.id));
+  assert(options.length > 1);
+  await page.keyboard.press('ArrowDown');
+  assert.equal(await activeOptionId(), options[1]);
+  await page.keyboard.press('ArrowUp');
+  assert.equal(await activeOptionId(), options[0]);
+  await query('SHA-256');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('[data-tool-id="hash"]:not([hidden])');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'main-content');
+
+  await openWithShortcut();
+  await query('pin');
+  await expectOption('action:favorite');
+  await page.keyboard.press('Enter');
+  await page.click('.top-menu-toggle');
+  await page.waitForSelector('.favorite-tool-item', { visible: true });
+  await page.type('.tool-search input', 'SHA-256');
+  assert.equal(await page.$eval('.favorite-tool-item', (item) => item.getAttribute('aria-current')), 'page');
+  assert.equal(await page.$('.nav-empty'), null);
+  await page.locator('.workbench-shell:not(.sidebar-collapsed) .sidebar-toggle').click();
+  await page.waitForSelector('.workbench-shell.sidebar-collapsed');
+
+  await page.setViewport({ width: 1280, height: 640 });
+  const star = '.favorite-toggle';
+  await page.waitForSelector(star, { visible: true });
+  assert.equal(await page.$eval(star, (button) => button.getAttribute('aria-pressed')), 'true');
+  await page.click(star);
+  assert.equal(await page.$eval(star, (button) => button.getAttribute('aria-pressed')), 'false');
+
+  const storageKey = 'forensicspp:smoke-navigation';
+  await page.evaluate((key) => localStorage.setItem(key, 'keep'), storageKey);
+  await openWithShortcut();
+  await query('Clear Workspace');
+  await expectOption('action:clear');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('.settings-danger-line button', { visible: true });
+  assert.equal(await page.$eval('.settings-danger-line button', (button) => button.textContent.trim()), 'Clear Local Cache');
+  assert.equal(await page.evaluate((key) => localStorage.getItem(key), storageKey), 'keep');
+  await page.click('.settings-danger-line button');
+  await page.waitForSelector('.settings-clear-confirm');
+  assert.equal(await page.evaluate((key) => localStorage.getItem(key), storageKey), 'keep');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('.settings-danger-line button', { hidden: true });
+  await page.evaluate((key) => localStorage.removeItem(key), storageKey);
+
+  await page.goto(base + '/', { waitUntil: 'networkidle2' });
+  await page.type('.home-tool-search input', 'Base32');
+  assert.match(await page.$eval('.home-launcher-list.expanded .directory-item strong', (item) => item.textContent.trim()), /Codec/);
+  await verifyHomeTextActions(page, () => page.goto(base + '/'));
+  console.log('Verified tool discovery, keyboard navigation, favorites, and clear-workspace confirmation');
+}
+
+async function verifyToolResultDetails(page, base) {
+  const open = async (id) => {
+    await page.goto(`${base}/tools/${TOOL_SLUG[id] || id}/`, { waitUntil: 'networkidle2' });
+    return `[data-tool-id="${id}"]:not([hidden])`;
+  };
+  const setText = async (selector, value) => page.$eval(selector, (field, next) => {
+    const prototype = field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(prototype, 'value').set.call(field, next);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  }, value);
+  await page.setViewport({ width: 390, height: 844 });
+
+  const baseConvert = await open('baseconvert');
+  await setText(`${baseConvert} textarea`, '00 01');
+  await page.waitForFunction((root) => {
+    const values = [...document.querySelectorAll(root + ' .info-table td')].map((cell) => cell.textContent);
+    return values.includes('00 01') && values.includes('01 00');
+  }, {}, baseConvert);
+
+  const uuid = await open('uuid');
+  await setText(`${uuid} textarea`, '550e8400-e29b-41d4-a716-446655440000\n550e8400e29b41d4a716446655440000ff\ninvalid input');
+  const uuidRows = await page.$$eval(`${uuid} .uuid-batch-list > li`, (rows) => rows.map((row) => ({
+    value: row.querySelector('.uuid-batch-value').textContent.trim(),
+    valid: row.dataset.uuidValid === 'true',
+  })));
+  assert.equal(uuidRows.length, 3);
+  assert.equal(uuidRows[0].valid, true);
+  assert(uuidRows.slice(1).every((row) => !row.valid));
+  assert.equal(uuidRows[2].value, 'invalid input');
+
+  const regex = await open('regex');
+  const source = `${regex} textarea:not([readonly])`;
+  const pattern = `${regex} .regex-pattern-field input`;
+  await setText(source, 'a b');
+  await setText(pattern, ' ');
+  await page.waitForFunction((root) => document.querySelector(root + ' textarea[readonly]')?.value === 'a[REDACTED]b', {}, regex);
+  await setText(pattern, '[');
+  assert.equal(await page.$eval(`${regex} textarea[readonly]`, (field) => field.value), '');
+  await page.waitForSelector(`${regex} [role=alert]`);
+
+  const dir = await mkdtemp(resolve(tmpdir(), 'fpp-tool-result-'));
+  try {
+    const chinese = await open('chinese');
+    const chinesePath = resolve(dir, 'traditional.txt');
+    await writeFile(chinesePath, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('頭髮與發展', 'utf16le')]));
+    await (await page.waitForSelector(`${chinese} input[type=file]`)).uploadFile(chinesePath);
+    await page.waitForFunction((root) => document.querySelector(root + ' textarea:not([readonly])')?.value === '頭髮與發展', {}, chinese);
+    await clickLabel(page, chinese, 'Traditional → Simplified');
+    await page.waitForFunction((root) => document.querySelector(root + ' textarea[readonly]')?.value === '头发与发展', {}, chinese);
+
+    const plist = await open('plist');
+    const plistPath = resolve(dir, 'settings.plist');
+    await writeFile(plistPath, '<?xml version="1.0" encoding="UTF-16"?><plist version="1.0"><dict><key>Nested</key><dict><key>Name</key><string>Example device</string></dict></dict></plist>', { encoding: 'utf16le' });
+    const plistBytes = await readFile(plistPath);
+    await writeFile(plistPath, Buffer.concat([Buffer.from([0xff, 0xfe]), plistBytes]));
+    await (await page.waitForSelector(`${plist} input[type=file]`)).uploadFile(plistPath);
+    await page.waitForSelector(`${plist} .plist-entry-action`, { visible: true });
+    assert(await page.$eval(`${plist} .browser-data-panel .table-scroll`, (table) => table.scrollWidth <= table.clientWidth + 1),
+      'the key, type, and value columns must fit together on mobile');
+    await setText(`${plist} .browser-toolbar input`, 'Nested');
+    await page.click(`${plist} .plist-entry-action`);
+    assert.match(await page.$eval(`${plist} .browser-data-panel`, (panel) => panel.innerText), /Example device/);
+
+    const bulk = await open('bulk');
+    const textPath = resolve(dir, 'observations.log');
+    await writeFile(textPath, Array.from({ length: 133 }, (_, index) => `https://example.org/case/${index}\n`).join(''));
+    await (await page.waitForSelector(`${bulk} input[type=file]`)).uploadFile(textPath);
+    await page.waitForSelector(`${bulk} table.data-table tbody tr`);
+    assert.equal(await page.$$eval(`${bulk} table.data-table tbody tr`, (rows) => rows.length), 100);
+    assert.match(await page.$eval(`${bulk} .bulk-results-table td:first-child`, (cell) => cell.textContent), /example\.org/);
+    await clickLabel(page, bulk, 'Next');
+    assert.match(await page.$eval(`${bulk} .button-row [role=status]`, (label) => label.textContent), /^101–/);
+    await setText(`${bulk} .bulk-result-filters input.text-input`, 'unmatched fixture');
+    await page.waitForFunction((root) => [...document.querySelectorAll(root + ' .empty-state')].some((item) => item.textContent === 'No matching entries'), {}, bulk);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+  console.log('Verified byte order, invalid UUID rows, regex output invalidation, UTF-16 Chinese text and Plist imports, and bulk result pagination.');
+}
+
+async function verifyAnalysisVisuals(page, base) {
+  const dir = await mkdtemp(resolve(tmpdir(), 'fpp-visual-results-'));
+  const loadCapture = async (id, path) => {
+    const root = `[data-tool-id="${id}"]:not([hidden])`;
+    await page.goto(`${base}/tools/${TOOL_SLUG[id] || id}/`, { waitUntil: 'networkidle2' });
+    const input = await page.waitForSelector(`${root} input[type=file]`);
+    await input.uploadFile(path);
+    return root;
+  };
+
+  // Compare the actual rendered color properties, including CSS color-mix output.
+  const contrast = (foreground, background) => {
+    const context = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+    const luminance = (color) => {
+      context.clearRect(0, 0, 1, 1);
+      context.fillStyle = color;
+      context.fillRect(0, 0, 1, 1);
+      const [red, green, blue] = Array.from(context.getImageData(0, 0, 1, 1).data).map((value) => {
+        const channel = value / 255;
+        return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+      });
+      return red * 0.2126 + green * 0.7152 + blue * 0.0722;
+    };
+    const a = luminance(foreground);
+    const b = luminance(background);
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  };
+  const colorContrast = async (front, property, back = front) => {
+    const colors = await page.evaluate((front, property, back) => [
+      getComputedStyle(document.querySelector(front))[property],
+      getComputedStyle(document.querySelector(back)).backgroundColor,
+    ], front, property, back);
+    return page.evaluate(contrast, ...colors);
+  };
+
+  const records = [[4, 400], [0, 100], [3, 300], [1, 200]].flatMap(([millis, bytes]) => {
+    const header = Buffer.alloc(16);
+    header.writeUInt32LE(1719795600, 0);
+    header.writeUInt32LE(millis * 1000, 4);
+    header.writeUInt32LE(bytes, 8);
+    header.writeUInt32LE(bytes, 12);
+    const frame = Buffer.alloc(bytes);
+    frame.writeUInt16BE(0x0806, 12);
+    return [header, frame];
+  });
+  const capture = resolve(dir, 'out-of-order.pcap');
+  const invalidCapture = resolve(dir, 'invalid.pcap');
+  const entropyData = resolve(dir, 'entropy-blocks.bin');
+  const block = 1024 * 1024;
+  const entropyBytes = Buffer.alloc(block * 3);
+  for (let offset = 0; offset < block; offset += 1) entropyBytes[block + offset] = offset % 256;
+
+  const preferences = await page.evaluate(() => {
+    const keys = ['forensicspp:app.themeMode', 'forensicspp:app.themeColor'];
+    return keys.map((key) => [key, localStorage.getItem(key)]);
+  });
+  let themeScript;
+  try {
+    await writeFile(capture, Buffer.concat([Buffer.from('d4c3b2a1020004000000000000000000ffff000001000000', 'hex'), ...records]));
+    await writeFile(invalidCapture, 'Invalid capture fixture');
+    await writeFile(entropyData, entropyBytes);
+    for (const theme of ['light', 'dark']) {
+      if (themeScript) await page.removeScriptToEvaluateOnNewDocument(themeScript.identifier);
+      themeScript = await page.evaluateOnNewDocument((mode) => {
+        if (window.top !== window) return;
+        localStorage.setItem('forensicspp:app.themeMode', JSON.stringify(mode));
+        localStorage.setItem('forensicspp:app.themeColor', JSON.stringify('#FFFFFF'));
+      }, theme);
+      for (const width of [390, 1280]) {
+        await page.setViewport({ width, height: 844 });
+        const pcap = await loadCapture('pcap', capture);
+        const plot = `${pcap} .pcap-traffic-chart`;
+        const bar = `${plot} .pcap-chart-bar`;
+        await page.waitForSelector(bar, { visible: true });
+        assert.equal(await page.$eval('html', (element) => element.dataset.themeMode), theme);
+        const heights = await page.$$eval(bar, (bars) => bars.map((bar) => Math.round(bar.getBoundingClientRect().height)));
+        assert.equal(heights.length, 4);
+        assert(heights[0] > 0 && heights.every((height, index) => index === 0 || height > heights[index - 1]));
+        assert(await colorContrast(bar, 'fill', plot) >= 3, 'traffic bars must contrast with the panel');
+        assert.deepEqual(await page.$$eval(`${plot} time`, (labels) => labels.map((label) => label.dateTime)), [
+          '2024-07-01T01:00:00.000Z', '2024-07-01T01:00:00.004Z',
+        ]);
+        assert.equal(await page.$eval(`${pcap} .pcap-simple-summary > span:nth-child(3) strong`, (cell) => cell.textContent), '0.004 s');
+        assert(await page.$$eval(`${pcap} .pcap-simple-stat-grid > section > .table-scroll`, (tables) =>
+          tables.length === 2 && tables.every((table) => table.scrollWidth <= table.clientWidth + 1)));
+        assert.match(await page.$eval(`${pcap} .pcap-service-overview`, section => section.textContent), /does not establish any service ports/);
+        await clickLabel(page, `${pcap} .pcap-simple-tabs`, 'Packet List (4)');
+        const protocolBadge = `${pcap} .pcap-proto-badge`;
+        const filter = `${pcap} .pcap-protocol-chip`;
+        await page.waitForSelector(protocolBadge);
+        assert(await colorContrast(protocolBadge, 'color') >= 4.5, 'protocol text must be readable');
+        const inactive = await page.$eval(filter, (chip) => getComputedStyle(chip).backgroundColor);
+        await page.click(filter);
+        assert.equal(await page.$eval(filter, (chip) => chip.getAttribute('aria-pressed')), 'true');
+        assert.notEqual(await page.$eval(filter, (chip) => getComputedStyle(chip).backgroundColor), inactive);
+        assert.notEqual(await page.$eval(`${pcap} .pcap-packet-table .selected-row > td`, (cell) => getComputedStyle(cell).boxShadow), 'none');
+
+        for (const id of ['firmware', 'binary']) {
+          const tool = await loadCapture(id, entropyData);
+          if (id === 'binary') {
+            await page.waitForSelector(`${tool} .binary-page-tabs`);
+            await clickLabel(page, `${tool} .binary-page-tabs`, 'Entropy');
+            await clickLabel(page, `${tool} .binary-entropy-panel`, 'Analyze entropy');
+          }
+          const chart = `${tool} .firmware-entropy-chart`;
+          const high = `${chart} button[data-entropy-kind="very-high"]`;
+          await page.waitForSelector(high, { visible: true });
+          const entropyState = await page.$eval(chart, (chart) => {
+            const bars = [...chart.querySelectorAll('button')];
+            const edge = chart.getBoundingClientRect().right;
+            return {
+              count: bars.length,
+              colors: new Set(bars.map((bar) => getComputedStyle(bar).backgroundColor)).size,
+              clipped: bars.some((bar) => bar.getBoundingClientRect().right > edge),
+              firstHeight: bars[0].getBoundingClientRect().height,
+              maximumHeight: Math.max(...bars.map((bar) => bar.getBoundingClientRect().height)),
+            };
+          });
+          assert(entropyState.count <= 80 && entropyState.colors > 1 && !entropyState.clipped);
+          assert(entropyState.firstHeight > 0 && entropyState.maximumHeight > entropyState.firstHeight * 5);
+          assert(await colorContrast(high, 'backgroundColor', chart) >= 3);
+          const fill = await page.$eval(high, (bar) => getComputedStyle(bar).backgroundColor);
+          await page.hover(high);
+          assert.equal(await page.$eval(high, (bar) => getComputedStyle(bar).backgroundColor), fill);
+          if (id === 'binary') {
+            await page.click(high);
+            const jumpTo = `${tool} .binary-hex-panel input[placeholder="0 or 0x100"]`;
+            await page.waitForSelector(jumpTo);
+            assert.equal(await page.$eval(jumpTo, (input) => Number(input.value)), block);
+          }
+        }
+        if (width === 390) {
+          await loadCapture('pcap', invalidCapture);
+          const badge = `${pcap} .analysis-notice[data-severity="danger"] .analysis-severity`;
+          await page.waitForSelector(badge, { visible: true });
+          assert(await colorContrast(badge, 'color') >= 4.5, 'analysis error text must be readable');
+        }
+      }
+    }
+  } finally {
+    if (themeScript) await page.removeScriptToEvaluateOnNewDocument(themeScript.identifier);
+    await page.evaluate((preferences) => {
+      for (const [key, value] of preferences) {
+        if (value === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, value);
+      }
+    }, preferences);
+    await rm(dir, { recursive: true, force: true });
+  }
+  console.log('Analysis visuals passed: traffic timing and height, protocol contrast and filter selection, firmware and binary entropy colors and geometry in both themes at desktop and phone widths.');
+}
+
+async function verifyCoverageAndCaseCapacity(browser, base) {
+  const context = await browser.createBrowserContext();
+  const page = await prepareSmokePage(context);
+  const dir = await mkdtemp(resolve(tmpdir(), 'fpp-analysis-scope-'));
+  const path = resolve(dir, 'partial.pcap');
+  const fileHeader = Buffer.from('d4c3b2a1020004000000000000000000ffff000001000000', 'hex');
+  const goodHeader = Buffer.alloc(16);
+  goodHeader.writeUInt32LE(1719795600, 0);
+  goodHeader.writeUInt32LE(64, 8);
+  goodHeader.writeUInt32LE(64, 12);
+  const frame = Buffer.alloc(64);
+  frame.writeUInt16BE(0x0806, 12);
+  const badHeader = Buffer.alloc(16);
+  badHeader.writeUInt32LE(128, 8);
+  await writeFile(path, Buffer.concat([fileHeader, goodHeader, frame, badHeader, Buffer.alloc(4)]));
+
+  const reporter = '.reporter-panel';
+  const scope = '.analysis-scope-panel';
+  const root = '[data-tool-id="pcap"]:not([hidden])';
+  const assertReportLimit = () => page.waitForFunction(
+    () => document.querySelector('.reporter-header-stats')?.textContent.trim().startsWith('250 '),
+  );
+  const download = async () => page.evaluate(() => window.analysisScopeTestDownload.then((blob) => blob.arrayBuffer())
+    .then((buffer) => Array.from(new Uint8Array(buffer))));
+  const findOldest = async () => {
+    await page.type(`${reporter} input[aria-label="Search report items"]`, 'retained original note');
+    await page.waitForFunction(() => document.querySelector('.reporter-note-card')?.textContent.includes('retained original note'));
+    assert.equal(await page.$$eval(`${reporter} .reporter-note-card`, (notes) => notes.length), 1);
+  };
+
+  try {
+    const seed = await page.evaluateOnNewDocument(() => {
+      const notes = Array.from({ length: 249 }, (_, index) => ({
+        id: `seed-${index}`,
+        title: index === 248 ? 'retained original note' : `sample note ${index}`,
+        tool: 'Seed',
+        content: 'Standalone test note with original context. '.repeat(16),
+        createdAt: '2026-12-02T00:00:00.000Z',
+      }));
+      localStorage.setItem('forensicspp:report.notes', JSON.stringify(notes));
+    });
+    await page.setViewport({ width: 320, height: 844 });
+    await page.goto(`${base}/tools/${TOOL_SLUG.pcap}/`, { waitUntil: 'networkidle2' });
+    await page.removeScriptToEvaluateOnNewDocument(seed.identifier);
+    await page.evaluate(() => {
+      const createObjectURL = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (blob) => {
+        window.analysisScopeTestDownload = Promise.resolve(blob);
+        return createObjectURL(blob);
+      };
+    });
+    const chooseFile = async () => (await page.waitForSelector(`${root} input[type=file]`)).uploadFile(path);
+    await chooseFile();
+    await page.waitForSelector(scope, { visible: true });
+    await page.click(`${scope} summary`);
+    assert.match(await page.$eval(scope, (panel) => panel.innerText), /Partial analysis[\s\S]*104 B \/ 124 B[\s\S]*partial\.pcap/);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+    await clickLabel(page, scope, 'Export analysis summary JSON');
+    const summary = JSON.parse(strFromU8(Uint8Array.from(await download())));
+    assert.deepEqual(summary.coverage, { status: 'partial', bytesProcessed: 104, totalBytes: 124 });
+    assert(summary.limitations.some((item) => item.code === 'PCAP_INVALID_RECORD'));
+
+    await page.click('.report-add-toggle');
+    await assertReportLimit();
+    assert.match(await page.$eval('.reporter-detail-panel', (panel) => panel.innerText), /Partial analysis/);
+    await clickLabel(page, '.reporter-note-pages', 'Next');
+    assert.match(await page.$eval('.reporter-note-pages [role="status"]', (label) => label.textContent), /^26–50/);
+    await findOldest();
+    const widths = process.env.CASE_REPEAT ? [...Array(10).fill(320), 390, 1280] : [320];
+    const session = await page.createCDPSession();
+    const sha256 = createHash('sha256').update(await readFile(path)).digest('hex');
+    for (const [index, width] of widths.entries()) {
+      await page.setViewport({ width, height: 844 });
+      const folder = await mkdtemp(resolve(dir, 'download-'));
+      await session.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: folder });
+      await page.locator(`${reporter} button[aria-label="Export"]`).click();
+      const selector = '.ant-dropdown:not(.ant-dropdown-hidden) .reporter-case-package-action';
+      // Resolve the item again after popup placement/animation instead of retaining a DOM handle.
+      await page.waitForFunction((selector) => {
+        const element = document.querySelector(selector);
+        if (!element) return false;
+        const rect = element.getBoundingClientRect();
+        return element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+      }, {}, selector);
+      await page.locator(selector).click();
+      let filename;
+      for (let attempt = 0; attempt < 100 && !filename; attempt++) {
+        filename = (await readdir(folder)).find((name) => name.endsWith('.fppcase'));
+        if (!filename) await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert(filename, 'Expected a completed case download');
+      const downloaded = resolve(folder, filename);
+      const entries = unzipSync(await readFile(downloaded));
+      const notes = JSON.parse(strFromU8(entries['notes.json']));
+      assert.equal(notes.length, 250);
+      assert.equal(JSON.parse(strFromU8(entries['timeline.json'])).length, 250);
+      assert.equal(notes.at(-1).id, 'seed-248');
+      assert.deepEqual(notes[0].coverage, summary.coverage);
+      assert.equal(notes[0].evidenceFiles[0].sha256, sha256);
+      assert.match(strFromU8(entries['reports/report.md']), /PCAP_INVALID_RECORD/);
+      if (index === widths.length - 1) {
+        const fresh = await browser.createBrowserContext();
+        try {
+          const target = await prepareSmokePage(fresh);
+          await target.goto(base + '/');
+          await target.waitForSelector('.home-command-box');
+          await target.keyboard.down('Control');
+          await target.keyboard.press('k');
+          await target.keyboard.up('Control');
+          await target.type('.command-search', 'case report');
+          await target.keyboard.press('Enter');
+          await target.waitForSelector(reporter, { visible: true });
+          assert.match(await target.$eval('.reporter-header-stats', el => el.textContent), /^0 /);
+          await (await target.waitForSelector('.reporter-toolbar input[type=file]')).uploadFile(downloaded);
+          await target.locator('.ant-modal-confirm .ant-btn-primary').click();
+          await target.waitForSelector('.ant-modal-confirm', { hidden: true });
+          await target.waitForFunction(() => document.querySelector('.reporter-header-stats')?.textContent.startsWith('250 '));
+          assert.match(await target.$eval('.reporter-detail-panel', el => el.innerText), /Partial analysis/);
+          await target.type(reporter + ' input[aria-label="Search report items"]', 'retained original note');
+          await target.waitForFunction(() => document.querySelector('.reporter-note-card')?.textContent.includes('retained original note'));
+          await clickLabel(target, '.reporter-tabs', 'Integrity / Timeline');
+          await target.waitForFunction((hash) => document.querySelector('.reporter-evidence-table')?.textContent.includes(hash), {}, sha256);
+          const timeline = '.reporter-timeline-box';
+          assert.equal(await target.$$eval(timeline + ' .reporter-timeline-row', rows => rows.length), 100);
+          await clickLabel(target, timeline, 'Next');
+          await clickLabel(target, timeline, 'Next');
+          await target.waitForFunction(selector => document.querySelector(selector + ' [role="status"]')?.textContent === '201–250 / 250', {}, timeline);
+          assert.equal(await target.$$eval(timeline + ' .reporter-timeline-row', rows => rows.length), 50);
+        } finally { await fresh.close(); }
+      }
+      console.log('Verified downloaded case', index + 1, width, notes.length, sha256);
+    }
+
+    await page.click(`${reporter} .modal-close-button`);
+    await chooseFile();
+    await page.waitForSelector(scope, { visible: true });
+    await page.click('.report-add-toggle');
+    await assertReportLimit();
+    assert.match(await page.$eval(reporter, (panel) => panel.innerText), /250-item limit/);
+    await findOldest();
+    await page.waitForFunction(() => {
+      if (localStorage.getItem('forensicspp:report.notes:indexed') !== '1') return false;
+      return new Promise((resolve) => {
+        const open = indexedDB.open('forensicspp-workspaces', 1);
+        open.onerror = () => resolve(false);
+        open.onsuccess = () => {
+          const database = open.result;
+          const transaction = database.transaction('tool-sessions', 'readonly');
+          const request = transaction.objectStore('tool-sessions').get('app-state:forensicspp:report.notes');
+          request.onsuccess = () => resolve(request.result?.value?.value?.length === 250);
+          request.onerror = () => resolve(false);
+          transaction.oncomplete = () => database.close();
+          transaction.onabort = () => database.close();
+        };
+      });
+    }, { polling: 100 });
+    await page.reload({ waitUntil: 'networkidle2' });
+    await page.click('.report-add-toggle');
+    await assertReportLimit();
+    await findOldest();
+  } finally {
+    await context.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+  console.log('Verified partial capture coverage, analysis summary export, and preserving all 250 case notes at capacity.');
 }
 
 async function verifyClipboardAndImage(page, base) {
@@ -148,11 +695,26 @@ async function verifyClipboardAndImage(page, base) {
   await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { read: async () => [{ types: ['text/plain'], getType: async () => new Blob(['pasted'], { type: 'text/plain' }) }] } }));
   await page.click('.tool-topbar .clipboard-paste-button');
   await page.waitForFunction(() => document.querySelector('.home-command-box textarea').value === 'abc pasted');
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { read: () => new Promise(resolve => { window.resolvePendingClipboard = resolve; }) },
+  }));
+  await page.click('.tool-topbar .clipboard-paste-button');
+  await page.waitForFunction(() => Boolean(window.resolvePendingClipboard));
+  await page.locator('.settings-toggle').click();
+  await page.waitForSelector('.settings-modal', { visible: true });
+  await page.evaluate(async () => {
+    window.resolvePendingClipboard([{ types: ['text/plain'], getType: async () => new Blob(['late clipboard text']) }]);
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  assert.equal(await page.$eval(source, field => field.value), 'abc pasted');
+  await page.locator('.settings-modal .ant-modal-close').click();
+  await page.waitForSelector('.settings-modal', { hidden: true });
   await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { read: async () => { throw new DOMException('Denied', 'NotAllowedError'); } } }));
   await page.click('.tool-topbar .clipboard-paste-button');
   await page.waitForFunction(() => document.querySelector('.clipboard-notice')?.textContent.includes('Ctrl/Cmd+V'));
   await pasteFiles([{ name: 'clipboard-after-denial.png', bytes: png, type: 'image/png' }]);
   await page.waitForFunction(() => document.querySelector('[data-tool-id="image"]')?.textContent.includes('clipboard-after-denial.png'));
   assert.deepEqual(errors, [], 'clipboard and image workflows must not raise uncaught errors');
-  console.log('Usability passed: all visible tools at two sizes, native file paste, context-menu paste, multi-file import, text selection, permission fallback, image zoom and accessible preview.');
+  console.log('Usability passed: native file paste, context-menu paste, multi-file import, text selection, permission fallback, image zoom and accessible preview.');
 }

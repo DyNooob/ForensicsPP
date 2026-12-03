@@ -25,6 +25,7 @@ import type { CaseNote, CaseReportMeta } from "../../models";
 import { sha256Bytes } from "../../utils/hash";
 import { validateZipExpansion } from "../archive/zipDirectory";
 import { normalizeCaseBundle, type ImportedCaseBundle } from "./importer";
+import { assertCaseBundleCounts } from "./caseLimits";
 
 const CASE_PACKAGE_FORMAT = "Forensics++ Case Package";
 const CASE_PACKAGE_SCHEMA = "1.1";
@@ -32,6 +33,13 @@ const SUPPORTED_CASE_PACKAGE_SCHEMAS = new Set(["1.0", "1.1"]);
 const MAX_CASE_PACKAGE_BYTES = 64 * 1024 * 1024;
 const MAX_CASE_PACKAGE_ENTRY = 32 * 1024 * 1024;
 const MAX_CASE_PACKAGE_EXPANDED = 96 * 1024 * 1024;
+const caseZipLimits = {
+  maxEntries: 64,
+  maxEntryUncompressed: MAX_CASE_PACKAGE_ENTRY,
+  maxTotalUncompressed: MAX_CASE_PACKAGE_EXPANDED,
+  maxCompressionRatio: 250,
+  ratioGuardMinimum: 1024 * 1024,
+};
 
 type PackageFileManifest = {
   path: string;
@@ -82,7 +90,13 @@ function packageEntries(source: CasePackageSource) {
 }
 
 export function buildCasePackage(source: CasePackageSource) {
+  assertCaseBundleCounts(source.notes.length, source.analysisResults?.length ?? 0);
   const entries = packageEntries(source);
+  const entrySizes = Object.values(entries).map((bytes) => bytes.length);
+  if (entrySizes.some((size) => size > MAX_CASE_PACKAGE_ENTRY) ||
+    entrySizes.reduce((sum, size) => sum + size, 0) > MAX_CASE_PACKAGE_EXPANDED) {
+    throw new Error("The .fppcase contents exceed the supported entry or expanded size.");
+  }
   const files = Object.entries(entries).map(([path, bytes]) => ({
     path,
     size: bytes.length,
@@ -97,10 +111,20 @@ export function buildCasePackage(source: CasePackageSource) {
     evidenceEmbedded: false,
     files
   };
-  return zipSync({
+  const contents = {
     "manifest.json": jsonBytes(manifest),
     ...entries
-  }, { level: 6 });
+  };
+  let bytes = zipSync(contents, { level: 6 });
+  try {
+    validateZipExpansion(bytes, caseZipLimits);
+  } catch {
+    // Highly repetitive reports can hit the importer's compression-ratio guard.
+    bytes = zipSync(contents, { level: 0 });
+    validateZipExpansion(bytes, caseZipLimits);
+  }
+  if (bytes.length > MAX_CASE_PACKAGE_BYTES) throw new Error("The .fppcase package exceeds the 64 MiB limit.");
+  return bytes;
 }
 
 function object(value: unknown): Record<string, unknown> | null {
@@ -145,17 +169,16 @@ function verifyManifest(entries: Record<string, Uint8Array>, manifest: CasePacka
     if (!seen.has(required)) throw new Error(`Case package manifest does not register ${required}.`);
   }
   if (manifest.schemaVersion === "1.1" && !seen.has("analysis.json")) throw new Error("Case package manifest does not register analysis.json.");
+  return seen;
 }
 
 export function readCasePackageBytes(bytes: Uint8Array): ImportedCaseBundle {
   if (bytes.length > MAX_CASE_PACKAGE_BYTES) throw new Error("The .fppcase package exceeds the 64 MiB limit.");
-  validateZipExpansion(bytes, {
-    maxEntries: 64,
-    maxEntryUncompressed: MAX_CASE_PACKAGE_ENTRY,
-    maxTotalUncompressed: MAX_CASE_PACKAGE_EXPANDED,
-    maxCompressionRatio: 250,
-    ratioGuardMinimum: 1024 * 1024
-  });
+  const directory = validateZipExpansion(bytes, caseZipLimits);
+  if (directory.entries.length !== directory.declaredEntries ||
+    new Set(directory.entries.map(entry => entry.name)).size !== directory.entries.length) {
+    throw new Error("The .fppcase ZIP contains duplicate paths or an invalid entry count.");
+  }
   let entries: Record<string, Uint8Array>;
   try {
     entries = unzipSync(bytes);
@@ -163,10 +186,10 @@ export function readCasePackageBytes(bytes: Uint8Array): ImportedCaseBundle {
     throw new Error("The selected .fppcase file is not a readable ZIP package.");
   }
   const manifest = readManifest(entries);
-  verifyManifest(entries, manifest);
+  const registeredEntries = verifyManifest(entries, manifest);
   const caseData = object(parseJsonEntry(entries, "case.json"));
   const notes = parseJsonEntry(entries, "notes.json");
-  const analysisResults = entries["analysis.json"] ? parseJsonEntry(entries, "analysis.json") : [];
+  const analysisResults = registeredEntries.has("analysis.json") ? parseJsonEntry(entries, "analysis.json") : [];
   if (!caseData || !Array.isArray(notes) || !Array.isArray(analysisResults)) throw new Error("The .fppcase case/notes/analysis data is invalid.");
   return normalizeCaseBundle({ notes, meta: caseData.meta, analysisResults });
 }

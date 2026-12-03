@@ -22,11 +22,13 @@
 import React from "react";
 import { Spin } from "antd";
 import { ToolWorkspaceFrame } from "./ui";
+import { AnalysisScopePanel } from "./AnalysisScopePanel";
 import { ToolErrorBoundary } from "./ToolErrorBoundary";
 import { toolRuntimeRegistry } from "./toolRuntimeRegistry";
 import type { ToolId } from "../config/app";
 import type { Lang } from "../models";
 import { copy } from "../i18n";
+import { clearWorkspaceAnalysisResult } from "../features/analysis/resultStore";
 
 type ToolHostProps = {
   toolId: ToolId;
@@ -39,6 +41,7 @@ type ToolHostProps = {
 };
 
 export function ToolHost({ toolId, active, t, lang, recentTools, setActiveTool, setToolDirty }: ToolHostProps) {
+  React.useEffect(() => () => clearWorkspaceAnalysisResult(toolId), [toolId]);
   const handleDirtyChange = React.useCallback((dirty: boolean) => setToolDirty(toolId, dirty), [setToolDirty, toolId]);
   const renderTool = toolRuntimeRegistry[toolId];
   const content = renderTool({ t, lang, active, recentTools, setActiveTool, onDirtyChange: handleDirtyChange });
@@ -51,6 +54,7 @@ export function ToolHost({ toolId, active, t, lang, recentTools, setActiveTool, 
           </React.Suspense>
         ) : (
           <ToolWorkspaceFrame>
+            {active && <AnalysisScopePanel toolId={toolId} t={t} english={lang === "en"} />}
             <React.Suspense fallback={<div className="tool-loading-state" role="status" aria-live="polite"><Spin size="small" /><span>{t.loadingTool}</span></div>}>
               {content}
             </React.Suspense>

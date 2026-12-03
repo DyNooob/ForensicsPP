@@ -43,6 +43,7 @@ const requiredFiles = [
   "site.webmanifest",
   "sitemap.xml",
   "sw.js",
+  "clock-probe.json",
   cyberChef.entry,
   "cyberchef/assets/main.js",
   "cyberchef/assets/main.css",

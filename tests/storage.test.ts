@@ -20,7 +20,7 @@
  */
 
 import { describe, expect, it, vi } from "vitest";
-import { clearToolSessions, writeToolSession } from "../src/utils/toolSessions";
+import { clearToolSessions, getToolSessionGeneration, readToolSessionResult, writeToolSession } from "../src/utils/toolSessions";
 import { isForensicsDataCache, isStoredValueCompatible, parseStoredState, shouldUseIndexedState } from "../src/utils/storage";
 
 describe("browser state persistence", () => {
@@ -69,5 +69,48 @@ describe("browser state persistence", () => {
 
     if (originalDescriptor) Object.defineProperty(globalThis, "indexedDB", originalDescriptor);
     else delete (globalThis as { indexedDB?: unknown }).indexedDB;
+  });
+
+  it("closes the database if a request throws before its transaction can commit", async () => {
+    const error = new DOMException("Cannot clone value", "DataCloneError");
+    const database = {
+      close: vi.fn(),
+      transaction: () => ({ objectStore: () => ({ put: () => { throw error; } }) }),
+    };
+    const request = { result: database, onsuccess: () => undefined as void };
+    vi.stubGlobal("indexedDB", { open: () => { queueMicrotask(() => request.onsuccess()); return request; } });
+    try {
+      await expect(writeToolSession("storage-test", () => undefined)).rejects.toBe(error);
+      expect(database.close).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("closes an IndexedDB connection if a blocked open succeeds after the caller was told it failed", async () => {
+    const close = vi.fn();
+    const request = { result: { close }, onblocked: () => undefined as void, onsuccess: () => undefined as void };
+    vi.stubGlobal("indexedDB", { open: () => { queueMicrotask(() => request.onblocked()); return request; } });
+    try {
+      expect((await readToolSessionResult("storage-test")).error?.message).toMatch(/blocked/);
+      request.onsuccess();
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("discards a queued snapshot from before a workspace clear", async () => {
+    const generation = getToolSessionGeneration();
+    vi.stubGlobal("indexedDB", undefined);
+    try {
+      const queued = writeToolSession("storage-test", "stale", generation);
+      await clearToolSessions();
+      await expect(queued).resolves.toBe(false);
+      await expect(writeToolSession("storage-test", "delayed", generation)).resolves.toBe(false);
+      expect(getToolSessionGeneration()).toBeGreaterThan(generation);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

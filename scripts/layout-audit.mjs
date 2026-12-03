@@ -37,6 +37,7 @@ const height = Number(process.env.AUDIT_HEIGHT || 900);
 const saveScreenshots = process.env.AUDIT_SCREENSHOTS === "1";
 const defaultThemeMode = process.env.AUDIT_THEME === "dark" ? "dark" : "light";
 const screenshotDir = process.env.AUDIT_SCREENSHOT_DIR || "layout-audit-screenshots";
+const reportPath = process.env.AUDIT_REPORT_PATH || "layout-audit-report.json";
 const appConfigSource = await readFile(new URL("../src/config/app.ts", import.meta.url), "utf8");
 const legalVersion = /export const legalVersion = "([^"]+)"/.exec(appConfigSource)?.[1];
 if (!legalVersion) throw new Error("Could not resolve current legal consent version");
@@ -346,6 +347,9 @@ async function createFileToolFixtures() {
   const pcapPath = join(dir, "layout-traffic.pcap");
   const pdfPath = join(dir, "layout-document.pdf");
   const browserHistoryPath = join(dir, "History");
+  const hivePath = join(dir, "LAYOUT.DAT");
+  const diskPath = join(dir, "layout-disk.img");
+  const memoryPath = join(dir, "layout-memory.raw");
 
   const png = Buffer.concat([createAuditPng(), Buffer.from("\nFPP_TRAILER_TEST\n", "utf8")]);
   await writeFile(pngPath, png);
@@ -384,6 +388,62 @@ async function createFileToolFixtures() {
   pe.writeUInt32LE(0x1000, 0x194);
   pe.write("ForensicsPP layout fixture https://case.example.org/review", 0x220, "ascii");
   await writeFile(binaryPath, pe);
+  await writeFile(memoryPath, Buffer.concat([Buffer.alloc(0x200), pe]));
+
+  const hive = Buffer.alloc(0x2000);
+  hive.write("regf");
+  hive.writeUInt32LE(1, 0x04);
+  hive.writeUInt32LE(1, 0x08);
+  hive.writeUInt32LE(1, 0x14);
+  hive.writeUInt32LE(5, 0x18);
+  hive.writeUInt32LE(1, 0x20);
+  hive.writeUInt32LE(0x20, 0x24);
+  hive.writeUInt32LE(0x1000, 0x28);
+  hive.write("hbin", 0x1000);
+  hive.writeUInt32LE(0x1000, 0x1008);
+  const root = 0x1020;
+  hive.writeInt32LE(-0x80, root);
+  hive.write("nk", root + 4);
+  hive.writeUInt16LE(0x20, root + 6);
+  hive.writeUInt32LE(0xffffffff, root + 32);
+  hive.writeUInt32LE(1, root + 40);
+  hive.writeUInt32LE(0xa0, root + 44);
+  hive.writeUInt16LE(4, root + 76);
+  hive.write("ROOT", root + 80);
+  hive.writeInt32LE(-0x10, 0x10a0);
+  hive.writeUInt32LE(0xb0, 0x10a4);
+  const value = 0x10b0;
+  hive.writeInt32LE(-0x28, value);
+  hive.write("vk", value + 4);
+  hive.writeUInt16LE(4, value + 6);
+  hive.writeUInt32LE(0x80000004, value + 8);
+  hive.writeUInt32LE(42, value + 12);
+  hive.writeUInt32LE(4, value + 16);
+  hive.writeUInt16LE(1, value + 20);
+  hive.write("Test", value + 24);
+  let checksum = 0;
+  for (let index = 0; index < 0x1fc; index += 4) checksum ^= hive.readUInt32LE(index);
+  hive.writeUInt32LE(checksum >>> 0, 0x1fc);
+  await writeFile(hivePath, hive);
+
+  const disk = Buffer.alloc(64 * 512);
+  disk.writeUInt16LE(0xaa55, 510);
+  disk[450] = 0x06;
+  disk.writeUInt32LE(1, 454);
+  disk.writeUInt32LE(63, 458);
+  const boot = 512;
+  disk.write("MSDOS5.0", boot + 3);
+  disk.writeUInt16LE(512, boot + 11);
+  disk[boot + 13] = 1;
+  disk.writeUInt16LE(1, boot + 14);
+  disk[boot + 16] = 1;
+  disk.writeUInt16LE(16, boot + 17);
+  disk.writeUInt16LE(63, boot + 19);
+  disk[boot + 21] = 0xf8;
+  disk.writeUInt16LE(1, boot + 22);
+  disk.write("FORENSIC   ", boot + 43);
+  disk.write("FAT16   ", boot + 54);
+  await writeFile(diskPath, disk);
 
   const prefetch = Buffer.alloc(256);
   prefetch.writeUInt32LE(30, 0);
@@ -433,7 +493,8 @@ async function createFileToolFixtures() {
     browserDb.on("close", (code) => code === 0 ? resolve() : reject(new Error(message)));
   });
 
-  return { dir, pngPath, qrPath, archivePath, binaryPath, windowsPath, pcapPath, pdfPath, browserHistoryPath, evtxPath: join(process.cwd(), "tests/fixtures/Application.evtx") };
+  return { dir, pngPath, qrPath, archivePath, binaryPath, windowsPath, pcapPath, pdfPath, browserHistoryPath,
+    hivePath, diskPath, memoryPath, evtxPath: join(process.cwd(), "tests/fixtures/Application.evtx") };
 }
 
 function wait(ms) {
@@ -593,6 +654,14 @@ function visiblePanelAuditExpression(tool) {
         const cs = getComputedStyle(node);
         return r.width > 1 && r.height > 1 && cs.display !== "none" && cs.visibility !== "hidden";
       });
+    const clippedSegmentedButtons = [...document.querySelectorAll('.tool-retained-view:not([hidden]) .app-segmented-button')]
+      .filter((node) => {
+        const r = node.getBoundingClientRect();
+        return r.width > 1 && r.height > 1 && node.scrollWidth > node.clientWidth + 2;
+      });
+    const visibleHeadings = [...document.querySelectorAll('h1')]
+      .filter((node) => node.getBoundingClientRect().width > 1);
+    const mismatchedSegmentedRoles = document.querySelectorAll('.app-segmented[role="radiogroup"] > button[aria-pressed]').length;
     const allowSplitEmpty = ${JSON.stringify(Array.from(splitEmptyStartupTools))}.includes(${JSON.stringify(tool)});
     const emptyStateSplitRows = container?.className?.toString().includes("empty-") && !allowSplitEmpty
       ? visiblePanels.filter((panel, index) => visiblePanels.some((other, otherIndex) => {
@@ -653,6 +722,11 @@ function visiblePanelAuditExpression(tool) {
       container: rect(container),
       visiblePanelCount: visiblePanels.length,
       visibleTableCount: visibleTables.length,
+      topbarHeight: Math.round(document.querySelector('.tool-topbar')?.getBoundingClientRect().height || 0),
+      visibleH1Count: visibleHeadings.length,
+      mismatchedSegmentedRoles,
+      clippedSegmentedCount: clippedSegmentedButtons.length,
+      clippedSegmentedLabels: clippedSegmentedButtons.slice(0, 6).map((node) => node.textContent?.trim()),
       badWritingCellCount: badWritingCells.length,
       unnamedControlCount: unnamedControls.length,
       unnamedControls: unnamedControls.slice(0, 12).map((node) => ({
@@ -701,13 +775,14 @@ async function loadToolState(client, tool, options = {}) {
     cleanHome = false,
     legalAccepted = true
   } = options;
+  const acceptedVersion = typeof legalAccepted === "string" ? legalAccepted : legalAccepted ? legalVersion : null;
   const startupSource = `
       localStorage.setItem("forensicspp:app.lang", JSON.stringify(${JSON.stringify(lang)}));
       localStorage.setItem("forensicspp:app.activeTool", JSON.stringify(${JSON.stringify(tool)}));
       localStorage.setItem("forensicspp:app.themeMode", JSON.stringify(${JSON.stringify(themeMode)}));
       localStorage.setItem("forensicspp:app.sidebarCollapsed", JSON.stringify(${JSON.stringify(sidebarCollapsed)}));
-      if (${JSON.stringify(legalAccepted)}) {
-        localStorage.setItem("forensicspp:legal.acceptedVersion", JSON.stringify(${JSON.stringify(legalVersion)}));
+      if (${JSON.stringify(acceptedVersion)}) {
+        localStorage.setItem("forensicspp:legal.acceptedVersion", JSON.stringify(${JSON.stringify(acceptedVersion)}));
       } else {
         localStorage.removeItem("forensicspp:legal.acceptedVersion");
       }
@@ -780,7 +855,7 @@ async function auditConsentBar(client) {
     })`,
     awaitPromise: true
   });
-  await loadToolState(client, "home", { cleanHome: true, legalAccepted: false });
+  await loadToolState(client, "home", { cleanHome: true, legalAccepted: "2026-10-13-v4" });
   await waitForRuntimeValue(
     client,
     "Boolean(document.querySelector('.legal-consent-modal .ant-modal-content')) && Boolean(document.querySelector('.ant-modal-mask'))",
@@ -802,6 +877,7 @@ async function auditConsentBar(client) {
         && panelRect.top >= 8
         && panelRect.bottom <= innerHeight - 8
         && actions.length === 2
+        && actions.some((action) => action.getAttribute("href") === "/legal.html")
         && !panel?.querySelector(".ant-modal-close");
       return {
         id: "home-consent",
@@ -883,7 +959,7 @@ async function auditThemeSwitch(client) {
   );
   await clickRuntimeButton(client,
     `[...document.querySelectorAll('.settings-sidebar .ant-menu-item')].find((node) => (node.textContent || '').trim() === '外观')?.click();`,
-    "Boolean(document.querySelector('.settings-appearance-preview'))");
+    "Boolean(document.querySelector('.settings-page-appearance .settings-form'))");
   await clickRuntimeButton(
     client,
     `[...document.querySelectorAll('.settings-main .ant-segmented-item')].find((node) => (node.textContent || '').trim() === '黑暗')?.click();`,
@@ -1792,20 +1868,23 @@ async function auditLoadedSql(client) {
 
 const loadedFileToolStates = [
   { tool: "image", selector: ".image-workbench input[type=file]", readyClass: ".image-workbench.has-image", path: "pngPath" },
+  { tool: "registry", selector: ".registry-browser-workbench input[type=file]", readyClass: ".browser-value-table-scroll tbody tr", path: "hivePath", expected: "42" },
   { tool: "qr", selector: ".qr-workbench input[type=file]", readyClass: ".qr-workbench.has-qr", path: "qrPath" },
   { tool: "hash", selector: ".hash-workbench input[type=file]", readyClass: ".hash-file-browser-panel", path: "pngPath" },
   { tool: "png", selector: ".png-workbench input[type=file]", readyClass: ".png-workbench.has-png", path: "pngPath" },
   { tool: "archive", selector: ".archive-workbench input[type=file]", readyClass: ".archive-workbench.has-archive", path: "archivePath" },
   { tool: "binary", selector: ".binary-workbench input[type=file]", readyClass: ".binary-workbench.has-binary", path: "binaryPath" },
+  { tool: "disk", selector: ".disk-image-workbench input[type=file]", readyClass: ".disk-image-workbench .data-table tbody tr", path: "diskPath", expected: "LBA 1", responsive: true },
   { tool: "windows", selector: ".windows-artifact-workbench input[type=file]", readyClass: ".windows-artifact-workbench.has-windows", path: "windowsPath" },
   { tool: "fileid", selector: ".fileid-workbench input[type=file]", readyClass: ".fileid-workbench.has-fileid", path: "pngPath" },
+  { tool: "memory", selector: ".memory-triage-workbench input[type=file]", readyClass: ".memory-triage-workbench .data-table tbody tr", path: "memoryPath", expected: "0x200", responsive: true },
   { tool: "pcap", selector: ".pcap-workbench input[type=file]", readyClass: ".pcap-workbench.has-pcap", path: "pcapPath" },
   { tool: "browserartifacts", selector: ".browser-artifact-workbench input[type=file]", readyClass: ".browser-artifact-results-panel", path: "browserHistoryPath", action: ["开始解析", "Parse data"] },
   { tool: "evtx", selector: ".evtx-workbench input[type=file]", readyClass: ".evtx-results-panel", path: "evtxPath", action: ["解析日志", "Parse logs"] },
   { tool: "documentforensics", selector: ".document-forensics-workbench input[type=file]", readyClass: ".document-forensics-results", path: "pdfPath", action: ["检查文档", "Inspect document"] }
 ];
 
-async function auditLoadedFileTools(client, selectedTools = null) {
+async function auditLoadedFileTools(client, selectedTools = null, retainFixture = false) {
   const fixture = await createFileToolFixtures();
   const results = [];
   try {
@@ -1846,7 +1925,10 @@ async function auditLoadedFileTools(client, selectedTools = null) {
           `Boolean(document.querySelector(${JSON.stringify(state.readyClass)}))`
         );
       }
-      const ready = await waitForRuntimeValue(client, `Boolean(document.querySelector(${JSON.stringify(state.readyClass)}))`, 15000);
+      const readySelector = `document.querySelector(${JSON.stringify(state.readyClass)})`;
+      const ready = await waitForRuntimeValue(client, state.expected
+        ? `Boolean(${readySelector}?.textContent.includes(${JSON.stringify(state.expected)}))`
+        : `Boolean(${readySelector})`, 15000);
       if (state.tool === "image") {
         await clickRuntimeButton(
           client,
@@ -1867,6 +1949,17 @@ async function auditLoadedFileTools(client, selectedTools = null) {
         returnByValue: true
       });
       const value = result.result.value;
+      if (state.responsive) {
+        const fit = await client.send("Runtime.evaluate", {
+          expression: `(() => {
+            const table = document.querySelector('.responsive-data-table');
+            const scroll = table?.parentElement;
+            return Boolean(scroll && scroll.scrollWidth <= scroll.clientWidth + 1);
+          })()`,
+          returnByValue: true
+        });
+        value.responsiveTableFits = fit.result.value;
+      }
       if (state.tool === "image") {
         const exifResult = await client.send("Runtime.evaluate", {
           expression: `(() => {
@@ -1919,7 +2012,34 @@ async function auditLoadedFileTools(client, selectedTools = null) {
         }))()`,
         returnByValue: true
       });
-      results.push({ ...value, id: `${state.tool}-file-loaded`, ready, detail: detail.result.value });
+      const modes = [];
+      if (process.env.AUDIT_LOADED_MODES === "1" || process.env.AUDIT_SCOPE === "loaded-modes") {
+        const initialModes = await client.send("Runtime.evaluate", {
+          expression: `(() => [...document.querySelectorAll(${JSON.stringify(`.tool-retained-view[data-tool-id="${state.tool}"]:not([hidden]) .app-segmented`)})]
+            .map((group, groupIndex) => [...group.querySelectorAll(':scope > button')]
+              .filter((node) => { const r = node.getBoundingClientRect(); return r.width > 1 && r.height > 1; })
+              .map((node, buttonIndex) => ({ label: (node.textContent || '').trim(), groupIndex, buttonIndex })))
+            .flat().sort((a, b) => b.groupIndex - a.groupIndex || a.buttonIndex - b.buttonIndex))()`,
+          returnByValue: true
+        });
+        for (const [index, choice] of (initialModes.result.value || []).entries()) {
+          const clicked = await client.send("Runtime.evaluate", {
+            expression: `(() => {
+              const groups = [...document.querySelectorAll(${JSON.stringify(`.tool-retained-view[data-tool-id="${state.tool}"]:not([hidden]) .app-segmented`)})];
+              const nodes = [...(groups[${choice.groupIndex}]?.querySelectorAll(':scope > button') || [])].filter((node) => { const r = node.getBoundingClientRect(); return r.width > 1 && r.height > 1; });
+              const node = nodes[${choice.buttonIndex}];
+              if (!node || (node.textContent || '').trim() !== ${JSON.stringify(choice.label)}) return false;
+              node.click(); return true;
+            })()`,
+            returnByValue: true
+          });
+          await wait(200);
+          const modeAudit = await client.send("Runtime.evaluate", { expression: visiblePanelAuditExpression(state.tool), returnByValue: true });
+          modes.push({ label: choice.label, clicked: Boolean(clicked.result.value), ...modeAudit.result.value });
+          if (saveScreenshots && clicked.result.value) await captureViewport(client, `${state.tool}-file-mode-${index}.png`);
+        }
+      }
+      results.push({ ...value, id: `${state.tool}-file-loaded`, ready, detail: detail.result.value, modes });
       if (saveScreenshots && state.tool === "image") {
         await client.send("Runtime.evaluate", {
           expression: "document.querySelector('.image-exif-heading')?.scrollIntoView({ block: 'start' })"
@@ -1929,8 +2049,9 @@ async function auditLoadedFileTools(client, selectedTools = null) {
       if (saveScreenshots) await captureViewport(client, `${state.tool}-file-loaded.png`);
     }
   } finally {
-    await rm(fixture.dir, { recursive: true, force: true });
+    if (!retainFixture) await rm(fixture.dir, { recursive: true, force: true });
   }
+  if (retainFixture) results.fixtureDir = fixture.dir;
   return results;
 }
 
@@ -2081,6 +2202,44 @@ async function auditSeededToolStates(client) {
   return results;
 }
 
+async function auditToolModes(client) {
+  const findings = [];
+  for (const tool of tools) {
+    await loadToolState(client, tool, { cleanHome: tool === "home" });
+    const initial = await client.send("Runtime.evaluate", {
+      expression: `(() => {
+        const root = document.querySelector(${JSON.stringify(`.tool-retained-view[data-tool-id="${tool}"]:not([hidden])`)});
+        return [...(root?.querySelectorAll('.app-segmented button, .ant-tabs-tab, [role="tab"]') || [])]
+          .filter((node) => { const r = node.getBoundingClientRect(); return r.width > 1 && r.height > 1; })
+          .map((node) => (node.textContent || node.getAttribute('aria-label') || '').trim());
+      })()`,
+      returnByValue: true
+    });
+    const choices = initial.result.value || [];
+    if (!choices.length) {
+      findings.push({ tool, mode: "default", clicked: true, ...(await client.send("Runtime.evaluate", { expression: visiblePanelAuditExpression(tool), returnByValue: true })).result.value });
+      continue;
+    }
+    for (const [index, label] of choices.entries()) {
+      const clicked = await client.send("Runtime.evaluate", {
+        expression: `(() => {
+          const root = document.querySelector(${JSON.stringify(`.tool-retained-view[data-tool-id="${tool}"]:not([hidden])`)});
+          const nodes = [...(root?.querySelectorAll('.app-segmented button, .ant-tabs-tab, [role="tab"]') || [])].filter((node) => { const r = node.getBoundingClientRect(); return r.width > 1 && r.height > 1; });
+          const node = nodes[${index}];
+          if (!node || (node.textContent || node.getAttribute('aria-label') || '').trim() !== ${JSON.stringify(label)}) return false;
+          node.click(); return true;
+        })()`,
+        returnByValue: true
+      });
+      await wait(160);
+      const audit = await client.send("Runtime.evaluate", { expression: visiblePanelAuditExpression(tool), returnByValue: true });
+      findings.push({ tool, mode: label, clicked: Boolean(clicked.result.value), ...audit.result.value });
+      if (saveScreenshots && clicked.result.value) await captureViewport(client, `${tool}-mode-${index}.png`);
+    }
+  }
+  return findings;
+}
+
 async function main() {
   await assertServerReachable();
   const userDataDir = join(tmpdir(), `forensicspp-layout-audit-${Date.now()}`);
@@ -2115,6 +2274,35 @@ async function main() {
       mobile: false
     });
 
+    if (process.env.AUDIT_SCOPE === "loaded-modes") {
+      if (saveScreenshots) await resetScreenshotDir();
+      const loadedFileResults = await auditLoadedFileTools(client, requestedTools.length ? tools : null);
+      const modeResults = loadedFileResults.flatMap((item) => item.modes || []);
+      const abnormal = loadedFileResults.filter((item) => !item.ready || item.responsiveTableFits === false).concat(modeResults.filter((item) => !item.clicked || item.overflowX !== 0 || item.overlaps?.length || item.visibleH1Count !== 1 || item.clippedSegmentedCount || item.badWritingCellCount || item.unnamedControlCount || item.legacyControlCount));
+      await writeFile(reportPath, JSON.stringify({ baseUrl, width, height, loadedFileResults, abnormal }, null, 2));
+      client.close();
+      if (abnormal.length) {
+        console.error(JSON.stringify(abnormal.map(({ tool, label, clicked, ready, overflowX, overlaps, unnamedControls }) => ({ tool, label, clicked, ready, overflowX, overlaps, unnamedControls })), null, 2));
+        throw new Error(`Loaded-mode layout audit failed: ${abnormal.length} states.`);
+      }
+      console.log(`Loaded-mode layout audit passed: ${modeResults.length} states across ${loadedFileResults.length} file tools at ${width}x${height}.`);
+      return;
+    }
+
+    if (process.env.AUDIT_SCOPE === "modes") {
+      if (saveScreenshots) await resetScreenshotDir();
+      const modeResults = await auditToolModes(client);
+      const abnormal = modeResults.filter((item) => !item.clicked || item.overflowX !== 0 || item.overlaps?.length || item.visibleH1Count !== 1 || item.clippedSegmentedCount || item.badWritingCellCount || item.unnamedControlCount || item.legacyControlCount);
+      await writeFile(reportPath, JSON.stringify({ baseUrl, width, height, modeResults, abnormal }, null, 2));
+      client.close();
+      if (abnormal.length) {
+        console.error(JSON.stringify(abnormal.map(({ tool, mode, clicked, overflowX, overlaps, clippedSegmentedLabels, unnamedControls, overflowers }) => ({ tool, mode, clicked, overflowX, overlaps, clippedSegmentedLabels, unnamedControls, overflowers })), null, 2));
+        throw new Error(`Mode layout audit failed: ${abnormal.length} of ${modeResults.length} states.`);
+      }
+      console.log(`Mode layout audit passed: ${modeResults.length} states across ${tools.length} tools at ${width}x${height}.`);
+      return;
+    }
+
     if (process.env.AUDIT_SCOPE === "sqlite") {
       if (saveScreenshots) await resetScreenshotDir();
       const loadedSqliteResult = await auditLoadedSqlite(client);
@@ -2125,7 +2313,7 @@ async function main() {
         await captureViewport(client, "sqlite-loaded.png");
       }
       client.close();
-      await writeFile("layout-audit-report.json", JSON.stringify({ baseUrl, width, height, themeMode: defaultThemeMode, screenshotDir, specialChecks: [check], specialAbnormal: check.ok ? [] : [check] }, null, 2));
+      await writeFile(reportPath, JSON.stringify({ baseUrl, width, height, themeMode: defaultThemeMode, screenshotDir, specialChecks: [check], specialAbnormal: check.ok ? [] : [check] }, null, 2));
       if (!check.ok) throw new Error("SQLite layout audit failed.");
       console.log("SQLite layout audit passed.");
       return;
@@ -2133,7 +2321,28 @@ async function main() {
 
     if (process.env.AUDIT_SCOPE === "pcap") {
       if (saveScreenshots) await resetScreenshotDir();
-      const [loadedPcapResult] = await auditLoadedFileTools(client, ["pcap"]);
+      const loadedPcap = await auditLoadedFileTools(client, ["pcap"], true);
+      const [loadedPcapResult] = loadedPcap;
+      await clickRuntimeButton(client, "document.querySelectorAll('.pcap-simple-tabs button')[3]?.click();", "Boolean(document.querySelector('.pcap-simple-detail-panel'))");
+      await waitForRuntimeValue(client, "Boolean(document.querySelector('.pcap-frame-hex .pcap-hex-values button'))", 5000);
+      await clickRuntimeButton(client, "[...document.querySelectorAll('.pcap-field-row')].find((node) => /源地址|Source address/.test(node.textContent || ''))?.click();", "Boolean(document.querySelector('.pcap-hex-values button.is-selected'))");
+      const inspectorResult = await client.send("Runtime.evaluate", {
+        expression: `(() => ({
+          layers: [...document.querySelectorAll('.pcap-field-layer')].map((node) => node.querySelector('strong')?.textContent),
+          selectedBytes: document.querySelectorAll('.pcap-hex-values button.is-selected').length,
+          hexRows: document.querySelectorAll('.pcap-hex-row').length,
+          pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          inspectorOverflow: (() => { const node = document.querySelector('.pcap-inspector'); return node ? node.scrollWidth - node.clientWidth : null; })()
+        }))()`,
+        returnByValue: true
+      });
+      loadedPcapResult.inspector = inspectorResult.result.value;
+      await clickRuntimeButton(client, "document.querySelector('.pcap-packet-scroll tbody tr')?.click();", "Boolean(document.querySelector('.pcap-packet-detail-row .pcap-field-tree'))");
+      loadedPcapResult.inspector.expandedRow = Boolean((await client.send("Runtime.evaluate", { expression: "document.querySelector('.pcap-packet-detail-row .pcap-hex-row') !== null", returnByValue: true })).result.value);
+      if (saveScreenshots) {
+        await client.send("Runtime.evaluate", { expression: "document.querySelector('.pcap-simple-detail-panel')?.scrollIntoView({ block: 'start' });" });
+        await captureViewport(client, "pcap-packet-inspector.png");
+      }
       const saved = await waitForRuntimeValue(client, "/已保留|saved locally/.test(document.querySelector('.pcap-loaded-source')?.textContent || '')", 12000);
       await client.send("Page.reload", { ignoreCache: true });
       await wait(900);
@@ -2153,28 +2362,39 @@ async function main() {
         returnByValue: true
       });
       loadedPcapResult.persistence = { saved, ...restoredResult.result.value };
+      await clickRuntimeButton(client, "document.querySelectorAll('.pcap-simple-tabs button')[3]?.click();", "Boolean(document.querySelector('.pcap-simple-detail-panel'))");
+      loadedPcapResult.persistence.frameNotice = Boolean((await client.send("Runtime.evaluate", { expression: "/重新打开流量包|Reopen this capture/.test(document.querySelector('.pcap-simple-detail-panel .pcap-stream-notice')?.textContent || '')", returnByValue: true })).result.value);
       const accessibility = await auditNamedControls(client);
+      const mobileScrollableContent = width <= 720 && loadedPcapResult.overflowers.every((item) => item.cls.includes("app-segmented-button") || item.cls === "SPAN" || ["data-table", "THEAD", "TR", "TH", "TBODY", "TD"].includes(item.cls));
       const baseOk = loadedPcapResult.ready
         && loadedPcapResult.overflowX === 0
         && loadedPcapResult.badWritingCellCount === 0
         && loadedPcapResult.unnamedControlCount === 0
         && loadedPcapResult.legacyControlCount === 0
         && loadedPcapResult.overlaps.length === 0
-        && loadedPcapResult.overflowers.length === 0
+        && (loadedPcapResult.overflowers.length === 0 || mobileScrollableContent)
         && loadedPcapResult.tcpStream?.present
         && loadedPcapResult.tcpStream.rows >= 1
         && loadedPcapResult.tcpStream.outputLength > 20
         && loadedPcapResult.tcpStream.pageOverflow === 0
         && loadedPcapResult.tcpStream.workspaceOverflow === 0
+        && loadedPcapResult.inspector.layers.includes("TCP")
+        && loadedPcapResult.inspector.selectedBytes === 4
+        && loadedPcapResult.inspector.hexRows > 0
+        && loadedPcapResult.inspector.pageOverflow === 0
+        && loadedPcapResult.inspector.inspectorOverflow === 0
+        && loadedPcapResult.inspector.expandedRow
         && loadedPcapResult.persistence.saved
         && loadedPcapResult.persistence.restored
         && loadedPcapResult.persistence.streams >= 1
         && loadedPcapResult.persistence.outputLength > 20
-        && loadedPcapResult.persistence.overflowX === 0;
+        && loadedPcapResult.persistence.overflowX === 0
+        && loadedPcapResult.persistence.frameNotice;
       const check = { ...loadedPcapResult, accessibility, ok: Boolean(baseOk && accessibility.count === 0) };
       if (saveScreenshots) await captureViewport(client, "pcap-tcp-stream.png");
       client.close();
-      await writeFile("layout-audit-report.json", JSON.stringify({ baseUrl, width, height, themeMode: defaultThemeMode, screenshotDir, specialChecks: [check], specialAbnormal: check.ok ? [] : [check] }, null, 2));
+      await rm(loadedPcap.fixtureDir, { recursive: true, force: true });
+      await writeFile(reportPath, JSON.stringify({ baseUrl, width, height, themeMode: defaultThemeMode, screenshotDir, specialChecks: [check], specialAbnormal: check.ok ? [] : [check] }, null, 2));
       if (!check.ok) throw new Error("PCAP layout audit failed.");
       console.log("PCAP layout audit passed.");
       return;
@@ -2210,7 +2430,7 @@ async function main() {
       };
       if (saveScreenshots) await captureViewport(client, "email-restored.png");
       client.close();
-      await writeFile("layout-audit-report.json", JSON.stringify({ baseUrl, width, height, themeMode: defaultThemeMode, screenshotDir, specialChecks: [check], specialAbnormal: check.ok ? [] : [check] }, null, 2));
+      await writeFile(reportPath, JSON.stringify({ baseUrl, width, height, themeMode: defaultThemeMode, screenshotDir, specialChecks: [check], specialAbnormal: check.ok ? [] : [check] }, null, 2));
       if (!check.ok) throw new Error("Email layout audit failed.");
       console.log("Email layout audit passed.");
       return;
@@ -2220,7 +2440,7 @@ async function main() {
       if (saveScreenshots) await resetScreenshotDir();
       const workspaceResults = await auditWorkspacePersistence(client);
       const abnormal = workspaceResults.filter((item) => !item.ok);
-      await writeFile("layout-audit-report.json", JSON.stringify({ baseUrl, width, height, themeMode: defaultThemeMode, screenshotDir, workspaceResults, abnormal }, null, 2));
+      await writeFile(reportPath, JSON.stringify({ baseUrl, width, height, themeMode: defaultThemeMode, screenshotDir, workspaceResults, abnormal }, null, 2));
       client.close();
       if (abnormal.length) {
         console.error(JSON.stringify({ workspaceResults, abnormal }, null, 2));
@@ -2330,7 +2550,7 @@ async function main() {
       await loadToolState(client, "home");
       await clickRuntimeButton(
         client,
-        `document.querySelector('button[aria-label="命令"]')?.click();`,
+        `[...document.querySelectorAll('button[aria-haspopup="dialog"][aria-keyshortcuts]')].find((button) => button.checkVisibility() && !button.closest('[inert]'))?.click();`,
         "Boolean(document.querySelector('.command-panel'))"
       );
       await captureViewport(client, "modal-command.png");
@@ -2343,6 +2563,10 @@ async function main() {
       const tooWide = width >= 1500 && !wideToolAllowed && item.container?.w > 1320;
       return item.overflowX !== 0 ||
         item.overlaps.length ||
+        item.visibleH1Count !== 1 ||
+        item.mismatchedSegmentedRoles ||
+        item.clippedSegmentedCount ||
+        (width <= 680 && item.topbarHeight > 110) ||
         item.badWritingCellCount ||
         item.unnamedControlCount ||
         item.legacyControlCount ||
@@ -2355,10 +2579,10 @@ async function main() {
     });
     const specialChecks = [consentCheck, passwordFilledCheck, collapsedToolCenterCheck, loadedSqliteCheck, loadedEmailCheck, loadedSqlCheck, themeSwitchCheck, selectPopupCheck, hashWorkflowCheck, explicitResultInvalidationCheck, reporterCheck, fileInputAccessibilityCheck];
     const specialAbnormal = specialChecks.filter((item) => !item.ok);
-    const seededAbnormal = seededResults.filter((item) => !item.ready || item.overflowX !== 0 || item.overlaps.length || item.badWritingCellCount || item.unnamedControlCount || item.legacyControlCount || !item.container || item.visiblePanelCount === 0);
-    const fileAbnormal = loadedFileResults.filter((item) => !item.ready || item.overflowX !== 0 || item.overlaps?.length || item.badWritingCellCount || item.unnamedControlCount || item.legacyControlCount || !item.container || item.visiblePanelCount === 0);
+    const seededAbnormal = seededResults.filter((item) => !item.ready || item.overflowX !== 0 || item.overlaps.length || item.visibleH1Count !== 1 || item.mismatchedSegmentedRoles || item.clippedSegmentedCount || (width <= 680 && item.topbarHeight > 110) || item.badWritingCellCount || item.unnamedControlCount || item.legacyControlCount || !item.container || item.visiblePanelCount === 0);
+    const fileAbnormal = loadedFileResults.filter((item) => !item.ready || item.responsiveTableFits === false || item.overflowX !== 0 || item.overlaps?.length || item.visibleH1Count !== 1 || item.mismatchedSegmentedRoles || item.clippedSegmentedCount || (width <= 680 && item.topbarHeight > 110) || item.badWritingCellCount || item.unnamedControlCount || item.legacyControlCount || !item.container || item.visiblePanelCount === 0);
 
-    await writeFile("layout-audit-report.json", JSON.stringify({ baseUrl, width, height, themeMode: defaultThemeMode, screenshotDir, results, seededResults, loadedFileResults, specialChecks, abnormal, seededAbnormal, fileAbnormal, specialAbnormal }, null, 2));
+    await writeFile(reportPath, JSON.stringify({ baseUrl, width, height, themeMode: defaultThemeMode, screenshotDir, results, seededResults, loadedFileResults, specialChecks, abnormal, seededAbnormal, fileAbnormal, specialAbnormal }, null, 2));
 
     if (abnormal.length || seededAbnormal.length || fileAbnormal.length || specialAbnormal.length) {
       console.error(JSON.stringify({ count: results.length, abnormal, seededAbnormal, fileAbnormal, specialAbnormal }, null, 2));

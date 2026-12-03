@@ -26,6 +26,35 @@ export type AutoTextareaProps = React.TextareaHTMLAttributes<HTMLTextAreaElement
   maxRows?: number;
 };
 
+export function revealTextareaSelection(element: HTMLTextAreaElement, start: number, end: number) {
+  element.focus();
+  element.setSelectionRange(start, end);
+  if (element.scrollHeight <= element.clientHeight) return;
+
+  // Textarea selection APIs move the caret without necessarily scrolling the contents.
+  const style = getComputedStyle(element);
+  const mirror = document.createElement("div");
+  Object.assign(mirror.style, {
+    position: "fixed", left: "-10000px", top: "0", visibility: "hidden",
+    boxSizing: "border-box", width: `${element.clientWidth}px`, padding: style.padding,
+    fontFamily: style.fontFamily, fontSize: style.fontSize, fontWeight: style.fontWeight, fontStyle: style.fontStyle,
+    lineHeight: style.lineHeight, letterSpacing: style.letterSpacing, textIndent: style.textIndent,
+    wordSpacing: style.wordSpacing, tabSize: style.tabSize, direction: style.direction,
+    whiteSpace: style.whiteSpace, overflowWrap: style.overflowWrap, wordBreak: style.wordBreak,
+  });
+  const marker = document.createElement("span");
+  marker.textContent = element.value.slice(start) || "\u200b";
+  mirror.append(element.value.slice(0, start), marker);
+  document.body.append(mirror);
+  const caretTop = marker.getClientRects()[0]?.top;
+  const line = Number.parseFloat(style.lineHeight) || 21;
+  const top = caretTop === undefined ? undefined : caretTop - mirror.getBoundingClientRect().top;
+  mirror.remove();
+  if (top !== undefined && (top < element.scrollTop || top + line > element.scrollTop + element.clientHeight)) {
+    element.scrollTop = top - (element.clientHeight - line) / 2;
+  }
+}
+
 /** A single native textarea: content grows, large documents stay scrollable,
  * and user resizing establishes a preferred height for subsequent edits. */
 export const AutoTextarea = React.forwardRef<HTMLTextAreaElement, AutoTextareaProps>(function AutoTextarea(

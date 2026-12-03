@@ -23,6 +23,7 @@ import { readFile, readdir, access } from "node:fs/promises";
 import { resolve, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
+import { unpackLookupPackScript } from "./lookup-pack-script.mjs";
 
 export async function verifyOfflineDistribution(root) {
   const manifest = JSON.parse(await readFile(join(root, "OFFLINE_MANIFEST.json"), "utf8"));
@@ -33,7 +34,8 @@ export async function verifyOfflineDistribution(root) {
     if ((await readdir(root)).includes(name)) throw new Error(`Unexpected server launcher: ${name}`);
   }
   for (const pack of manifest.lookup) {
-    const bytes = await readFile(join(root, pack.path));
+    const payload = await readFile(join(root, pack.portablePath ?? pack.path));
+    const bytes = pack.portablePath ? unpackLookupPackScript(payload, pack.bytes) : payload;
     if (bytes.length !== pack.bytes || createHash("sha256").update(bytes).digest("hex") !== pack.sha256) throw new Error(`Offline data checksum mismatch: ${pack.path}`);
   }
   const sources = await readFile(join(root, "sources/heic-sources.tar.gz"));

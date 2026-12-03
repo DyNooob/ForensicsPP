@@ -20,20 +20,10 @@
  */
 
 import { unzipSync } from "fflate";
+import type { AndroidJarV1Verification } from "../../models";
 import { validateZipExpansion } from "../archive/zipDirectory";
 
-export type JarV1Verification = {
-  present: boolean;
-  verified: boolean;
-  signerBase: string;
-  manifestEntries: number;
-  verifiedEntries: number;
-  sfManifestDigestVerified: boolean;
-  cmsSignatureVerified: boolean;
-  signerCertificateSha256: string;
-  errors: string[];
-  warnings: string[];
-};
+export type JarV1Verification = AndroidJarV1Verification;
 
 type DerNode={tag:number,start:number,contentStart:number,end:number};
 function readDerNode(bytes:Uint8Array,offset:number,limit:number):DerNode|null{if(offset<0||offset+2>limit)return null;const tag=bytes[offset];let c=offset+1,first=bytes[c++],len=0;if((first&0x80)===0)len=first;else{const n=first&0x7f;if(!n||n>4||c+n>limit)return null;for(let i=0;i<n;i++)len=len*256+bytes[c+i];c+=n;}const end=c+len;return end<=limit&&end>=c?{tag,start:offset,contentStart:c,end}:null;}
@@ -48,8 +38,70 @@ function base64Bytes(value:string){try{const raw=atob(value.replace(/\s+/g,""));
 function equal(a:Uint8Array,b:Uint8Array){if(a.length!==b.length)return false;let x=0;for(let i=0;i<a.length;i++)x|=a[i]^b[i];return x===0;}
 async function digest(bytes:Uint8Array,name:"SHA-1"|"SHA-256"|"SHA-384"|"SHA-512"){return new Uint8Array(await crypto.subtle.digest(name,bytes.slice().buffer));}
 function digestName(label:string):"SHA-1"|"SHA-256"|"SHA-384"|"SHA-512"|null{const x=label.toUpperCase().replace(/_/g,"-");if(x.includes("SHA-512"))return"SHA-512";if(x.includes("SHA-384"))return"SHA-384";if(x.includes("SHA-256"))return"SHA-256";if(x.includes("SHA1")||x.includes("SHA-1"))return"SHA-1";return null;}
-function parseManifestSections(bytes:Uint8Array){const text=new TextDecoder().decode(bytes).replace(/\r\n/g,"\n").replace(/\r/g,"\n");const rawSections=text.split(/\n\n+/);return rawSections.map(section=>{const logical:string[]=[];for(const line of section.split("\n")){if(line.startsWith(" ")&&logical.length)logical[logical.length-1]+=line.slice(1);else logical.push(line);}const values=new Map<string,string>();for(const line of logical){const i=line.indexOf(": ");if(i>0)values.set(line.slice(0,i),line.slice(i+2));}return values;});}
-async function verifyManifest(files:Record<string,Uint8Array>,manifest:Uint8Array){const sections=parseManifestSections(manifest);let verified=0,entries=0;const errors:string[]=[],warnings:string[]=[];for(const section of sections.slice(1)){const name=section.get("Name");if(!name)continue;entries++;const data=files[name];if(!data){errors.push(`Manifest entry is missing from APK: ${name}`);continue;}const digestField=Array.from(section.entries()).find(([key])=>/-Digest$/i.test(key)&&digestName(key));if(!digestField){warnings.push(`No supported digest in MANIFEST.MF for ${name}`);continue;}const alg=digestName(digestField[0])!;const actual=await digest(data,alg),expected=base64Bytes(digestField[1]);if(equal(actual,expected))verified++;else errors.push(`${name}: ${alg} digest mismatch.`);}return{entries,verified,errors,warnings};}
+type ManifestSection = {
+  fields: Map<string, string>;
+  bytes: Uint8Array;
+};
+
+function parseManifestSections(bytes: Uint8Array): ManifestSection[] {
+  const decoder = new TextDecoder();
+  const sections: ManifestSection[] = [];
+  let sectionStart = 0;
+  let lineStart = 0;
+
+  function addSection(end: number) {
+    const sectionBytes = bytes.subarray(sectionStart, end);
+    const fields = new Map<string, string>();
+    const unfolded = decoder.decode(sectionBytes).replace(/(?:\r\n|\r|\n) /g, "");
+    for (const line of unfolded.split(/\r\n|\r|\n/)) {
+      const separator = line.indexOf(": ");
+      if (separator > 0) fields.set(line.slice(0, separator).toLowerCase(), line.slice(separator + 2));
+    }
+    sections.push({ fields, bytes: sectionBytes });
+  }
+
+  for (let offset = 0; offset < bytes.length; offset++) {
+    const byte = bytes[offset];
+    if (byte !== 0x0d && byte !== 0x0a) continue;
+    const emptyLine = offset === lineStart;
+    if (byte === 0x0d && bytes[offset + 1] === 0x0a) offset++;
+    if (emptyLine) {
+      // The signature hashes the original section bytes including its empty line.
+      if (lineStart > sectionStart) addSection(offset + 1);
+      sectionStart = offset + 1;
+    }
+    lineStart = offset + 1;
+  }
+  if (sectionStart < bytes.length) addSection(bytes.length);
+  return sections;
+}
+
+async function verifyManifest(files: Record<string, Uint8Array>, sections: ManifestSection[]) {
+  let verified = 0;
+  let entries = 0;
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  for (const { fields } of sections.slice(1)) {
+    const name = fields.get("name");
+    if (!name) continue;
+    entries++;
+    const data = files[name];
+    if (!data) {
+      errors.push(`Manifest entry is missing from APK: ${name}`);
+      continue;
+    }
+    const digestField = Array.from(fields).find(([key]) => key.endsWith("-digest") && digestName(key));
+    if (!digestField) {
+      warnings.push(`No supported digest in MANIFEST.MF for ${name}`);
+      continue;
+    }
+    const alg = digestName(digestField[0])!;
+    const actual = await digest(data, alg);
+    if (equal(actual, base64Bytes(digestField[1]))) verified++;
+    else errors.push(`${name}: ${alg} digest mismatch.`);
+  }
+  return { entries, verified, errors, warnings };
+}
 function findAttributeDigest(cms:Uint8Array,signedAttrs:DerNode){for(const attr of children(cms,signedAttrs)){const parts=children(cms,attr);if(parts.length<2||oid(cms,parts[0])!=="1.2.840.113549.1.9.4")continue;const set=parts[1],value=children(cms,set)[0];if(value?.tag===0x04)return cms.slice(value.contentStart,value.end);}return new Uint8Array();}
 function extractCms(cms:Uint8Array){const root=readDerNode(cms,0,cms.length);if(!root)return null;const ci=children(cms,root),wrapper=ci.find(n=>(n.tag&0xe0)===0xa0);const signedData=wrapper?children(cms,wrapper)[0]:null;if(!signedData)return null;const fields=children(cms,signedData);const certContainer=fields.find(n=>n.tag===0xa0),signerSet=fields.find(n=>n.tag===0x31&&n.start>(certContainer?.start??0));if(!certContainer||!signerSet)return null;const certs:Uint8Array[]=[];let c=certContainer.contentStart;while(c<certContainer.end&&certs.length<32){const n=readDerNode(cms,c,certContainer.end);if(!n)break;if(n.tag===0x30)certs.push(cms.slice(n.start,n.end));c=n.end;}const signer=children(cms,signerSet)[0];if(!signer)return null;const parts=children(cms,signer);if(parts.length<5)return null;const digestAlg=children(cms,parts[2])[0],hashOid=digestAlg?oid(cms,digestAlg):"";let i=3,signedAttrs:DerNode|null=null;if(parts[i]?.tag===0xa0){signedAttrs=parts[i];i++;}const signatureAlg=parts[i],signature=parts[i+1];if(!signatureAlg||signature?.tag!==0x04)return null;const sigOid=oid(cms,children(cms,signatureAlg)[0]);return{certs,hashOid,sigOid,signedAttrs,signature:cms.slice(signature.contentStart,signature.end)};}
 const HASH_OIDS:Record<string,"SHA-1"|"SHA-256"|"SHA-384"|"SHA-512">={"1.3.14.3.2.26":"SHA-1","2.16.840.1.101.3.4.2.1":"SHA-256","2.16.840.1.101.3.4.2.2":"SHA-384","2.16.840.1.101.3.4.2.3":"SHA-512"};
@@ -60,6 +112,7 @@ async function verifyCms(cmsBytes:Uint8Array,sf:Uint8Array){const parsed=extract
 export type JarV1ManifestSf = {
   manifestEntries: number;
   verifiedEntries: number;
+  sfManifestDigestPresent: boolean;
   sfManifestDigestVerified: boolean;
   perSectionTotal: number;
   perSectionVerified: number;
@@ -68,10 +121,11 @@ export type JarV1ManifestSf = {
 };
 
 export async function verifyJarV1ManifestAndSf(files: Record<string,Uint8Array>, manifest: Uint8Array, sf: Uint8Array): Promise<JarV1ManifestSf> {
-  const mf = await verifyManifest(files, manifest);
+  const manifestSections = parseManifestSections(manifest);
+  const mf = await verifyManifest(files, manifestSections);
   const sfSections = parseManifestSections(sf);
-  const main = sfSections[0] ?? new Map<string,string>();
-  const manifestDigestField = Array.from(main.entries()).find(([key]) => /Digest-Manifest$/i.test(key) && digestName(key));
+  const main = sfSections[0]?.fields ?? new Map<string, string>();
+  const manifestDigestField = Array.from(main).find(([key]) => key.endsWith("-digest-manifest") && digestName(key));
   let sfManifestDigestVerified = false;
   const errors: string[] = [...mf.errors];
   const warnings: string[] = [...mf.warnings];
@@ -81,26 +135,94 @@ export async function verifyJarV1ManifestAndSf(files: Record<string,Uint8Array>,
     sfManifestDigestVerified = equal(actual, base64Bytes(manifestDigestField[1]));
     if (!sfManifestDigestVerified) errors.push(`${alg} digest of MANIFEST.MF does not match the .SF main section.`);
   }
-  const mfSectionsByName = new Map<string, Map<string,string>>(
-    parseManifestSections(manifest).slice(1).filter((s) => s.get("Name")).map((s) => [s.get("Name")!, s])
-  );
+  const mfSectionsByName = new Map<string, ManifestSection>();
+  for (const section of manifestSections.slice(1)) {
+    const name = section.fields.get("name");
+    if (name) mfSectionsByName.set(name, section);
+  }
   let perSectionTotal = 0;
   let perSectionVerified = 0;
-  for (const section of sfSections.slice(1)) {
-    const name = section.get("Name");
+  for (const { fields } of sfSections.slice(1)) {
+    const name = fields.get("name");
     if (!name) continue;
-    const field = Array.from(section.entries()).find(([key]) => /-Digest$/i.test(key) && digestName(key));
+    const field = Array.from(fields).find(([key]) => key.endsWith("-digest") && digestName(key));
     if (!field) continue;
     perSectionTotal++;
     const mfSection = mfSectionsByName.get(name);
     if (!mfSection) { errors.push(`${name}: listed in .SF but absent from MANIFEST.MF`); continue; }
-    const mfField = Array.from(mfSection.entries()).find(([key]) => /-Digest$/i.test(key) && digestName(key));
-    if (!mfField) { warnings.push(`${name}: no digest in MANIFEST.MF`); continue; }
-    if (field[1].trim() === mfField[1].trim()) perSectionVerified++;
-    else errors.push(`${name}: .SF per-section digest does not match the MANIFEST.MF digest.`);
+    const actual = await digest(mfSection.bytes, digestName(field[0])!);
+    if (equal(actual, base64Bytes(field[1]))) perSectionVerified++;
+    else errors.push(`${name}: .SF per-section digest does not match the MANIFEST.MF section.`);
   }
   if (!sfManifestDigestVerified && perSectionTotal === 0) warnings.push("The .SF file has no whole-manifest digest and no per-section digests; v1 signature cannot fully attest MANIFEST.MF.");
-  return { manifestEntries: mf.entries, verifiedEntries: mf.verified, sfManifestDigestVerified, perSectionTotal, perSectionVerified, errors, warnings };
+  return {
+    manifestEntries: mf.entries,
+    verifiedEntries: mf.verified,
+    sfManifestDigestPresent: Boolean(manifestDigestField),
+    sfManifestDigestVerified,
+    perSectionTotal,
+    perSectionVerified,
+    errors,
+    warnings,
+  };
 }
 
-export async function verifyJarV1Signature(apkBytes:Uint8Array):Promise<JarV1Verification>{const empty:JarV1Verification={present:false,verified:false,signerBase:"",manifestEntries:0,verifiedEntries:0,sfManifestDigestVerified:false,cmsSignatureVerified:false,signerCertificateSha256:"",errors:[],warnings:[]};try{validateZipExpansion(apkBytes,{maxEntries:20000,maxEntryUncompressed:256*1024*1024,maxTotalUncompressed:1024*1024*1024,maxCompressionRatio:500,ratioGuardMinimum:4*1024*1024});const files=unzipSync(apkBytes),manifest=files["META-INF/MANIFEST.MF"]??files["META-INF/manifest.mf"];const sfName=Object.keys(files).find(n=>/^META-INF\/[^/]+\.SF$/i.test(n)),sigName=sfName?Object.keys(files).find(n=>new RegExp(`^META-INF/${sfName.split("/").pop()!.replace(/\.SF$/i,"").replace(/[.*+?^${}()|[\]\\]/g,"\\$&")}\\.(?:RSA|EC|DSA)$`,"i").test(n)):undefined;if(!manifest||!sfName||!sigName)return empty;const sf=files[sfName],cms=files[sigName],base=sfName.split("/").pop()!.replace(/\.SF$/i,"");const msf=await verifyJarV1ManifestAndSf(files,manifest,sf);const cmsResult=await verifyCms(cms,sf);const attestedAll=msf.sfManifestDigestVerified||(msf.perSectionTotal>0&&msf.perSectionVerified===msf.perSectionTotal&&msf.perSectionTotal>=msf.manifestEntries);const errors=[...msf.errors,...cmsResult.errors];const warnings=[...msf.warnings,...cmsResult.warnings];return{present:true,verified:msf.verifiedEntries===msf.manifestEntries&&msf.manifestEntries>0&&attestedAll&&cmsResult.verified&&!errors.length,signerBase:base,manifestEntries:msf.manifestEntries,verifiedEntries:msf.verifiedEntries,sfManifestDigestVerified:msf.sfManifestDigestVerified,cmsSignatureVerified:cmsResult.verified,signerCertificateSha256:cmsResult.certSha256,errors,warnings};}catch(e){return{...empty,present:true,errors:[e instanceof Error?e.message:String(e)]};}}
+export async function verifyJarV1Signature(apkBytes: Uint8Array): Promise<JarV1Verification> {
+  const empty: JarV1Verification = {
+    present: false,
+    verified: false,
+    signerBase: "",
+    manifestEntries: 0,
+    verifiedEntries: 0,
+    sfManifestDigestPresent: false,
+    sfManifestDigestVerified: false,
+    perSectionTotal: 0,
+    perSectionVerified: 0,
+    cmsSignatureVerified: false,
+    signerCertificateSha256: "",
+    errors: [],
+    warnings: [],
+  };
+  try {
+    validateZipExpansion(apkBytes, {
+      maxEntries: 20000,
+      maxEntryUncompressed: 256 * 1024 * 1024,
+      maxTotalUncompressed: 1024 * 1024 * 1024,
+      maxCompressionRatio: 500,
+      ratioGuardMinimum: 4 * 1024 * 1024,
+    });
+    const files = unzipSync(apkBytes);
+    const manifest = files["META-INF/MANIFEST.MF"] ?? files["META-INF/manifest.mf"];
+    const names = Object.keys(files);
+    const sfName = names.find(name => /^META-INF\/[^/]+\.SF$/i.test(name));
+    if (!manifest || !sfName) return empty;
+    const signerBase = sfName.slice("META-INF/".length, -".SF".length);
+    const normalizedBase = `META-INF/${signerBase.toUpperCase()}`;
+    const sigName = names.find(name => /\.(?:RSA|EC|DSA)$/i.test(name) &&
+      name.slice(0, name.lastIndexOf(".")).toUpperCase() === normalizedBase);
+    if (!sigName) return empty;
+
+    const sf = files[sfName];
+    const msf = await verifyJarV1ManifestAndSf(files, manifest, sf);
+    const cms = await verifyCms(files[sigName], sf);
+    const attestedAll = msf.sfManifestDigestVerified || (
+      msf.perSectionTotal > 0 &&
+      msf.perSectionVerified === msf.perSectionTotal &&
+      msf.perSectionTotal >= msf.manifestEntries
+    );
+    const errors = [...msf.errors, ...cms.errors];
+    return {
+      ...msf,
+      present: true,
+      verified: msf.verifiedEntries === msf.manifestEntries && msf.manifestEntries > 0 &&
+        attestedAll && cms.verified && !errors.length,
+      signerBase,
+      cmsSignatureVerified: cms.verified,
+      signerCertificateSha256: cms.certSha256,
+      errors,
+      warnings: [...msf.warnings, ...cms.warnings],
+    };
+  } catch (error) {
+    return { ...empty, present: true, errors: [error instanceof Error ? error.message : String(error)] };
+  }
+}

@@ -24,7 +24,10 @@ import { ErrorNotice } from "../components/AnalysisNotice";
 import React from "react";
 import { AutoTextarea } from "../components/AutoTextarea";
 import { AButton, ALinearProgress, ASelect, ASegmentedButton, ASegmentedGroup, InfoTable, ToolPanelHeader } from "../components/ui";
+import { evidenceIdForFile } from "../core/evidence/identity";
+import { setCurrentEvidenceFiles } from "../features/reporter/evidence";
 import { rememberTimelineEvents, timelineBounds } from "../features/reporter/timeline";
+import { analyzeTimelineSources, MAX_TIMELINE_TEXT_BYTES, timelineJson, type TimelineAnalysis, type TimelineSource } from "../features/timeline/analysis";
 import { formatTimelineDuration, timelineToCsv } from "../features/timestamp/analyzer";
 import type { TimestampWorkerRequest, TimestampWorkerResult } from "../features/timestamp/timestamp.worker";
 import { copy } from "../i18n";
@@ -33,188 +36,150 @@ import { downloadTextFile } from "../utils/files";
 import { useStoredState } from "../utils/storage";
 import { runWorkerTask } from "../utils/workerTask";
 
-const PAGE_SIZE = 100;
+const PAGE_SIZE = 50;
+const PASTED_SOURCE = "timeline-pasted-text";
+const EMPTY_EVENTS: TimelineEvent[] = [];
 const MAX_TIMELINE_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_TIMELINE_TOTAL_BYTES = 64 * 1024 * 1024;
-const MAX_TIMELINE_TEXT_BYTES = 32 * 1024 * 1024;
-
-type TimelineSource = {
-  name: string;
-  text: string;
-  size: number;
-  lastModified: number;
-};
-
-function timelineJson(source: string, events: TimelineEvent[], sources: TimelineSource[]) {
-  return JSON.stringify({
-    source,
-    sources: sources.map((item) => ({ name: item.name, size: item.size, lastModified: item.lastModified })),
-    exportedAt: new Date().toISOString(),
-    events
-  }, null, 2);
-}
 
 export function TimelineTool({ t, active = true }: { t: (typeof copy)["zh"]; active?: boolean }) {
-  const english = t.waiting === "Waiting";
   const [input, setInput] = useStoredState("timeline.input.v3", "");
   const [source, setSource] = useStoredState("timeline.source.v3", t.pasted_text);
-  const [sources, setSources] = React.useState<TimelineSource[]>([]);
+  const [{ files, intakeError }, setIntake] = React.useState<{ files: File[]; intakeError: string }>({ files: [], intakeError: "" });
   const [query, setQuery] = React.useState("");
   const [format, setFormat] = React.useState("");
+  const [sourceFilter, setSourceFilter] = React.useState("");
   const [sortMode, setSortMode] = React.useState<"time" | "line">("time");
-  const [selectedId, setSelectedId] = React.useState("");
   const [page, setPage] = React.useState(0);
   const [dragActive, setDragActive] = React.useState(false);
-  const [error, setError] = React.useState("");
+  const [textError, setTextError] = React.useState("");
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const workbenchRef = React.useRef<HTMLDivElement | null>(null);
-  const requestRef = React.useRef(0);
   const deferredInput = React.useDeferredValue(input);
-  const hasInput = Boolean(input.trim() || sources.length);
-  const sourceLabel = sources.length === 1
-    ? sources[0].name
-    : sources.length > 1
-      ? (english ? `${sources.length} files` : `${sources.length} 个文件`)
-      : (/^(?:pasted text|粘贴文本)$/i.test(source) ? (t.pasted_text) : source);
-  const parsedSources = React.useMemo(() => sources.length
-    ? sources
-    : input.trim()
-      ? [{ name: sourceLabel, text: deferredInput, size: new TextEncoder().encode(deferredInput).byteLength, lastModified: 0 }]
-      : [], [deferredInput, input, sourceLabel, sources]);
-  const [events, setEvents] = React.useState<TimelineEvent[]>([]);
-  const [parsing, setParsing] = React.useState(false);
+  const waitingForInput = input !== deferredInput;
+  const hasInput = Boolean(input.trim() || files.length);
+  const pastedLabel = /^(?:pasted text|粘贴文本)?$/i.test(source) ? t.pasted_text : source;
+  const fileSources = React.useMemo<TimelineSource[]>(() => files.map((file) => ({
+    id: evidenceIdForFile(file),
+    name: file.webkitRelativePath || file.name,
+    content: file,
+    size: file.size,
+    lastModified: file.lastModified
+  })), [files]);
+  const parsedSources = React.useMemo(() => deferredInput.trim()
+    ? [...fileSources, { name: pastedLabel, content: deferredInput, size: new TextEncoder().encode(deferredInput).byteLength, lastModified: 0 }]
+    : fileSources, [deferredInput, fileSources, pastedLabel]);
+  const sourceLabel = parsedSources.length === 1 ? parsedSources[0].name
+    : parsedSources.length > 1 ? t.timeline_source_count.replace("{count}", String(parsedSources.length)) : undefined;
+  const sourcesById = React.useMemo(() => {
+    const occurrences = new Map<string, number>();
+    const totals = new Map<string, number>();
+    for (const item of parsedSources) totals.set(item.name, (totals.get(item.name) ?? 0) + 1);
+    return new Map(parsedSources.map((item) => {
+      const occurrence = (occurrences.get(item.name) ?? 0) + 1;
+      occurrences.set(item.name, occurrence);
+      const label = (totals.get(item.name) ?? 0) > 1 ? `${item.name} (${occurrence})` : item.name;
+      return [item.id ?? PASTED_SOURCE, label];
+    }));
+  }, [parsedSources]);
+  const sourceOrder = React.useMemo(() => new Map(parsedSources.map((item, index) => [item.id ?? PASTED_SOURCE, index])), [parsedSources]);
+  const [completed, setCompleted] = React.useState<{ sourceList: TimelineSource[]; analysis: TimelineAnalysis } | null>(null);
+  const completedRef = React.useRef<typeof completed>(null);
+  const analysis = !waitingForInput && completed?.sourceList === parsedSources ? completed.analysis : null;
+  const parsing = active && hasInput && !analysis;
+  const events = analysis?.events ?? EMPTY_EVENTS;
+  const safeSourceFilter = sourcesById.has(sourceFilter) ? sourceFilter : "";
   const formats = React.useMemo(() => Array.from(new Set(events.map((event) => event.format))).sort(), [events]);
+  const safeFormat = formats.includes(format) ? format : "";
   const filteredEvents = React.useMemo(() => {
     const needle = query.trim().toLowerCase();
+    const order = (event: TimelineEvent) => sourceOrder.get(event.sourceId ?? PASTED_SOURCE) ?? 0;
+    const byLocation = (a: TimelineEvent, b: TimelineEvent) =>
+      order(a) - order(b) || a.line - b.line || (a.column ?? 0) - (b.column ?? 0);
     return events
-      .filter((event) => !format || event.format === format)
-      .filter((event) => !needle || [event.iso, event.local, event.raw, event.format, event.source, event.context].join(" ").toLowerCase().includes(needle))
-      .sort((left, right) => sortMode === "line"
-        ? left.line - right.line || left.source.localeCompare(right.source) || (left.epochMs ?? 0) - (right.epochMs ?? 0)
-        : (left.epochMs ?? 0) - (right.epochMs ?? 0) || left.source.localeCompare(right.source) || left.line - right.line);
-  }, [events, format, query, sortMode]);
+      .filter((event) => !safeFormat || event.format === safeFormat)
+      .filter((event) => !safeSourceFilter || (event.sourceId ?? PASTED_SOURCE) === safeSourceFilter)
+      .filter((event) => !needle || [event.iso, event.local, event.raw, event.format, event.source, event.context].some((part) => part.toLowerCase().includes(needle)))
+      .sort((left, right) => sortMode === "line" ? byLocation(left, right)
+        : (left.epochMs ?? 0) - (right.epochMs ?? 0) || byLocation(left, right));
+  }, [events, safeFormat, query, safeSourceFilter, sortMode, sourceOrder]);
   const pageCount = Math.max(1, Math.ceil(filteredEvents.length / PAGE_SIZE));
   const visibleEvents = React.useMemo(() => filteredEvents.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE), [filteredEvents, page]);
-  const selectedEvent = React.useMemo(() => events.find((event) => event.id === selectedId) ?? null, [events, selectedId]);
   const { first: firstEvent, last: lastEvent } = React.useMemo(() => timelineBounds(events), [events]);
   const span = firstEvent?.epochMs != null && lastEvent?.epochMs != null
     ? formatTimelineDuration(Math.max(0, Math.floor((lastEvent.epochMs - firstEvent.epochMs) / 1000)))
     : "--";
 
-  React.useEffect(() => {
-    rememberTimelineEvents(workbenchRef.current, events);
-  }, [events]);
+  React.useLayoutEffect(() => {
+    const workbench = workbenchRef.current;
+    const retainedView = workbench?.closest(".tool-retained-view");
+    rememberTimelineEvents(retainedView, events);
+    setCurrentEvidenceFiles(workbench, files);
+    return () => {
+      rememberTimelineEvents(retainedView, []);
+      setCurrentEvidenceFiles(workbench, []);
+    };
+  }, [events, files]);
 
   React.useEffect(() => {
-    const controller = new AbortController();
-    if (!active) {
-      setParsing(false);
-      return () => controller.abort();
-    }
+    if (!active) return;
     if (!parsedSources.length) {
-      setEvents([]);
-      setParsing(false);
-      return () => controller.abort();
+      completedRef.current = null;
+      setCompleted(null);
+      return;
     }
-    if (parsedSources.some((item) => item.size > MAX_TIMELINE_TEXT_BYTES)) {
-      setEvents([]);
-      setParsing(false);
-      setError(t.timeline_text_is_limited_to_32_mib );
-      return () => controller.abort();
-    }
-    setParsing(true);
-    setError("");
-    void (async () => {
-      try {
-        const collected: TimelineEvent[] = [];
-        for (const item of parsedSources) {
-          const result = await runWorkerTask<TimestampWorkerRequest, TimestampWorkerResult>({
-            createWorker: () => new Worker(new URL("../features/timestamp/timestamp.worker.ts", import.meta.url), { type: "module" }),
-            request: { source: item.text, name: item.name },
-            signal: controller.signal,
-            timeoutMs: 120_000
-          });
-          collected.push(...result.events);
-          if (collected.length >= 5000) break;
-        }
-        if (controller.signal.aborted) return;
-        setEvents(collected.slice(0, 5000));
-      } catch (caught) {
-        if (controller.signal.aborted) return;
-        setEvents([]);
-        setError(caught instanceof Error ? caught.message : String(caught));
-      } finally {
-        if (!controller.signal.aborted) setParsing(false);
-      }
-    })();
+    if (completedRef.current?.sourceList === parsedSources) return;
+    const controller = new AbortController();
+    void analyzeTimelineSources(parsedSources, (request) => runWorkerTask<TimestampWorkerRequest, TimestampWorkerResult>({
+      createWorker: () => new Worker(new URL("../features/timestamp/timestamp.worker.ts", import.meta.url), { type: "module" }),
+      request,
+      signal: controller.signal,
+      timeoutMs: 120_000
+    }), controller.signal).then((analysis) => {
+      if (controller.signal.aborted) return;
+      const result = { sourceList: parsedSources, analysis };
+      completedRef.current = result;
+      setCompleted(result);
+    }).catch(() => {
+      // Cancelling between files discards the unfinished run.
+    });
     return () => controller.abort();
   }, [active, parsedSources]);
 
   React.useEffect(() => {
     setPage(0);
-  }, [format, query, sortMode]);
+  }, [format, query, safeSourceFilter, sortMode, parsedSources]);
 
   React.useEffect(() => {
     if (page >= pageCount) setPage(pageCount - 1);
   }, [page, pageCount]);
 
-  React.useEffect(() => {
-    if (selectedId && !events.some((event) => event.id === selectedId)) setSelectedId("");
-  }, [events, selectedId]);
-
-  const resetReview = () => {
+  const clear = () => {
+    setInput("");
+    setIntake({ files: [], intakeError: "" });
+    setSource(t.pasted_text);
+    setTextError("");
     setQuery("");
     setFormat("");
+    setSourceFilter("");
     setSortMode("time");
-    setSelectedId("");
     setPage(0);
   };
 
-  const clear = () => {
-    requestRef.current += 1;
-    setInput("");
-    setSources([]);
-    setSource(t.pasted_text);
-    setError("");
-    resetReview();
-  };
-
-  const loadFiles = async (files: FileList | File[] | null | undefined) => {
+  const loadFiles = (incoming: FileList | File[] | null) => {
     if (!active) return;
-    const fileArray = Array.from(files ?? []);
-    if (!fileArray.length) return;
-    const requestId = ++requestRef.current;
+    const selected = Array.from(incoming ?? []);
     setDragActive(false);
-    setInput("");
-    setError("");
-    resetReview();
-    const oversized = fileArray.find((file) => file.size > MAX_TIMELINE_FILE_BYTES);
-    const totalBytes = fileArray.reduce((total, file) => total + file.size, 0);
-    if (oversized) {
-      setError(english ? `${oversized.name} exceeds the 16 MiB per-file limit.` : `${oversized.name} 超过单文件 16 MiB 限制。`);
-      return;
-    }
-    const currentBytes = sources.reduce((total, item) => total + item.size, 0);
-    if (currentBytes + totalBytes > MAX_TIMELINE_TOTAL_BYTES) {
-      setError(t.selected_timeline_files_exceed_the_64_mib_total_limit);
-      return;
-    }
-    try {
-      const loaded = await Promise.all(fileArray.map(async (file): Promise<TimelineSource> => ({
-        name: file.name,
-        text: await file.text(),
-        size: file.size,
-        lastModified: file.lastModified
-      })));
-      if (!active || requestId !== requestRef.current) return;
-      setSources((current) => {
-        const byKey = new Map(current.map((item) => [`${item.name}\u0000${item.size}\u0000${item.lastModified}`, item]));
-        loaded.forEach((item) => byKey.set(`${item.name}\u0000${item.size}\u0000${item.lastModified}`, item));
-        return Array.from(byKey.values());
-      });
-    } catch (caught) {
-      if (active && requestId === requestRef.current) setError(caught instanceof Error ? caught.message : String(caught));
-    }
+    if (!selected.length) return;
+    setIntake((current) => {
+      const oversized = selected.find((file) => file.size > MAX_TIMELINE_FILE_BYTES);
+      if (oversized) return { ...current, intakeError: t.timeline_source_too_large.replace("{name}", oversized.name) };
+      const nextFiles = [...new Set([...current.files, ...selected])];
+      if (nextFiles.reduce((total, file) => total + file.size, 0) > MAX_TIMELINE_TOTAL_BYTES) {
+        return { ...current, intakeError: t.selected_timeline_files_exceed_the_64_mib_total_limit };
+      }
+      return { files: nextFiles, intakeError: "" };
+    });
   };
 
   const exportEvents = filteredEvents;
@@ -232,7 +197,7 @@ export function TimelineTool({ t, active = true }: { t: (typeof copy)["zh"]; act
             <AButton variant="text" disabled={!hasInput} onClick={clear}>{t.clear}</AButton>
           </>}
         />
-        <input ref={fileInputRef} type="file" multiple aria-hidden="true" tabIndex={-1} accept=".log,.txt,.csv,.json,.xml,text/*,application/json" onChange={(event) => { const files = event.currentTarget.files; event.currentTarget.value = ""; void loadFiles(files); }} />
+        <input ref={fileInputRef} type="file" multiple aria-hidden="true" tabIndex={-1} accept=".log,.txt,.csv,.json,.xml,text/*,application/json" onChange={(event) => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ""; void loadFiles(files); }} />
         <div
           className={`desktop-drop-zone timeline-simple-drop-zone ${dragActive ? "active" : ""}`}
           role="button"
@@ -263,20 +228,27 @@ export function TimelineTool({ t, active = true }: { t: (typeof copy)["zh"]; act
             className="single-textarea timeline-simple-input"
             value={input}
             onChange={(event) => {
-              requestRef.current += 1;
               if (new TextEncoder().encode(event.currentTarget.value).byteLength > MAX_TIMELINE_TEXT_BYTES) {
-                setError(t.timeline_text_is_limited_to_32_mib );
+                setTextError(t.timeline_text_is_limited_to_32_mib);
                 return;
               }
-              setSources([]);
               setInput(event.currentTarget.value);
-              setError("");
-              if (!event.currentTarget.value) setSelectedId("");
+              setTextError("");
             }}
             placeholder={t.paste_logs_or_tabular_text_containing_timestamps}
           />
         </label>
-        {error && <ErrorNotice message={error} />}
+        {files.length > 0 && <ul className="timeline-source-list" aria-label={t.timeline_imported_sources}>
+          {fileSources.map((item) => <li key={item.id}>
+            <span>{sourcesById.get(item.id ?? PASTED_SOURCE)}</span>
+            <AButton variant="text" aria-label={t.timeline_remove_source.replace("{name}", sourcesById.get(item.id ?? PASTED_SOURCE) ?? item.name)}
+              onClick={() => setIntake((current) => ({ files: current.files.filter((file) => file !== item.content), intakeError: "" }))}>
+              {t.timeline_remove_file}
+            </AButton>
+          </li>)}
+        </ul>}
+        {intakeError && <ErrorNotice message={intakeError} />}
+        {textError && <ErrorNotice message={textError} />}
       </div>
 
       {hasInput && (
@@ -285,11 +257,19 @@ export function TimelineTool({ t, active = true }: { t: (typeof copy)["zh"]; act
             title={t.timelineEvents}
             subtitle={`${filteredEvents.length}/${events.length} ${t.events}`}
             actions={<>
-              <AButton variant="outlined" disabled={!exportEvents.length} onClick={() => downloadTextFile(`timeline-${Date.now()}.csv`, timelineToCsv(exportEvents), "text/csv;charset=utf-8")}>{t.exportCsv}</AButton>
-              <AButton variant="text" disabled={!exportEvents.length} onClick={() => downloadTextFile(`timeline-${Date.now()}.json`, timelineJson(sourceLabel, exportEvents, parsedSources), "application/json;charset=utf-8")}>{t.exportJson}</AButton>
+              <AButton variant="outlined" disabled={parsing || !exportEvents.length} onClick={() => downloadTextFile(`timeline-${Date.now()}.csv`, timelineToCsv(exportEvents), "text/csv;charset=utf-8")}>{t.exportCsv}</AButton>
+              <AButton variant="text" disabled={parsing || !exportEvents.length} onClick={() => analysis && downloadTextFile(`timeline-${Date.now()}.json`, timelineJson(sourceLabel ?? "", exportEvents, analysis), "application/json;charset=utf-8")}>{t.exportJson}</AButton>
             </>}
           />
           {parsing && <ALinearProgress />}
+          {analysis && analysis.total > events.length && <p className="inline-note" role="status">
+            {t.timestamp_batch_limit.replace("{shown}", String(events.length)).replace("{total}", String(analysis.total))}
+          </p>}
+          {analysis?.outcomes.map((outcome) => "error" in outcome && <ErrorNotice
+            key={outcome.source.id ?? PASTED_SOURCE}
+            message={outcome.error === "TIMELINE_TEXT_TOO_LARGE" ? t.timeline_text_is_limited_to_32_mib
+              : `${t.timeline_source_error.replace("{name}", sourcesById.get(outcome.source.id ?? PASTED_SOURCE) ?? outcome.source.name)} ${outcome.error}`}
+          />)}
           <div className="timeline-simple-summary">
             <InfoTable rows={[
               [t.events_2, String(events.length)],
@@ -300,7 +280,10 @@ export function TimelineTool({ t, active = true }: { t: (typeof copy)["zh"]; act
           </div>
           <div className="timeline-simple-toolbar">
             <input className="text-input" aria-label={t.timelineFilter} value={query} onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t.timelineFilter} />
-            <ASelect value={format} onChange={(value) => setFormat(String(value))} aria-label={t.timelineFormats} options={[{ value: "", label: t.timelineFormatAll }, ...formats.map((item) => ({ value: item, label: item }))]} />
+            <ASelect value={safeFormat} onChange={(value) => setFormat(String(value))} aria-label={t.timelineFormats} options={[{ value: "", label: t.timelineFormatAll }, ...formats.map((item) => ({ value: item, label: item }))]} />
+            {sourcesById.size > 1 && <ASelect value={safeSourceFilter} onChange={(value) => setSourceFilter(String(value))}
+              aria-label={t.timeline_imported_sources} options={[{ value: "", label: t.timeline_all_sources },
+                ...Array.from(sourcesById, ([value, label]) => ({ value, label }))]} />}
             <ASegmentedGroup className="timeline-simple-sort" value={sortMode} selects="single">
               <ASegmentedButton value="time" onClick={() => setSortMode("time")}>{t.timelineSortTime}</ASegmentedButton>
               <ASegmentedButton value="line" onClick={() => setSortMode("line")}>{t.timelineSortLine}</ASegmentedButton>
@@ -308,23 +291,34 @@ export function TimelineTool({ t, active = true }: { t: (typeof copy)["zh"]; act
           </div>
 
           {visibleEvents.length ? (
-            <div className="table-scroll timeline-simple-scroll">
-              <table className="data-table timeline-simple-table">
-                <thead><tr><th>ISO</th><th>{t.format}</th><th>{t.iocLine}</th><th>{t.iocSource}</th><th>{t.timelineContext}</th></tr></thead>
-                <tbody>
-                  {visibleEvents.map((event) => (
-                    <tr className={event.id === selectedId ? "selected-row" : ""} key={event.id}>
-                      <td><button className="timeline-row-select" type="button" onClick={() => setSelectedId(event.id)}>{event.iso}</button></td>
-                      <td>{event.format}</td>
-                      <td>{event.line}</td>
-                      <td title={event.source}>{event.source}</td>
-                      <td>{event.context}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : <div className="empty-state">{t.no_timestamps_found}</div>}
+            <ul className="timeline-simple-scroll timeline-event-list" role="list" data-report-output>
+              {visibleEvents.map((event) => {
+                const eventSource = sourcesById.get(event.sourceId ?? PASTED_SOURCE) ?? event.source;
+                const line = event.column == null ? String(event.line) : `${event.line}:${event.column}`;
+                return <li key={event.id}>
+                  <details className="timeline-event">
+                    <summary>
+                      <time dateTime={event.iso}>{event.iso}</time>
+                      <span className="timeline-event-origin">{eventSource} · {t.line} {line}</span>
+                      <span className="timeline-event-format">{event.format}</span>
+                    </summary>
+                    <div className="timeline-event-detail">
+                      <InfoTable rows={[
+                        [t.local_time, event.local],
+                        [t.raw_value, event.raw],
+                      ]} />
+                      <pre className="result-box timeline-simple-context">{event.context}</pre>
+                      {event.contextTruncated && <p className="inline-note">{t.timeline_context_excerpt}</p>}
+                      <div className="action-row">
+                        <AButton variant="text" onClick={() => void copyText(event.iso)}>{t.copy_iso}</AButton>
+                        <AButton variant="text" onClick={() => void copyText(event.context)}>{t.copy_context}</AButton>
+                      </div>
+                    </div>
+                  </details>
+                </li>;
+              })}
+            </ul>
+          ) : !parsing && <div className="empty-state">{t.no_timestamps_found}</div>}
 
           {filteredEvents.length > PAGE_SIZE && (
             <div className="timeline-simple-pagination">
@@ -338,23 +332,6 @@ export function TimelineTool({ t, active = true }: { t: (typeof copy)["zh"]; act
         </div>
       )}
 
-      {selectedEvent && (
-        <div className="tool-panel wide-panel timeline-simple-detail-panel">
-          <ToolPanelHeader
-            title={t.event_details}
-            subtitle={`${selectedEvent.source} · ${t.line} ${selectedEvent.line}${t.s}`}
-            actions={<AButton variant="text" onClick={() => void copyText(selectedEvent.context)}>{t.copy_context}</AButton>}
-          />
-          <InfoTable rows={[
-            ["ISO", selectedEvent.iso],
-            [t.local_time, selectedEvent.local],
-            [t.raw_value, selectedEvent.raw],
-            [t.format, selectedEvent.format],
-            [t.iocSource, selectedEvent.source]
-          ]} />
-          <pre className="result-box timeline-simple-context">{selectedEvent.context}</pre>
-        </div>
-      )}
     </div>
   );
 }

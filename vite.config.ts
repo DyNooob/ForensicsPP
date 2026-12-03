@@ -82,6 +82,7 @@ const assetCdn = offlineBuild ? "" : normalizeVendorCdn(process.env.ASSET_CDN_UR
 const resourceBase = assetCdn ? `${assetCdn}/releases/${buildInfo.hash}` : "";
 
 export default defineConfig({
+  cacheDir: "node_modules/.vite-forensicspp",
   resolve: {
     alias: [
       // Match the exact "crypto" specifier only (anchored regex), so
@@ -149,7 +150,15 @@ export default defineConfig({
       }
     }
   },
+  optimizeDeps: {
+    // Generated releases and browser captures can contain large standalone HTML files.
+    entries: ["index.html"]
+  },
   server: {
-    port: 5173
+    port: 5173,
+    watch: {
+      // Packaging and browser checks write generated HTML into these directories.
+      ignored: ["./tmp/**", "./release/**"].map(directory => fileURLToPath(new URL(directory, import.meta.url)))
+    }
   }
 });

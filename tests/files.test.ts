@@ -51,5 +51,11 @@ describe("browser downloads", () => {
     expect(schedule).toHaveBeenCalledWith(expect.any(Function), 1000);
     schedule.mock.calls[0][0]();
     expect(revokeObjectURL).toHaveBeenCalledWith("blob:test");
+
+    anchor.click.mockImplementationOnce(() => { throw new Error("click failed"); });
+    expect(() => downloadBlob("case.txt", new Blob(["evidence"]))).toThrow("click failed");
+    expect(anchor.remove).toHaveBeenCalledTimes(2);
+    schedule.mock.calls[1][0]();
+    expect(revokeObjectURL).toHaveBeenCalledTimes(2);
   });
 });

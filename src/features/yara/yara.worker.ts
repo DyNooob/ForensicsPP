@@ -20,35 +20,33 @@
  */
 
 import init, { Compiler, type Rules, type Scanner } from "@virustotal/yara-x";
-import { normalizeYaraXScan, type YaraXScanOutput } from "./analyzer";
+import { normalizeYaraXScan, YARA_ENGINE_MATCH_LIMIT, type YaraSample, type YaraXScanOutput } from "./analyzer";
 
-type YaraWorkerRequest = {
+export type YaraWorkerRequest = {
   ruleText: string;
   data: ArrayBuffer;
   name: string;
-  timeoutMs?: number;
+  sample?: YaraSample;
 };
 
 const wasmUrl = new URL("../../../node_modules/@virustotal/yara-x/pkg/yara_x_js_bg.wasm", import.meta.url);
-const ready = init({ module_or_path: wasmUrl });
 
 self.onmessage = async (event: MessageEvent<YaraWorkerRequest>) => {
-  const { ruleText, data, name, timeoutMs = 10_000 } = event.data;
+  const { ruleText, data, name, sample } = event.data;
   let compiler: Compiler | null = null;
   let rules: Rules | null = null;
   let scanner: Scanner | null = null;
   try {
-    await ready;
+    await init({ module_or_path: wasmUrl });
     compiler = new Compiler();
     compiler.addSource(ruleText);
     const compilerWarnings = compiler.warnings;
     rules = compiler.build();
     scanner = rules.scanner();
-    scanner.setMaxMatchesPerPattern(200);
-    scanner.setTimeoutMs(timeoutMs);
+    scanner.setMaxMatchesPerPattern(YARA_ENGINE_MATCH_LIMIT);
     const bytes = new Uint8Array(data);
     const output = scanner.scan(bytes) as YaraXScanOutput;
-    self.postMessage({ type: "result", result: normalizeYaraXScan(ruleText, bytes, name, output, compilerWarnings) });
+    self.postMessage({ type: "result", result: normalizeYaraXScan(ruleText, bytes, name, output, compilerWarnings, sample) });
   } catch (error) {
     const details = compiler?.errors ?? [];
     const message = error instanceof Error ? error.message : String(error);

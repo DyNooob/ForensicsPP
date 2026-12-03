@@ -20,154 +20,176 @@
  */
 
 import { isToolId, type ToolId } from "../../config/app";
+import { describeEvidenceFile, evidenceKeyFromSources } from "../../core/evidence/identity";
+import { MAX_CASE_RUNS } from "../reporter/caseLimits";
 import type { AnalysisEnvelope } from "./result";
-import { evidenceKeyFromSources } from "../../core/evidence/identity";
+import { isAnalysisSnapshot, serializeAnalysisSnapshot } from "./snapshot";
 
 const MAX_HISTORY_PER_TOOL = 8;
 
-/** Per-(evidence, tool) slot: the current envelope plus the most recent runs. */
-type StoredRun = { current: AnalysisEnvelope | null; runs: AnalysisEnvelope[] };
+type AnalysisOrigin = "workspace" | "archive";
+type ResultOrigin = AnalysisOrigin | "clear";
+type StoredRun = { result: AnalysisEnvelope; origin: AnalysisOrigin };
+type StoredHistory = { lastSequence: number; lastWorkspaceSequence: number; runs: StoredRun[] };
+type ResultListener = (toolId: ToolId, origin: ResultOrigin) => void;
 
-/**
- * Storage index (beta.6, P0-4):
- *   EvidenceKey -> (ToolId -> { current, runs })
- *
- * The public API is unchanged from the previous ToolId-keyed store; the
- * evidence dimension is threaded internally so that repeated runs of the same
- * tool against different evidence are no longer collapsed into a single
- * `history` guess. `currentAnalysisResult(toolId)` keeps returning the latest
- * result for that tool (tracked by `latestByTool`).
- */
-const store = new Map<string, Map<ToolId, StoredRun>>();
-const latestByTool = new Map<ToolId, { key: string; result: AnalysisEnvelope }>();
-type ResultListener = (toolId: ToolId) => void;
+// History is indexed by evidence and tool. Only the active workspace holds raw File references.
+const store = new Map<string, Map<ToolId, StoredHistory>>();
+const latestLiveByTool = new Map<ToolId, AnalysisEnvelope>();
+const latestArchivedByTool = new Map<ToolId, AnalysisEnvelope>();
+const workspaceByTool = new Map<ToolId, { result: AnalysisEnvelope; files: (File | undefined)[] }>();
 const listeners = new Map<ToolId | "*", Set<ResultListener>>();
 
-function notify(toolId: ToolId) {
-  listeners.get(toolId)?.forEach((listener) => listener(toolId));
-  listeners.get("*")?.forEach((listener) => listener(toolId));
+function notify(toolId: ToolId, origin: ResultOrigin) {
+  listeners.get(toolId)?.forEach(listener => listener(toolId, origin));
+  listeners.get("*")?.forEach(listener => listener(toolId, origin));
 }
 
-function caseSafeValue(value: unknown, depth = 0): unknown {
-  if (depth > 10) return "[depth-limit]";
-  if (value == null || typeof value === "boolean" || typeof value === "number") return value;
-  if (typeof value === "string") return value.length > 200_000 ? `${value.slice(0, 200_000)}…[truncated]` : value;
-  if (value instanceof Uint8Array) return { type: "Uint8Array", byteLength: value.byteLength, retained: false };
-  if (value instanceof ArrayBuffer) return { type: "ArrayBuffer", byteLength: value.byteLength, retained: false };
-  if (Array.isArray(value)) return value.slice(0, 10_000).map((item) => caseSafeValue(item, depth + 1));
-  if (typeof value === "object") {
-    const output: Record<string, unknown> = {};
-    let count = 0;
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      if (count >= 2_000) { output.__truncated__ = true; break; }
-      if (typeof item === "function" || typeof item === "symbol" || typeof item === "undefined") continue;
-      output[key] = caseSafeValue(item, depth + 1);
-      count += 1;
-    }
-    return output;
-  }
-  return String(value);
+function compareByCompletion(a: AnalysisEnvelope, b: AnalysisEnvelope) {
+  const completion = (Date.parse(b.run.completedAt) || 0) - (Date.parse(a.run.completedAt) || 0);
+  return completion || (b.run.sequence ?? 0) - (a.run.sequence ?? 0);
 }
 
-function runsForTool(toolId: ToolId): AnalysisEnvelope[] {
-  const merged: AnalysisEnvelope[] = [];
-  for (const bucket of store.values()) {
-    const stored = bucket.get(toolId);
-    if (stored) merged.push(...stored.runs);
-  }
-  const seen = new Set<string>();
-  return merged
-    .filter((result) => {
-      const id = result.run.runId ?? result.id;
-      if (seen.has(id)) return false;
-      seen.add(id);
-      return true;
-    })
-    .sort((a, b) => (b.run.sequence ?? 0) - (a.run.sequence ?? 0))
-    .slice(0, MAX_HISTORY_PER_TOOL);
+/** File-backed publishers may supply the exact input for each source, in envelope order. */
+export function publishAnalysisResult(toolId: ToolId, result: AnalysisEnvelope, sourceFiles: readonly (File | undefined)[] = []) {
+  const files = result.source.map((source, index) => {
+    const file = sourceFiles[index];
+    return file && source.size === file.size && (source.name === file.name || source.name === file.webkitRelativePath)
+      ? file : undefined;
+  });
+  const source = result.source.map((entry, index) => {
+    const file = files[index];
+    if (!file) return entry;
+    const metadata = describeEvidenceFile(file);
+    return { ...entry, id: entry.id || metadata.id, lastModified: entry.lastModified || metadata.lastModified };
+  });
+  const stamped = storeRun(toolId, { ...result, source }, "workspace");
+  if (!stamped) return;
+  latestLiveByTool.set(toolId, stamped);
+  workspaceByTool.set(toolId, { result: stamped, files });
+  notify(toolId, "workspace");
 }
 
-export function publishAnalysisResult(toolId: ToolId, result: AnalysisEnvelope) {
+function storeRun(toolId: ToolId, result: AnalysisEnvelope, origin: AnalysisOrigin) {
   const key = evidenceKeyFromSources(result.source);
-  const bucket = store.get(key) ?? new Map<ToolId, StoredRun>();
-  const previous = bucket.get(toolId);
-  // Preserve an already-stamped run (case import / cross-session restore) so the
-  // original runId + sequence survive the round-trip; otherwise stamp fresh.
-  // Sequence is monotonic (derived from the highest retained sequence), NOT from
-  // `runs.length` — runs are capped at MAX_HISTORY_PER_TOOL, so length-based
-  // numbering would repeat a sequence once the cap is hit and collide runIds.
-  const incomingRunId = result.run?.runId;
-  const incomingSequence = result.run?.sequence;
-  const priorSequence = previous
-    ? Math.max(0, ...previous.runs.map((r) => r.run.sequence ?? 0))
-    : 0;
-  const sequence = incomingSequence ?? priorSequence + 1;
-  const runId = incomingRunId ?? `${key}/${toolId}#${sequence}`;
-  const stamped: AnalysisEnvelope = {
-    ...result,
-    run: { ...result.run, runId, sequence }
-  };
-  const runs = [stamped, ...(previous?.runs ?? [])].slice(0, MAX_HISTORY_PER_TOOL);
-  // The "current" result is the most recent run for this evidence+tool, derived from
-  // sequence so a re-imported history reassembles correctly regardless of order.
-  const current = [...runs]
-    .sort((a, b) => (b.run.sequence ?? 0) - (a.run.sequence ?? 0))[0] ?? stamped;
-  bucket.set(toolId, { current, runs });
+  const bucket = store.get(key) ?? new Map<ToolId, StoredHistory>();
+  const history = bucket.get(toolId) ?? { lastSequence: 0, lastWorkspaceSequence: 0, runs: [] };
+  if (origin === "archive" && history.runs.some(({ result: stored }) =>
+    stored.id === result.id && (!result.run.runId || stored.run.runId === result.run.runId))) return null;
+
+  const sequence = result.run.sequence ?? history.lastSequence + 1;
+  const runId = result.run.runId ?? `${key}/${toolId}#${sequence}`;
+  const stamped: AnalysisEnvelope = { ...result, run: { ...result.run, sequence, runId } };
+
+  history.lastSequence = Math.max(sequence, history.lastSequence);
+  if (origin === "workspace") history.lastWorkspaceSequence = Math.max(sequence, history.lastWorkspaceSequence);
+  // Apply retention after ordering: archives arrive in either chronological order.
+  const candidates = [{ result: stamped, origin }, ...history.runs.filter(({ result: stored }) =>
+    stored.id !== stamped.id || stored.run.runId !== runId)]
+    .sort((a, b) => (b.result.run.sequence ?? 0) - (a.result.run.sequence ?? 0) || compareByCompletion(a.result, b.result));
+  const workspace = candidates.filter(entry => entry.origin === "workspace").slice(0, MAX_HISTORY_PER_TOOL);
+  const archive = candidates.filter(entry => entry.origin === "archive").slice(0, MAX_HISTORY_PER_TOOL);
+  history.runs = [...workspace, ...archive];
+  bucket.set(toolId, history);
   store.set(key, bucket);
-  latestByTool.set(toolId, { key, result: current });
-  notify(toolId);
+  if (origin === "archive" && !history.runs.some(entry => entry.result === stamped)) return null;
+  return stamped;
 }
 
 export function clearAnalysisResult(toolId: ToolId) {
-  for (const bucket of store.values()) {
-    const stored = bucket.get(toolId);
-    if (stored) bucket.set(toolId, { current: null, runs: stored.runs });
-  }
-  latestByTool.delete(toolId);
-  notify(toolId);
+  latestLiveByTool.delete(toolId);
+  latestArchivedByTool.delete(toolId);
+  workspaceByTool.delete(toolId);
+  notify(toolId, "clear");
+}
+
+export function clearWorkspaceAnalysisResult(toolId: ToolId) {
+  if (workspaceByTool.delete(toolId)) notify(toolId, "clear");
+}
+
+export function currentWorkspaceAnalysisResult(toolId: ToolId) {
+  return workspaceByTool.get(toolId)?.result ?? null;
 }
 
 export function currentAnalysisResult(toolId: ToolId) {
-  return latestByTool.get(toolId)?.result ?? null;
+  return latestLiveByTool.get(toolId) ?? latestArchivedByTool.get(toolId) ?? null;
+}
+
+/** Raw files are available only while their producing workspace is mounted. */
+export function currentAnalysisSourceFiles(toolId: ToolId, result: AnalysisEnvelope): readonly (File | undefined)[] {
+  const workspace = workspaceByTool.get(toolId);
+  return workspace?.result === result ? workspace.files : [];
 }
 
 export function analysisResultHistory(toolId: ToolId) {
-  return runsForTool(toolId);
+  const results: AnalysisEnvelope[] = [];
+  for (const bucket of store.values()) {
+    const history = bucket.get(toolId);
+    if (history) for (const { result } of history.runs) results.push(result);
+  }
+  return results.sort(compareByCompletion).slice(0, MAX_HISTORY_PER_TOOL);
 }
 
 export function currentAnalysisResults() {
-  return Array.from(latestByTool.entries()).map(([toolId, { result }]) => ({ toolId, result }));
+  const results = new Map(latestArchivedByTool);
+  for (const [toolId, result] of latestLiveByTool) results.set(toolId, result);
+  return Array.from(results, ([toolId, result]) => ({ toolId, result }));
 }
 
-/**
- * Full run history (not just the latest per tool) for case export. Iterates every
- * evidence bucket so repeated runs of the same tool against different evidence are
- * all retained. Round-trips back through `restoreAnalysisResultSnapshots`.
- */
+/** Export retained runs from all evidence buckets, including past runs for the same tool. */
 export function analysisResultSnapshots() {
   const all: Array<{ toolId: ToolId; result: AnalysisEnvelope }> = [];
   for (const bucket of store.values()) {
-    for (const [toolId, stored] of bucket) {
-      for (const run of stored.runs) {
-        all.push({ toolId, result: caseSafeValue(run) as AnalysisEnvelope });
-      }
+    for (const [toolId, history] of bucket) {
+      for (const { result } of history.runs) all.push({ toolId, result: serializeAnalysisSnapshot(result) });
     }
   }
   return all;
 }
 
-export function restoreAnalysisResultSnapshots(value: unknown) {
+export function restoreAnalysisResultSnapshots(value: unknown, { replaceArchive = false } = {}) {
   if (!Array.isArray(value)) return 0;
-  let restored = 0;
-  for (const item of value.slice(0, 1000)) {
+  const cleared = new Set<ToolId>();
+  if (replaceArchive) {
+    for (const [key, bucket] of store) {
+      for (const [toolId, history] of bucket) {
+        const retained = history.runs.filter(run => run.origin === "workspace");
+        if (retained.length !== history.runs.length) {
+          history.runs = retained;
+          cleared.add(toolId);
+        }
+        history.lastSequence = history.lastWorkspaceSequence;
+        if (!history.lastSequence) bucket.delete(toolId);
+      }
+      if (!bucket.size) store.delete(key);
+    }
+    for (const toolId of latestArchivedByTool.keys()) cleared.add(toolId);
+    latestArchivedByTool.clear();
+  }
+
+  const loaded = new Set<ToolId>();
+  const imported = new Set<AnalysisEnvelope>();
+  for (const item of value.slice(0, MAX_CASE_RUNS)) {
     if (!item || typeof item !== "object") continue;
     const row = item as Record<string, unknown>;
-    if (typeof row.toolId !== "string" || !isToolId(row.toolId) || !row.result || typeof row.result !== "object") continue;
-    const result = row.result as Partial<AnalysisEnvelope>;
-    if (result.schemaVersion !== "1" || typeof result.id !== "string" || !result.summary || !result.analyzer || !result.run) continue;
-    publishAnalysisResult(row.toolId, result as AnalysisEnvelope);
-    restored += 1;
+    if (typeof row.toolId !== "string" || !isToolId(row.toolId) || !isAnalysisSnapshot(row.result)) continue;
+    const stamped = storeRun(row.toolId, row.result, "archive");
+    if (!stamped) continue;
+    const previous = latestArchivedByTool.get(row.toolId);
+    if (!previous || compareByCompletion(stamped, previous) < 0) latestArchivedByTool.set(row.toolId, stamped);
+    loaded.add(row.toolId);
+    imported.add(stamped);
   }
+  let restored = 0;
+  if (imported.size) {
+    for (const bucket of store.values()) {
+      for (const history of bucket.values()) {
+        for (const { result } of history.runs) if (imported.has(result)) restored++;
+      }
+    }
+  }
+  for (const toolId of loaded) notify(toolId, "archive");
+  for (const toolId of cleared) if (!loaded.has(toolId)) notify(toolId, "clear");
   return restored;
 }
 
@@ -177,26 +199,23 @@ export function subscribeAnalysisResult(toolId: ToolId | "*", listener: ResultLi
   listeners.set(toolId, bucket);
   return () => {
     bucket.delete(listener);
-    if (!bucket.size) listeners.delete(toolId);
+    if (!bucket.size && listeners.get(toolId) === bucket) listeners.delete(toolId);
   };
 }
 
 export function clearAnalysisResults() {
-  const affected = Array.from(latestByTool.keys());
+  const affected = new Set([...latestLiveByTool.keys(), ...latestArchivedByTool.keys(), ...workspaceByTool.keys()]);
   store.clear();
-  latestByTool.clear();
-  for (const toolId of affected) notify(toolId);
+  latestLiveByTool.clear();
+  latestArchivedByTool.clear();
+  workspaceByTool.clear();
+  for (const toolId of affected) notify(toolId, "clear");
 }
 
 export function clearAnalysisHistory(toolId?: ToolId) {
-  if (toolId) {
-    for (const bucket of store.values()) {
-      const stored = bucket.get(toolId);
-      if (stored) bucket.set(toolId, { current: stored.current, runs: [] });
-    }
-    return;
-  }
   for (const bucket of store.values()) {
-    for (const [id, stored] of bucket) bucket.set(id, { current: stored.current, runs: [] });
+    for (const [id, history] of bucket) {
+      if (!toolId || id === toolId) history.runs = [];
+    }
   }
 }

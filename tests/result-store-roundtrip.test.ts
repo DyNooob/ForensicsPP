@@ -24,6 +24,9 @@ import {
   analysisResultHistory,
   analysisResultSnapshots,
   clearAnalysisResults,
+  clearAnalysisHistory,
+  clearWorkspaceAnalysisResult,
+  currentAnalysisSourceFiles,
   currentAnalysisResult,
   restoreAnalysisResultSnapshots,
   publishAnalysisResult,
@@ -95,5 +98,93 @@ describe("result store — multi-run export / import (beta.6 §10)", () => {
     expect(history).toHaveLength(8);
     expect(history[0]?.run.sequence).toBe(10);
     expect(history[history.length - 1]?.run.sequence).toBe(3);
+  });
+
+  it("keeps all retained entries when the same bundle is restored repeatedly", () => {
+    for (let index = 1; index <= 8; index++) publishAnalysisResult("binary", makeResult("binary", evidence, `r${index}`));
+    const snapshot = analysisResultSnapshots();
+    clearAnalysisResults();
+    expect(restoreAnalysisResultSnapshots(snapshot)).toBe(8);
+    expect(restoreAnalysisResultSnapshots(snapshot)).toBe(0);
+    expect(analysisResultHistory("binary").map((row) => row.run.sequence)).toEqual([8, 7, 6, 5, 4, 3, 2, 1]);
+    expect(analysisResultSnapshots()).toHaveLength(8);
+  });
+
+  it("keeps distinct recordings from different sessions with the same evidence sequence", () => {
+    const run = { ...makeResult("binary", evidence, "fixture").run, sequence: 1, runId: `${key}/binary#1` };
+    const snapshots = ["session-a", "session-b"].map(label => ({
+      toolId: "binary", result: { ...makeResult("binary", evidence, label), run }
+    }));
+    expect(restoreAnalysisResultSnapshots(snapshots)).toBe(2);
+    expect(new Set(analysisResultHistory("binary").map(result => result.id))).toEqual(new Set(["binary-session-a", "binary-session-b"]));
+  });
+
+  it("counts only imported runs that remain after applying archive retention", () => {
+    const snapshots = Array.from({ length: 10 }, (_, index) => {
+      const sequence = index + 1;
+      const result = makeResult("binary", evidence, `archive-${sequence}`);
+      return { toolId: "binary", result: { ...result, run: { ...result.run, sequence } } };
+    });
+    expect(restoreAnalysisResultSnapshots(snapshots)).toBe(8);
+    expect(analysisResultHistory("binary").map(result => result.run.sequence)).toEqual([10, 9, 8, 7, 6, 5, 4, 3]);
+    expect(restoreAnalysisResultSnapshots([...snapshots].reverse(), { replaceArchive: true })).toBe(8);
+  });
+
+  it("does not reuse run identifiers after clearing the history of live evidence", () => {
+    publishAnalysisResult("binary", makeResult("binary", evidence, "r1"));
+    publishAnalysisResult("binary", makeResult("binary", evidence, "r2"));
+    clearAnalysisHistory("binary");
+    publishAnalysisResult("binary", makeResult("binary", evidence, "r3"));
+    expect(currentAnalysisResult("binary")?.run.runId).toBe(`${key}/binary#3`);
+  });
+
+  it("retains the live result and its input across imports and skips invalid snapshots", () => {
+    const file = new File([new Uint8Array(10)], "a.bin");
+    publishAnalysisResult("binary", makeResult("binary", evidence, "live"), [file]);
+    const live = currentAnalysisResult("binary")!;
+    const archived = makeResult("binary", evidence, "archive");
+    const invalid = { ...archived, id: "invalid", run: { ...archived.run, sequence: "bad sequence" } };
+    expect(restoreAnalysisResultSnapshots([
+      { toolId: "binary", result: invalid },
+      { toolId: "binary", result: archived },
+    ])).toBe(1);
+    expect(currentAnalysisResult("binary")).toBe(live);
+    expect(currentAnalysisSourceFiles("binary", live)).toEqual([file]);
+    clearWorkspaceAnalysisResult("binary");
+    expect(currentAnalysisSourceFiles("binary", live)).toEqual([]);
+    expect(currentAnalysisResult("binary")).toBe(live);
+  });
+
+  it("replaces a prior case archive without evicting workbench runs of the same evidence", () => {
+    publishAnalysisResult("binary", makeResult("binary", evidence, "workbench"));
+    const archived = Array.from({ length: 8 }, (_, index) => ({
+      toolId: "binary",
+      result: {
+        ...makeResult("binary", evidence, `other-case-${index}`),
+        run: { ...makeResult("binary", evidence, "").run, runId: `case-one-${index}`, sequence: index + 10 },
+      },
+    }));
+    expect(restoreAnalysisResultSnapshots(archived)).toBe(8);
+    expect(analysisResultSnapshots().some(row => row.result.id === "binary-workbench")).toBe(true);
+    const replacement = { toolId: "binary", result: makeResult("binary", evidence, "new-case") };
+    expect(restoreAnalysisResultSnapshots([replacement], { replaceArchive: true })).toBe(1);
+    expect(analysisResultSnapshots().map(({ result }) => result.id)).toEqual(["binary-workbench", "binary-new-case"]);
+    expect(restoreAnalysisResultSnapshots([replacement], { replaceArchive: true })).toBe(1);
+    expect(analysisResultSnapshots().map(({ result }) => result.run.sequence)).toEqual([1, 2]);
+  });
+
+  it("rejects malformed nested snapshot fields and retains the next valid record", () => {
+    const valid = makeResult("binary", evidence, "valid");
+    const damaged = [
+      { ...valid, source: [{ ...evidence[0], size: -1 }] },
+      { ...valid, summary: { title: "Invalid", text: "", metrics: [null] } },
+      { ...valid, findings: [null] },
+      { ...valid, artifacts: [{ id: "a", label: "Broken offset", kind: "embedded", offset: {} }] },
+      { ...valid, coverage: { status: "partial", bytesProcessed: 20, totalBytes: 10 } },
+      { ...valid, timeline: [{ iso: "not an ISO date" }] },
+    ];
+    const snapshots = [...damaged, valid].map(result => ({ toolId: "binary", result }));
+    expect(restoreAnalysisResultSnapshots(snapshots)).toBe(1);
+    expect(analysisResultHistory("binary").map(row => row.id)).toEqual(["binary-valid"]);
   });
 });

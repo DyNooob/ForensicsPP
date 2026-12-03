@@ -20,12 +20,15 @@
  */
 
 import { unzipSync } from "fflate";
-import type { AndroidApkEntry, AndroidComponent, AndroidManifestInfo, AndroidSigningInfo } from "../../models";
+import type { AndroidApkEntry, AndroidComponent, AndroidManifestInfo, AndroidManifestSource, AndroidPermissionDeclaration, AndroidSkippedApk } from "../../models";
 import { fileSignatureForBytes, fileSignatures, previewText, shannonEntropy } from "../../utils/binary";
 import { archiveExtension, formatBytes } from "../../utils/files";
-import { PERM_CATEGORY_META, resolveAndroidPermission } from "./permissionCatalog";
-import { validateZipExpansion } from "../archive/zipDirectory";
+import { androidPermissionApiRanges, androidPermissionSeverity, reconcileAndroidPermissionReview, summarizeAndroidPermissions } from "./permissionReview";
+import { validateZipExpansion, zipEntryPayload, type ZipDirectoryEntry } from "../archive/zipDirectory";
+import { inflateZipEntry } from "../archive/zipEntry";
 import { inspectApkSigningBlock } from "./signing";
+import { androidManifestSourceLabel, decodeAndroidTextManifest, isAndroidBinaryXml, type AndroidManifestSourceInfo } from "./manifestSource";
+import { androidBasePermissionEvidence, androidTargetApi, componentExportedEffective, reconcileAndroidComponentExposure, summarizeAndroidComponentExposure } from "./componentExposure";
 
 const androidNamespace = "http://schemas.android.com/apk/res/android";
 
@@ -111,8 +114,10 @@ function xmlEscape(value: string) {
 }
 
 function readLength8(bytes: Uint8Array, offset: number): [number, number] {
+  if (offset >= bytes.length) throw new Error("Invalid AXML string length");
   const first = bytes[offset];
   if ((first & 0x80) === 0) return [first, offset + 1];
+  if (offset + 1 >= bytes.length) throw new Error("Invalid AXML string length");
   return [((first & 0x7f) << 7) | bytes[offset + 1], offset + 2];
 }
 
@@ -122,28 +127,34 @@ function readLength16(view: DataView, offset: number): [number, number] {
   return [((first & 0x7fff) << 16) | view.getUint16(offset + 2, true), offset + 4];
 }
 
-function parseAndroidStringPool(bytes: Uint8Array, offset: number) {
+function parseAndroidStringPool(bytes: Uint8Array) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const size = view.getUint32(offset + 4, true);
-  const headerSize = view.getUint16(offset + 2, true);
-  const stringCount = view.getUint32(offset + 8, true);
-  const flags = view.getUint32(offset + 20, true);
-  const stringsStart = offset + view.getUint32(offset + 24, true);
+  const headerSize = view.getUint16(2, true);
+  if (headerSize < 28) throw new Error("Invalid AXML string pool header");
+  const stringCount = view.getUint32(8, true);
+  if (!stringCount) return [];
+  const styleCount = view.getUint32(12, true);
+  const flags = view.getUint32(16, true);
+  const stringsStart = view.getUint32(20, true);
+  const stringsEnd = view.getUint32(24, true) || bytes.length;
+  if (stringsStart < headerSize + 4 * (stringCount + styleCount) || stringsStart >= stringsEnd || stringsEnd > bytes.length) {
+    throw new Error("Invalid AXML string pool bounds");
+  }
   const utf8 = Boolean(flags & 0x100);
   const decoder = new TextDecoder(utf8 ? "utf-8" : "utf-16le");
+  const stringBytes = bytes.subarray(0, stringsEnd);
   const strings: string[] = [];
   for (let index = 0; index < stringCount; index += 1) {
-    let stringOffset = stringsStart + view.getUint32(offset + headerSize + index * 4, true);
-    if (utf8) {
-      [, stringOffset] = readLength8(bytes, stringOffset);
-      const [byteLength, dataOffset] = readLength8(bytes, stringOffset);
-      strings.push(decoder.decode(bytes.slice(dataOffset, dataOffset + byteLength)));
-    } else {
-      const [charLength, dataOffset] = readLength16(view, stringOffset);
-      strings.push(decoder.decode(bytes.slice(dataOffset, dataOffset + charLength * 2)));
-    }
+    const stringOffset = stringsStart + view.getUint32(headerSize + index * 4, true);
+    if (stringOffset >= stringsEnd) throw new Error("Invalid AXML string offset");
+    const [length, dataOffset] = utf8
+      ? readLength8(stringBytes, readLength8(stringBytes, stringOffset)[1])
+      : readLength16(view, stringOffset);
+    const dataEnd = dataOffset + length * (utf8 ? 1 : 2);
+    if (dataEnd > stringsEnd) throw new Error("Invalid AXML string bounds");
+    strings.push(decoder.decode(bytes.subarray(dataOffset, dataEnd)));
   }
-  return { strings, size };
+  return strings;
 }
 
 function androidString(strings: string[], index: number) {
@@ -198,7 +209,7 @@ function decodeAndroidBinaryXml(bytes: Uint8Array) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (view.getUint16(0, true) !== 0x0003) throw new Error("Not an Android binary XML document");
   let offset = view.getUint16(2, true);
-  const strings: string[] = [];
+  let strings: string[] = [];
   const resourceIds: number[] = [];
   const namespaces: Record<string, string> = {};
   const output: string[] = [];
@@ -207,27 +218,34 @@ function decodeAndroidBinaryXml(bytes: Uint8Array) {
 
   while (offset + 8 <= bytes.length) {
     const type = view.getUint16(offset, true);
+    const headerSize = view.getUint16(offset + 2, true);
     const size = view.getUint32(offset + 4, true);
-    if (!size) break;
+    const end = offset + size;
+    const extension = offset + headerSize;
+    if (headerSize < 8 || size < headerSize || end > bytes.length) throw new Error("Invalid AXML chunk bounds");
 
     if (type === 0x0001) {
-      const pool = parseAndroidStringPool(bytes, offset);
-      strings.splice(0, strings.length, ...pool.strings);
+      strings = parseAndroidStringPool(bytes.subarray(offset, end));
     } else if (type === 0x0180) {
       for (let cursor = offset + 8; cursor + 4 <= offset + size; cursor += 4) {
         resourceIds.push(view.getUint32(cursor, true));
       }
     } else if (type === 0x0100) {
-      const prefix = androidString(strings, view.getInt32(offset + 16, true));
-      const uri = androidString(strings, view.getInt32(offset + 20, true));
+      if (headerSize < 16 || extension + 8 > end) throw new Error("Invalid AXML namespace");
+      const prefix = androidString(strings, view.getInt32(extension, true));
+      const uri = androidString(strings, view.getInt32(extension + 4, true));
       if (prefix && uri) namespaces[prefix] = uri;
     } else if (type === 0x0102) {
-      const nsIndex = view.getInt32(offset + 16, true);
-      const nameIndex = view.getInt32(offset + 20, true);
+      if (headerSize < 16 || extension + 20 > end) throw new Error("Invalid AXML start element");
+      const nameIndex = view.getInt32(extension + 4, true);
       const tagName = androidString(strings, nameIndex);
-      const attrStart = view.getUint16(offset + 24, true);
-      const attrSize = view.getUint16(offset + 26, true) || 20;
-      const attrCount = view.getUint16(offset + 28, true);
+      // AXML stores the attribute offset relative to ResXMLTree_attrExt.
+      const attrStart = view.getUint16(extension + 8, true);
+      const attrSize = view.getUint16(extension + 10, true);
+      const attrCount = view.getUint16(extension + 12, true);
+      if (attrCount && (attrSize < 20 || attrStart < 20 || extension + attrStart + attrCount * attrSize > end)) {
+        throw new Error("Invalid AXML attribute bounds");
+      }
       const attrs: string[] = [];
       if (!rootStarted) {
         Object.entries(namespaces).forEach(([prefix, uri]) => attrs.push(prefix ? `xmlns:${prefix}="${xmlEscape(uri)}"` : `xmlns="${xmlEscape(uri)}"`));
@@ -235,7 +253,7 @@ function decodeAndroidBinaryXml(bytes: Uint8Array) {
         rootStarted = true;
       }
       for (let index = 0; index < attrCount; index += 1) {
-        const attrOffset = offset + attrStart + index * attrSize;
+        const attrOffset = extension + attrStart + index * attrSize;
         const attrNs = view.getInt32(attrOffset, true);
         const attrNameIndex = view.getInt32(attrOffset + 4, true);
         const rawValueIndex = view.getInt32(attrOffset + 8, true);
@@ -253,11 +271,12 @@ function decodeAndroidBinaryXml(bytes: Uint8Array) {
       output.push(`${"  ".repeat(stack.length)}<${name}${attrs.length ? ` ${attrs.join(" ")}` : ""}>`);
       stack.push(name);
     } else if (type === 0x0103) {
-      const name = stack.pop() || androidString(strings, view.getInt32(offset + 20, true));
+      if (headerSize < 16 || extension + 8 > end) throw new Error("Invalid AXML end element");
+      const name = stack.pop() || androidString(strings, view.getInt32(extension + 4, true));
       output.push(`${"  ".repeat(stack.length)}</${name}>`);
     }
 
-    offset += size;
+    offset = end;
   }
 
   if (!output.length) throw new Error("Binary XML did not contain readable tags");
@@ -267,12 +286,9 @@ function decodeAndroidBinaryXml(bytes: Uint8Array) {
 function inspectAndroidBinaryXml(bytes: Uint8Array) {
   const rows: Array<[string, string]> = [];
   const findings: Array<{ level: string; title: string; detail: string }> = [];
+  if (!isAndroidBinaryXml(bytes)) return { rows, findings };
   try {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    if (bytes.length < 8 || view.getUint16(0, true) !== 0x0003) {
-      rows.push(["AXML format", "plain XML / not binary AXML"]);
-      return { rows, findings };
-    }
     const declaredSize = view.getUint32(4, true);
     let offset = view.getUint16(2, true);
     let stringCount = 0;
@@ -333,9 +349,7 @@ function inspectAndroidBinaryXml(bytes: Uint8Array) {
 }
 
 function decodeAndroidManifestBytes(bytes: Uint8Array) {
-  const trimmed = previewText(bytes, Math.min(bytes.length, 1024)).trim();
-  if (trimmed.startsWith("<")) return new TextDecoder().decode(bytes);
-  return decodeAndroidBinaryXml(bytes);
+  return isAndroidBinaryXml(bytes) ? decodeAndroidBinaryXml(bytes) : decodeAndroidTextManifest(bytes);
 }
 
 function classifyAndroidApkEntry(name: string, bytes: Uint8Array): AndroidApkEntry {
@@ -387,66 +401,119 @@ const androidZipPolicy = {
   ratioGuardMinimum: 16 * 1024 * 1024
 } as const;
 
-function inspectAndroidArchive(bytes: Uint8Array) {
-  validateZipExpansion(bytes, androidZipPolicy);
-  const outerFiles = unzipSync(bytes);
-  let files = outerFiles;
-  let manifest = files["AndroidManifest.xml"];
-  let selectedNestedApkName = "";
-  let selectedNestedApkBytes: Uint8Array | null = null;
-  const wrapperRows: Array<[string, string]> = [];
-  const wrapperFindings: Array<{ level: string; title: string; detail: string }> = [];
-  if (!manifest) {
-    const apkCandidates = Object.keys(outerFiles)
-      .filter((name) => /\.apk$/i.test(name))
-      .sort((left, right) => {
-        const score = (name: string) => {
-          const lower = name.toLowerCase();
-          return [
-            /(^|\/)base\.apk$/.test(lower) ? 0 : 10,
-            /(^|\/)universal\.apk$/.test(lower) ? 0 : 5,
-            /split_config/i.test(lower) ? 8 : 0,
-            -outerFiles[name].length / (1024 * 1024)
-          ].reduce((sum, value) => sum + value, 0);
-        };
-        return score(left) - score(right);
-      });
-    for (const name of apkCandidates) {
-      try {
-        validateZipExpansion(outerFiles[name], androidZipPolicy);
-        const nestedFiles = unzipSync(outerFiles[name]);
-        const nestedManifest = nestedFiles["AndroidManifest.xml"];
-        if (!nestedManifest) continue;
-        selectedNestedApkName = name;
-        selectedNestedApkBytes = outerFiles[name];
-        files = nestedFiles;
-        manifest = nestedManifest;
-        break;
-      } catch {
-        // Keep trying other APK entries in split/xapk containers.
+const manifestEntry = "AndroidManifest.xml";
+const skippedApkDisplayLimit = 12;
+const skippedApkReason: Record<AndroidSkippedApk["reason"], string> = {
+  "unreadable-apk": "Unreadable APK",
+  "missing-manifest": "AndroidManifest.xml is missing",
+  "invalid-manifest": "Invalid Android manifest"
+};
+
+function readAndroidZipEntry(bytes: Uint8Array, entry: ZipDirectoryEntry) {
+  if (!entry.zip) throw new Error("ZIP entry is missing its directory metadata.");
+  const payload = zipEntryPayload(bytes, entry);
+  return inflateZipEntry(payload, entry.method, entry.uncompressed, entry.zip.crc32);
+}
+
+function androidApkPriority(name: string) {
+  if (/(^|\/)base\.apk$/i.test(name)) return 0;
+  if (/(^|\/)universal\.apk$/i.test(name)) return 1;
+  return /split_config/i.test(name) ? 3 : 2;
+}
+
+async function selectNestedAndroidApk(
+  bytes: Uint8Array,
+  outerEntries: ZipDirectoryEntry[],
+  validateManifest: (xml: string) => Promise<boolean>
+) {
+  const candidates = outerEntries.filter(({ name }) => /\.apk$/i.test(name))
+    .sort((a, b) => androidApkPriority(a.name) - androidApkPriority(b.name) || b.uncompressed - a.uncompressed);
+  const skipped: AndroidSkippedApk[] = [];
+  let skippedCount = 0;
+  let selected: { bytes: Uint8Array; files: Record<string, Uint8Array>; name: string; xml: string } | undefined;
+
+  for (const entry of candidates) {
+    let reason: AndroidSkippedApk["reason"] = "unreadable-apk";
+    try {
+      const apkBytes = readAndroidZipEntry(bytes, entry);
+      const directory = validateZipExpansion(apkBytes, androidZipPolicy);
+      const manifests = directory.entries.filter(({ name }) => name === manifestEntry);
+      reason = manifests.length ? "invalid-manifest" : "missing-manifest";
+      if (manifests.length === 1) {
+        const xml = decodeAndroidManifestBytes(readAndroidZipEntry(apkBytes, manifests[0]));
+        if (await validateManifest(xml)) {
+          reason = "unreadable-apk";
+          const files = unzipSync(apkBytes);
+          selected = { bytes: apkBytes, files, name: entry.name, xml };
+          break;
+        }
       }
+    } catch {
+      // An unreadable or invalid candidate does not invalidate its siblings.
     }
-    if (!manifest) throw new Error("APK/APKS/XAPK archive does not contain a readable AndroidManifest.xml");
+    skippedCount++;
+    if (skipped.length < skippedApkDisplayLimit) skipped.push({ name: entry.name, reason });
+  }
+
+  const failures = skipped.map(({ name, reason }) => `${name} (${skippedApkReason[reason]})`).join(" · ");
+  if (!selected) {
+    const more = skippedCount - skipped.length;
+    const detail = failures ? ` ${failures}${more ? ` (+${more} more)` : ""}` : "";
+    throw new Error(`No readable AndroidManifest.xml in ${candidates.length} nested APK candidate(s).${detail}`);
+  }
+
+  return { selected, candidates, failures, skippedApks: skippedCount ? { count: skippedCount, entries: skipped } : undefined };
+}
+
+async function inspectAndroidArchive(bytes: Uint8Array, validateManifest: (xml: string) => Promise<boolean>) {
+  const outerEntries = validateZipExpansion(bytes, androidZipPolicy).entries;
+  let files: Record<string, Uint8Array>;
+  let verificationBytes = bytes;
+  let nestedXml: string | undefined;
+  let nestedApkPath: string | undefined;
+  let skippedApks: AndroidManifestSource["skippedApks"];
+  const wrapperRows: Array<[string, string]> = [];
+  const wrapperFindings: AndroidManifestInfo["findings"] = [];
+
+  if (outerEntries.some(({ name }) => name === manifestEntry)) {
+    files = unzipSync(bytes);
+  } else {
+    const nested = await selectNestedAndroidApk(bytes, outerEntries, validateManifest);
+    files = nested.selected.files;
+    verificationBytes = nested.selected.bytes;
+    nestedXml = nested.selected.xml;
+    nestedApkPath = nested.selected.name;
+    skippedApks = nested.skippedApks;
     wrapperRows.push(
-      ["Outer archive entries", String(Object.keys(outerFiles).length)],
-      ["Selected nested APK", selectedNestedApkName],
-      ["Selected nested APK size", selectedNestedApkBytes ? formatBytes(selectedNestedApkBytes.length) : "--"]
+      ["Outer archive entries", String(outerEntries.length)],
+      ["Selected nested APK", nestedApkPath],
+      ["Selected nested APK size", formatBytes(verificationBytes.length)]
     );
     wrapperFindings.push({
       level: "info",
       title: "Nested APK container",
-      detail: `Outer archive contains ${apkCandidates.length} APK candidate(s); parsed ${selectedNestedApkName}.`
+      detail: `Outer archive contains ${nested.candidates.length} APK candidate(s); parsed ${nestedApkPath}.`
     });
-    if (apkCandidates.length > 1) {
+    if (nested.candidates.length > 1) {
       wrapperFindings.push({
         level: "info",
         title: "Split APK set",
-        detail: apkCandidates.slice(0, 12).join(", ")
+        detail: nested.candidates.slice(0, skippedApkDisplayLimit).map(({ name }) => name).join(", ")
+      });
+    }
+    if (skippedApks) {
+      const more = skippedApks.count - skippedApks.entries.length;
+      wrapperFindings.push({
+        level: "warn",
+        title: "Skipped nested APK candidates",
+        detail: `${skippedApks.count} skipped before selecting ${nestedApkPath}. ${nested.failures}${more ? ` (+${more} more)` : ""}`
       });
     }
   }
+
+  const manifest = files[manifestEntry];
   if (!manifest) throw new Error("APK archive does not contain AndroidManifest.xml");
-  const signing = inspectApkSigningBlock(selectedNestedApkBytes ?? bytes);
+  const signing = inspectApkSigningBlock(verificationBytes);
   const entries = Object.keys(files);
   const apkEntries = entries.map((name) => classifyAndroidApkEntry(name, files[name])).sort((a, b) => Number(Boolean(b.risk.length)) - Number(Boolean(a.risk.length)) || b.size - a.size);
   const dexEntries = entries.filter((name) => /^classes\d*\.dex$/i.test(name));
@@ -484,7 +551,7 @@ function inspectAndroidArchive(bytes: Uint8Array) {
     riskyEntries.length ? { level: "warn", title: "Executable-like archive entries", detail: riskyEntries.slice(0, 12).join(", ") } : null,
     riskyApkEntries.length ? { level: "warn", title: "APK entry notes", detail: riskyApkEntries.slice(0, 12).map((entry) => `${entry.name}: ${entry.risk.join(", ")}`).join(" | ") } : null
   ].filter(Boolean) as Array<{ level: string; title: string; detail: string }>;
-  return { manifest, rows, findings, entries: apkEntries, signing, verificationBytes: selectedNestedApkBytes ?? bytes };
+  return { manifest, rows, findings, entries: apkEntries, signing, nestedXml, nestedApkPath, skippedApks, verificationBytes };
 }
 
 function androidAttr(element: Element | null | undefined, name: string) {
@@ -504,55 +571,12 @@ function getDirectChildren(parent: Element | null | undefined, tagName: string) 
   return Array.from(parent.children).filter((child) => child.tagName === tagName);
 }
 
-function analyzeAndroidPermission(permission: string): AndroidManifestInfo["permissionRows"][number] {
-  const { shortName, info, known } = resolveAndroidPermission(permission);
-  const categoryMeta = PERM_CATEGORY_META[info.category];
-  const risk = [
-    info.severity === "dangerous" ? "dangerous permission" : "",
-    info.severity === "special" ? "special capability" : "",
-    info.severity === "signature" ? "system/signature permission" : "",
-    !permission.startsWith("android.permission.") ? "custom permission" : "",
-    !known && permission.startsWith("android.permission.") ? "uncatalogued permission" : ""
-  ].filter(Boolean);
-  return {
-    permission,
-    shortName,
-    labelZh: info.zh,
-    labelEn: info.en,
-    descZh: info.descZh,
-    descEn: info.descEn,
-    // `category` keeps a stable English key for CSV/back-compat + security rows.
-    category: categoryMeta.en,
-    categoryKey: info.category,
-    categoryZh: categoryMeta.zh,
-    categoryEn: categoryMeta.en,
-    severity: info.severity,
-    known,
-    risk
-  };
+function androidPermissionOr(element: Element | null, name: string, fallback: string | null) {
+  const declared = androidAttr(element, name);
+  return declared === "--" || declared === "@null" ? fallback : declared || null;
 }
 
-function componentExportedEffective(component: Pick<AndroidComponent, "exported" | "actions" | "categories">, targetSdk: string) {
-  if (component.exported === "true" || component.exported === "false") return component.exported;
-  if (component.actions.length || component.categories.length) return Number(targetSdk) >= 31 ? "implicit/invalid-on-31+" : "implicit-true";
-  return "false";
-}
-
-function buildAndroidComponentRisk(component: Omit<AndroidComponent, "risk">, targetSdk: string) {
-  const effectiveExported = componentExportedEffective(component, targetSdk);
-  const risk = [
-    effectiveExported === "true" && component.permission === "--" ? "exported without permission" : "",
-    effectiveExported === "implicit-true" ? "implicit exported via intent-filter" : "",
-    effectiveExported === "implicit/invalid-on-31+" ? "missing explicit exported on Android 12+" : "",
-    component.type === "provider" && effectiveExported !== "false" && component.permission === "--" ? "exported provider without permission" : "",
-    component.actions.some((action) => /BOOT_COMPLETED|SMS_RECEIVED|PACKAGE_ADDED|USER_PRESENT|MEDIA_MOUNTED/i.test(action)) ? "sensitive broadcast/action" : "",
-    component.data.some((item) => /scheme=https?|host=|mime=/i.test(item)) ? "deep link / external data filter" : "",
-    component.enabled === "false" ? "disabled" : ""
-  ].filter(Boolean);
-  return risk;
-}
-
-function parseAndroidComponent(element: Element, type: string, packageName: string): AndroidComponent {
+function parseAndroidComponent(element: Element, type: string, packageName: string, appPermission: string | null): AndroidComponent {
   const intentFilters = getDirectChildren(element, "intent-filter");
   const actions = intentFilters.flatMap((filter) =>
     getDirectChildren(filter, "action")
@@ -594,33 +618,62 @@ function parseAndroidComponent(element: Element, type: string, packageName: stri
     androidAttr(element, "writePermission")
   ].filter((item, index, items) => item !== "--" && items.indexOf(item) === index).join(" / ") || "--";
 
-  const component = {
+  const permission = androidPermissionOr(element, "permission", type === "activity-alias" ? null : appPermission);
+  const enabled = androidAttr(element, "enabled");
+  const isActivity = type === "activity" || type === "activity-alias";
+  return {
     type,
     name: normalizeAndroidName(androidAttr(element, "name"), packageName),
     exported: androidAttr(element, "exported"),
-    enabled: androidAttr(element, "enabled"),
+    enabled,
     permission: componentPermission,
+    hasIntentFilters: isActivity ? actions.some(Boolean) : intentFilters.length > 0,
+    effectivePermissions: type === "provider"
+      ? { read: androidPermissionOr(element, "readPermission", permission), write: androidPermissionOr(element, "writePermission", permission) }
+      : { permission },
     actions,
     categories,
-    data
+    data,
+    risk: [
+      actions.some(action => /BOOT_COMPLETED|SMS_RECEIVED|PACKAGE_ADDED|USER_PRESENT|MEDIA_MOUNTED/i.test(action)) ? "sensitive broadcast/action" : "",
+      data.some(item => /scheme=https?|host=|mime=/i.test(item)) ? "deep link / external data filter" : "",
+      enabled === "false" ? "disabled" : "",
+    ].filter(Boolean),
   };
-  return { ...component, risk: buildAndroidComponentRisk(component, "") };
 }
 
-function parseAndroidManifest(xml: string, name: string, size: number, archiveInfo?: { rows: Array<[string, string]>; findings: Array<{ level: string; title: string; detail: string }>; entries?: AndroidApkEntry[]; signing?: AndroidSigningInfo; axmlRows?: Array<[string, string]>; axmlFindings?: Array<{ level: string; title: string; detail: string }> }): AndroidManifestInfo {
+function readAndroidManifestDocument(xml: string): Document {
   const doc = new DOMParser().parseFromString(xml, "application/xml");
   const parseError = doc.querySelector("parsererror");
   if (parseError) throw new Error(parseError.textContent?.trim() || "Invalid XML");
 
   const manifest = doc.documentElement;
   if (manifest.tagName !== "manifest") throw new Error("Root element is not <manifest>");
+  return doc;
+}
+
+function parseAndroidManifest(xml: string, name: string, size: number, sourceInfo?: AndroidManifestSourceInfo): AndroidManifestInfo {
+  const doc = readAndroidManifestDocument(xml);
+  const manifest = doc.documentElement;
   const packageName = manifest.getAttribute("package") ?? "--";
-  const usesSdk = doc.querySelector("uses-sdk");
-  const application = doc.querySelector("application");
-  const permissions = Array.from(doc.querySelectorAll("uses-permission, uses-permission-sdk-23, uses-permission-sdk-m"))
-    .map((item) => androidAttr(item, "name"))
-    .filter((item, index, items) => item !== "--" && items.indexOf(item) === index);
-  const permissionRows = permissions.map(analyzeAndroidPermission);
+  const usesSdk = getDirectChildren(manifest, "uses-sdk")[0];
+  const application = getDirectChildren(manifest, "application")[0] ?? null;
+  const permissionDeclarations = new Map<string, AndroidPermissionDeclaration[]>();
+  for (const element of Array.from(manifest.children)) {
+    const tag = element.tagName;
+    if (tag !== "uses-permission" && tag !== "uses-permission-sdk-23" && tag !== "uses-permission-sdk-m") continue;
+    const permission = androidAttr(element, "name");
+    if (!permission || permission === "--") continue;
+    const maxSdkVersion = androidAttr(element, "maxSdkVersion");
+    const declaration: AndroidPermissionDeclaration = {
+      tag, minSdk: tag === "uses-permission" ? 1 : 23,
+      ...(maxSdkVersion !== "--" ? { maxSdkVersion } : {}),
+    };
+    const previous = permissionDeclarations.get(permission);
+    if (previous) previous.push(declaration);
+    else permissionDeclarations.set(permission, [declaration]);
+  }
+  const permissions = [...permissionDeclarations.keys()];
   const features = Array.from(doc.querySelectorAll("uses-feature"))
     .map((item) => {
       const featureName = androidAttr(item, "name");
@@ -676,34 +729,23 @@ function parseAndroidManifest(xml: string, name: string, size: number, archiveIn
       return `intent:${[...actions, ...categories, ...data].join(" / ") || "--"}`;
     })
   ].filter((item) => !item.endsWith(":--"));
-  const componentSpecs: Array<[string, string]> = [
-    ["activity", "activity"],
-    ["activity-alias", "activity-alias"],
-    ["service", "service"],
-    ["receiver", "receiver"],
-    ["provider", "provider"]
-  ];
-  const components = componentSpecs.flatMap(([tag, type]) =>
-    Array.from(doc.querySelectorAll(tag)).map((item) => parseAndroidComponent(item, type, packageName))
+  const appPermission = androidPermissionOr(application, "permission", null);
+  const components = ["activity", "activity-alias", "service", "receiver", "provider"].flatMap(type =>
+    getDirectChildren(application, type).map(element => parseAndroidComponent(element, type, packageName, appPermission))
   );
+  const minSdk = androidAttr(usesSdk, "minSdkVersion");
   const targetSdk = androidAttr(usesSdk, "targetSdkVersion");
-  components.forEach((component) => {
-    component.risk = buildAndroidComponentRisk(component, targetSdk);
-  });
+  const effectiveTargetSdk = androidTargetApi(targetSdk, minSdk);
   const launcher = components.find(
     (component) =>
       component.actions.includes("android.intent.action.MAIN") &&
       component.categories.includes("android.intent.category.LAUNCHER")
   );
-  const exportedComponents = components.filter((component) => componentExportedEffective(component, targetSdk) !== "false");
-  const unprotectedExported = exportedComponents.filter((component) => component.permission === "--");
   const componentRows: Array<[string, string]> = [
     ["Activities", String(components.filter((component) => component.type === "activity" || component.type === "activity-alias").length)],
     ["Services", String(components.filter((component) => component.type === "service").length)],
     ["Receivers", String(components.filter((component) => component.type === "receiver").length)],
     ["Providers", String(components.filter((component) => component.type === "provider").length)],
-    ["Exported / implicit exported", String(exportedComponents.length)],
-    ["Exported without permission", String(unprotectedExported.length)],
     ["Deep link components", String(components.filter((component) => component.risk.some((risk) => /deep link/i.test(risk))).length)],
     ["Sensitive action components", String(components.filter((component) => component.risk.some((risk) => /sensitive broadcast/i.test(risk))).length)],
     ["Declared custom permissions", declaredPermissions.join(", ") || "--"],
@@ -712,31 +754,29 @@ function parseAndroidManifest(xml: string, name: string, size: number, archiveIn
   ];
 
   const findings = [
-    ...permissionRows.filter((row) => row.risk.length).slice(0, 12).map((row) => ({ level: "warn", title: "Permission worth review", detail: `${row.permission}: ${row.risk.join(", ")}` })),
     application && androidAttr(application, "debuggable") === "true" ? { level: "warn", title: "Debuggable enabled", detail: "android:debuggable=true exposes debug surface in non-test builds." } : null,
     application && androidAttr(application, "allowBackup") !== "false" ? { level: "warn", title: "Backup may be allowed", detail: `android:allowBackup=${androidAttr(application, "allowBackup")}` } : null,
     application && androidAttr(application, "usesCleartextTraffic") === "true" ? { level: "warn", title: "Cleartext traffic allowed", detail: "android:usesCleartextTraffic=true" } : null,
     manifest.hasAttribute("android:sharedUserId") || manifest.hasAttribute("sharedUserId") ? { level: "warn", title: "sharedUserId declared", detail: androidAttr(manifest, "sharedUserId") } : null,
-    Number(targetSdk) > 0 && Number(targetSdk) < 28 ? { level: "warn", title: "Old target SDK", detail: `targetSdkVersion=${targetSdk}` } : null,
+    effectiveTargetSdk !== null && effectiveTargetSdk < 28 ? { level: "warn", title: "Old target SDK", detail: `Effective target API ${effectiveTargetSdk}` } : null,
     declaredPermissions.some((permission) => /signature|privileged|dangerous|permission-group|permission-tree/i.test(permission)) ? { level: "info", title: "Custom permission declarations", detail: declaredPermissions.join(", ") } : null,
     queries.length ? { level: "info", title: "Android package visibility queries", detail: queries.slice(0, 20).join(", ") } : null,
     libraries.length ? { level: "info", title: "uses-library declarations", detail: libraries.slice(0, 20).join(", ") } : null,
-    components.some((component) => component.risk.some((item) => /exported without permission|exported provider/i.test(item))) ? { level: "warn", title: "Exported component without permission", detail: components.filter((component) => component.risk.some((item) => /exported without permission|exported provider/i.test(item))).slice(0, 12).map((component) => `${component.type}:${component.name}`).join(", ") } : null,
     components.some((component) => component.risk.some((item) => /deep link/i.test(item))) ? { level: "warn", title: "External deep link surface", detail: components.filter((component) => component.risk.some((item) => /deep link/i.test(item))).slice(0, 12).map((component) => component.name).join(", ") } : null,
-    ...(archiveInfo?.findings ?? []),
-    ...(archiveInfo?.axmlFindings ?? [])
+    ...(sourceInfo?.findings ?? []),
+    ...(sourceInfo?.axmlFindings ?? [])
   ].filter(Boolean) as Array<{ level: string; title: string; detail: string }>;
-  if (!findings.length) findings.push({ level: "info", title: "No obvious manifest review marker", detail: "No special permission, exported unprotected component, debug flag, backup flag, or cleartext flag was detected locally." });
-
-  return {
+  const manifestSource = sourceInfo?.manifestSource ?? { kind: "manifest", manifestEncoding: "xml" };
+  return reconcileAndroidComponentExposure(reconcileAndroidPermissionReview({
     name,
     size,
-    sourceFormat: archiveInfo?.entries?.length ? "APK archive / binary manifest" : archiveInfo?.axmlRows?.length ? "Binary AXML / decoded XML" : xml.trim().startsWith("<") ? "XML / decoded AXML" : "Manifest",
+    sourceFormat: androidManifestSourceLabel(manifestSource),
+    manifestSource,
     packageName,
     versionCode: androidAttr(manifest, "versionCode"),
     versionName: androidAttr(manifest, "versionName"),
-    minSdk: androidAttr(usesSdk, "minSdkVersion"),
-    targetSdk: androidAttr(usesSdk, "targetSdkVersion"),
+    minSdk,
+    targetSdk,
     compileSdk: androidAttr(manifest, "compileSdkVersion"),
     appLabel: androidAttr(application, "label"),
     appIcon: androidAttr(application, "icon"),
@@ -747,18 +787,18 @@ function parseAndroidManifest(xml: string, name: string, size: number, archiveIn
     networkSecurityConfig: androidAttr(application, "networkSecurityConfig"),
     launcherActivity: launcher?.name ?? "--",
     permissions,
-    permissionRows,
+    permissionRows: [],
     features: Array.from(new Set([...features, ...declaredLegacyPermissions.map((item) => `declared-permission:${item}`)])),
     libraries,
     queries,
     componentRows,
-    axmlRows: archiveInfo?.axmlRows ?? [],
+    axmlRows: sourceInfo?.axmlRows ?? [],
     components,
-    apkRows: archiveInfo?.rows ?? [],
-    apkEntries: archiveInfo?.entries ?? [],
-    signing: archiveInfo?.signing,
+    apkRows: sourceInfo?.rows ?? [],
+    apkEntries: sourceInfo?.entries ?? [],
+    signing: sourceInfo?.signing,
     findings
-  };
+  }, permissionDeclarations));
 }
 
 function androidComponentsToCsv(components: AndroidComponent[]) {
@@ -767,26 +807,41 @@ function androidComponentsToCsv(components: AndroidComponent[]) {
     return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
   };
   return [
-    ["type", "name", "exported", "enabled", "permission", "actions", "categories", "data", "risk"].join(","),
-    ...components.map((component) => [
-      component.type,
-      component.name,
-      component.exported,
-      component.enabled,
-      component.permission,
-      component.actions.join("; "),
-      component.categories.join("; "),
-      component.data.join("; "),
-      component.risk.join("; ")
-    ].map(escape).join(","))
+    ["type", "name", "exported", "enabled", "permission", "actions", "categories", "data", "risk",
+      "effective_exported", "effective_permission", "provider_read_permission", "provider_write_permission", "permission_evidence"].join(","),
+    ...components.map((component) => {
+      const permissions = component.effectivePermissions;
+      return [
+        component.type,
+        component.name,
+        component.exported,
+        component.enabled,
+        component.permission,
+        component.actions.join("; "),
+        component.categories.join("; "),
+        component.data.join("; "),
+        component.risk.join("; "),
+        component.effectiveExported ?? "",
+        permissions && "permission" in permissions ? permissions.permission ?? "" : "",
+        permissions && "read" in permissions ? permissions.read ?? "" : "",
+        permissions && "write" in permissions ? permissions.write ?? "" : "",
+        androidBasePermissionEvidence(component),
+      ].map(escape).join(",");
+    })
   ].join("\n");
 }
 
 function androidPermissionsToCsv(rows: AndroidManifestInfo["permissionRows"]) {
   const escape = (value: string) => /[",\n\r]/.test(value) ? `"${value.replace(/"/g, "\"\"")}"` : value;
   return [
-    ["permission", "name_zh", "name_en", "category", "severity", "risk", "description"].join(","),
-    ...rows.map((row) => [row.permission, row.labelZh, row.labelEn, row.categoryEn, row.severity, row.risk.join("; "), row.descEn].map(escape).join(","))
+    ["permission", "name_zh", "name_en", "category", "severity", "risk", "description", "classification_source",
+      "api_ranges", "manifest_declarations"].join(","),
+    ...rows.map(row => [
+      row.permission, row.labelZh, row.labelEn, row.categoryEn, androidPermissionSeverity(row), row.risk.join("; "), row.descEn,
+      row.known ? "platform_catalog" : "uncatalogued",
+      androidPermissionApiRanges(row) || "unknown",
+      row.declarations ? JSON.stringify(row.declarations) : "",
+    ].map(escape).join(","))
   ].join("\n");
 }
 
@@ -810,12 +865,12 @@ function androidApkEntriesToCsv(entries: AndroidApkEntry[]) {
 }
 
 function androidManifestSecurityRows(info: AndroidManifestInfo) {
-  const exported = info.components.filter((component) => componentExportedEffective(component, info.targetSdk) !== "false");
-  const unprotected = exported.filter((component) => component.permission === "--");
+  const { exported, unprotected, missingDeclaration, unresolved, permissionUnknown } = summarizeAndroidComponentExposure(info.components);
+  const effectiveTargetSdk = androidTargetApi(info.targetSdk, info.minSdk);
   const deepLinks = info.components.filter((component) => component.risk.some((risk) => /deep link/i.test(risk)));
   const sensitiveActions = info.components.filter((component) => component.risk.some((risk) => /sensitive broadcast/i.test(risk)));
   const riskyPermissions = info.permissionRows.filter((row) => row.risk.length);
-  const highPermissions = info.permissionRows.filter((row) => row.risk.includes("special capability"));
+  const permissionCounts = summarizeAndroidPermissions(info.permissionRows);
   const riskyEntries = info.apkEntries.filter((entry) => entry.risk.length);
   const nativeEntries = info.apkEntries.filter((entry) => entry.role === "Native library");
   const opaqueEntries = info.apkEntries.filter((entry) => entry.risk.includes("opaque app content"));
@@ -830,9 +885,9 @@ function androidManifestSecurityRows(info: AndroidManifestInfo) {
     },
     {
       area: "SDK / Platform",
-      count: Number(info.targetSdk) || 0,
-      primary: `min=${info.minSdk}, target=${info.targetSdk}, compile=${info.compileSdk}`,
-      risk: Number(info.targetSdk) > 0 && Number(info.targetSdk) < 28 ? "old target SDK" : "--",
+      count: effectiveTargetSdk ?? 0,
+      primary: `min=${info.minSdk}, declared target=${info.targetSdk}, effective target=${effectiveTargetSdk ?? "unknown"}, compile=${info.compileSdk}`,
+      risk: effectiveTargetSdk !== null && effectiveTargetSdk < 28 ? "old target SDK" : "--",
       action: "Use target SDK to interpret exported defaults and Android 12 exported requirements."
     },
     {
@@ -851,7 +906,7 @@ function androidManifestSecurityRows(info: AndroidManifestInfo) {
       area: "Permissions",
       count: info.permissions.length,
       primary: riskyPermissions.slice(0, 8).map((row) => `${row.permission} (${row.category})`).join(" / ") || "--",
-      risk: `${riskyPermissions.length} note(s); ${highPermissions.length} special`,
+      risk: `${permissionCounts.dangerous} dangerous; ${permissionCounts.special} special; ${permissionCounts.signature} signature; ${permissionCounts.unknown} unknown`,
       action: "Export permission CSV and verify whether requested capabilities match app purpose."
     },
     {
@@ -860,6 +915,13 @@ function androidManifestSecurityRows(info: AndroidManifestInfo) {
       primary: exported.slice(0, 8).map((component) => `${component.type}:${component.name}`).join(" / ") || "--",
       risk: `${unprotected.length} unprotected exported component(s)`,
       action: "Prioritize exported activities/services/receivers/providers without permission for attack-surface review."
+    },
+    {
+      area: "Component Exposure Review",
+      count: missingDeclaration.length + unresolved.length + permissionUnknown.length,
+      primary: `${missingDeclaration.length} missing declaration; ${unresolved.length} unresolved export; ${permissionUnknown.length} unresolved permissions`,
+      risk: "--",
+      action: "Review unresolved cases against the original Android manifest.",
     },
     {
       area: "Deep Links / Intent Filters",
@@ -903,4 +965,4 @@ function androidComponentKey(component: AndroidComponent) {
   return [component.type, component.name, component.exported, component.permission, component.actions.join("|"), component.data.join("|")].join("::");
 }
 
-export { androidComponentKey, androidManifestSecurityRows, componentExportedEffective, parseAndroidManifest, inspectAndroidArchive, inspectAndroidBinaryXml, decodeAndroidManifestBytes, androidComponentsToCsv, androidPermissionsToCsv, androidApkEntriesToCsv };
+export { androidComponentKey, androidManifestSecurityRows, componentExportedEffective, readAndroidManifestDocument, parseAndroidManifest, inspectAndroidArchive, inspectAndroidBinaryXml, decodeAndroidManifestBytes, androidComponentsToCsv, androidPermissionsToCsv, androidApkEntriesToCsv };

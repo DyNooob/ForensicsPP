@@ -106,6 +106,11 @@ const ROW_LABEL_ZH: Record<string, string> = {
   "cluster heap offset": "簇堆偏移",
   "fat copies": "FAT 副本数",
   "gpt revision": "GPT 修订版",
+  "gpt source": "GPT 数据来源",
+  "gpt header crc32": "GPT 文件头 CRC32",
+  "gpt partition array crc32": "GPT 分区表 CRC32",
+  "primary gpt": "主 GPT",
+  "backup gpt": "备份 GPT",
   "incompat features": "不兼容特征位",
   "inodes": "索引节点数",
   "logical block size": "逻辑块大小",
@@ -121,6 +126,31 @@ const ROW_LABEL_ZH: Record<string, string> = {
   "volume space blocks": "卷空间块数",
   "exception code": "异常代码",
   "exception thread": "异常线程",
+  "declared modules": "声明的模块数",
+  "common path suffix": "公共路径后缀",
+  "common path suffix unicode": "公共路径后缀（Unicode）",
+  "declared expanded size": "声明的解压大小",
+  "declared file metrics": "声明的文件度量条目数",
+  "expanded offset": "解压数据内偏移",
+  "file reference": "文件标识",
+  "file sequence": "文件记录序列号",
+  "linkinfo flags": "LinkInfo 标志位",
+  "link description": "快捷方式说明",
+  "linkinfo header size": "LinkInfo 头部大小",
+  "linkinfo size": "LinkInfo 大小",
+  "local base path": "本地基础路径",
+  "local base path unicode": "本地基础路径（Unicode）",
+  "mft slots examined": "已检查的 MFT 槽位",
+  "mapped files read": "已读关联文件数",
+  "network share": "网络共享路径",
+  "network share unicode": "网络共享路径（Unicode）",
+  "parent reference": "父项标识",
+  "parent sequence": "父项记录序列号",
+  "prefetch version": "Prefetch 版本",
+  "run count": "执行次数",
+  "unparsed usn bytes": "未解析的 USN 字节数",
+  "unreadable mft slots": "不可读的 MFT 槽位数",
+  "unsupported usn records": "未支持的 USN 记录数",
   "flags": "标志位",
   "memory64 data rva": "Memory64 数据相对地址",
   "memory64 ranges": "Memory64 区域数",
@@ -129,6 +159,7 @@ const ROW_LABEL_ZH: Record<string, string> = {
   "pe scan scope": "PE 扫描范围",
   "processors": "处理器数",
   "streams": "数据流数",
+  "streams read": "已读取的数据流条目数",
   "authenticode certificate table": "Authenticode 证书表",
   "cpu type": "处理器类型",
   "commands size": "加载命令大小",
@@ -286,6 +317,9 @@ export function localizeRowLabel(label: string): string {
   if (!label) return label;
   const lang = getUiLang();
   if (lang === "en") return label;
-  const hit = ROW_LABEL_ZH[label.trim().toLowerCase()];
+  const normalized = label.trim().toLowerCase();
+  const lastRun = /^last run(?: (\d+))?$/.exec(normalized);
+  if (lastRun) return lastRun[1] ? `第 ${lastRun[1]} 条执行时间` : "最近执行时间";
+  const hit = ROW_LABEL_ZH[normalized];
   return hit ?? label;
 }

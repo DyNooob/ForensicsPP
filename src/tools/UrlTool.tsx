@@ -24,7 +24,7 @@ import { copyText } from "../utils/clipboard";
 import React from "react";
 import { AutoTextarea } from "../components/AutoTextarea";
 import { SampleButton } from "../components/SampleButton";
-import { parseUrlInput } from "../utils/url";
+import { parseUrlInput, safeDecodeURIComponent, sortUrlQuery } from "../utils/url";
 import { useHomeToolDraft } from "../app/useHomeToolDraft";
 import { AButton, InfoTable, PanelTitle } from "../components/ui";
 import { copy } from "../i18n";
@@ -34,34 +34,25 @@ function defang(value: string) {
   return value.replace(/^https:/i, "hxxps:").replace(/^http:/i, "hxxp:").replace(/\./g, "[.]");
 }
 
-function safeDecode(value: string) {
-  try { return decodeURIComponent(value); } catch { return value; }
-}
-
 export function UrlTool({ t, active = true }: { t: (typeof copy)["zh"]; active?: boolean }) {  const [input, setInput] = useStoredState("url.input.v4", "");
-  useHomeToolDraft("urltool", active, setInput);
+  const [baseUrl, setBaseUrl] = React.useState("");
+  useHomeToolDraft("urltool", active, (text) => { setInput(text); setBaseUrl(""); });
   const parsed = React.useMemo(() => {
     if (!active) return { url: null as URL | null, normalized: "", error: "" };
     const raw = input.trim();
     if (!raw) return { url: null as URL | null, normalized: "", error: "" };
     try {
-      const url = parseUrlInput(raw);
+      const url = parseUrlInput(raw, baseUrl.trim() || undefined);
       return { url, normalized: url.toString(), error: "" };
     } catch (caught) {
       return { url: null, normalized: "", error: caught instanceof Error ? caught.message : String(caught) };
     }
-  }, [active, input]);
+  }, [active, input, baseUrl]);
 
   const url = parsed.url;
-  const params = url ? Array.from(url.searchParams.entries()) : [];
-  const decoded = parsed.normalized ? safeDecode(parsed.normalized) : "";
-  const sorted = React.useMemo(() => {
-    if (!url) return "";
-    const next = new URL(url.toString());
-    next.search = "";
-    [...params].sort(([left], [right]) => left.localeCompare(right)).forEach(([name, value]) => next.searchParams.append(name, value));
-    return next.toString();
-  }, [params, url]);
+  const params = React.useMemo(() => url ? Array.from(url.searchParams.entries()) : [], [url]);
+  const decoded = parsed.normalized.replace(/(?:%[\da-f]{2})+/gi, safeDecodeURIComponent);
+  const sorted = React.useMemo(() => url ? sortUrlQuery(url) : "", [url]);
 
   const outputs: Array<[string, string]> = url ? [
     [t.normalizedUrl, parsed.normalized],
@@ -82,9 +73,12 @@ export function UrlTool({ t, active = true }: { t: (typeof copy)["zh"]; active?:
           placeholder="https://example.com/path?key=value"
           onChange={(event) => setInput(event.currentTarget.value)}
         />
+        <label className="stack-label">{t.urlBaseOptional}
+          <input className="text-input" value={baseUrl} onChange={(event) => setBaseUrl(event.currentTarget.value)} placeholder="https://example.org/folder/" />
+        </label>
         <div className="action-row">
-          <AButton variant="outlined" onClick={() => setInput("https://example.com/download/report.pdf?source=email&lang=zh#page=2")}>{t.example}</AButton>
-          <AButton variant="text" disabled={!input} onClick={() => setInput("")}>{t.clear}</AButton>
+          <AButton variant="outlined" onClick={() => { setBaseUrl(""); setInput("https://example.com/download/report.pdf?source=email&lang=zh#page=2"); }}>{t.example}</AButton>
+          <AButton variant="text" disabled={!input && !baseUrl} onClick={() => { setInput(""); setBaseUrl(""); }}>{t.clear}</AButton>
         </div>
         {parsed.error && <ErrorNotice message={parsed.error} />}
       </div>
@@ -112,7 +106,7 @@ export function UrlTool({ t, active = true }: { t: (typeof copy)["zh"]; active?:
                 <table className="data-table">
                   <thead><tr><th>#</th><th>{t.name}</th><th>{t.httpHeaderValue}</th></tr></thead>
                   <tbody>{params.map(([name, value], index) => (
-                    <tr key={`${name}-${index}`}><td>{index + 1}</td><td>{name}</td><td>{value || "--"}</td></tr>
+                    <tr key={`${name}-${index}`}><td>{index + 1}</td><td>{name || <code>""</code>}</td><td>{value || <code>""</code>}</td></tr>
                   ))}</tbody>
                 </table>
               </div>

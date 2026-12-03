@@ -19,15 +19,25 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { analyzeBasicJson, type JsonBasicResult } from "./basic";
+import { analyzeBasicJson, MAX_JSON_BYTES, type JsonBasicResult } from "./basic";
 
 export type JsonBasicWorkerRequest = {
   input: string;
+  escape: boolean;
 };
+
+export type JsonBasicWorkerResult =
+  | { kind: "too-large" }
+  | { kind: "escape"; output: string }
+  | { kind: "document"; document: JsonBasicResult };
 
 self.onmessage = (event: MessageEvent<JsonBasicWorkerRequest>) => {
   try {
-    const result: JsonBasicResult = analyzeBasicJson(event.data.input);
+    const { input, escape } = event.data;
+    const result: JsonBasicWorkerResult = input.length > MAX_JSON_BYTES || new TextEncoder().encode(input).byteLength > MAX_JSON_BYTES
+      ? { kind: "too-large" }
+      : escape ? { kind: "escape", output: JSON.stringify(input) }
+        : { kind: "document", document: analyzeBasicJson(input) };
     self.postMessage({ type: "result", result });
   } catch (caught) {
     self.postMessage({ type: "error", error: caught instanceof Error ? caught.message : String(caught) });

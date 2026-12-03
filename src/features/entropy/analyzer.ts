@@ -20,18 +20,15 @@
  */
 
 import type { EntropyAnalysis, EntropyBlock, EntropyRange } from "../../models";
+import { entropyFromByteCounts } from "../../utils/binary";
 import { formatBytes } from "../../utils/files";
 
-function byteDistribution(bytes: Uint8Array) {
-  const counts = new Array(256).fill(0);
-  bytes.forEach((byte) => {
-    counts[byte] += 1;
-  });
-  return counts
-    .map((count, byte) => ({ byte, count }))
+function byteDistribution(counts: Uint32Array, size: number) {
+  return Array.from(counts, (count, byte) => ({ byte, count }))
     .filter((item) => item.count)
     .sort((a, b) => b.count - a.count)
-    .map((item) => ({ ...item, ratio: bytes.length ? item.count / bytes.length : 0 }));
+    .slice(0, 32)
+    .map((item) => ({ ...item, ratio: item.count / size }));
 }
 
 function classifyEntropyBlock(block: Pick<EntropyBlock, "size" | "entropy" | "asciiRatio" | "zeroRatio" | "dominantByte" | "dominantRatio">) {
@@ -120,48 +117,39 @@ function mergeEntropyRanges(blocks: EntropyBlock[]): EntropyRange[] {
 
 export function analyzeEntropy(bytes: Uint8Array, blockSize = 1024): EntropyAnalysis {
   const blocks: EntropyBlock[] = [];
+  const counts = new Uint32Array(256);
   const overallCounts = new Uint32Array(256);
-  const entropyFromCounts = (counts: ArrayLike<number>, size: number) => {
-    if (!size) return 0;
-    let value = 0;
-    for (let index = 0; index < counts.length; index += 1) {
-      const count = counts[index];
-      if (!count) continue;
-      const probability = count / size;
-      value -= probability * Math.log2(probability);
-    }
-    return value;
-  };
-  const effectiveBlockSize = Math.max(blockSize, Math.ceil(bytes.length / 8192));
+  const requestedBlockSize = Number.isSafeInteger(blockSize) && blockSize > 0 ? blockSize : 1024;
+  const effectiveBlockSize = Math.max(requestedBlockSize, Math.ceil(bytes.length / 8192));
   for (let offset = 0; offset < bytes.length; offset += effectiveBlockSize) {
-    const chunk = bytes.subarray(offset, Math.min(bytes.length, offset + effectiveBlockSize));
-    let printable = 0;
-    let zero = 0;
-    const counts = new Array(256).fill(0) as number[];
-    for (const byte of chunk) {
-      counts[byte] += 1;
-      overallCounts[byte] += 1;
-      if (byte === 0) zero += 1;
-      if (byte === 9 || byte === 10 || byte === 13 || (byte >= 32 && byte <= 126)) printable += 1;
+    const endOffset = Math.min(bytes.length, offset + effectiveBlockSize);
+    const size = endOffset - offset;
+    counts.fill(0);
+    for (let index = offset; index < endOffset; index += 1) counts[bytes[index]] += 1;
+    let printable = counts[9] + counts[10] + counts[13];
+    let dominantByte = 0;
+    for (let byte = 0; byte < counts.length; byte += 1) {
+      const count = counts[byte];
+      overallCounts[byte] += count;
+      if (byte >= 32 && byte <= 126) printable += count;
+      if (count > counts[dominantByte]) dominantByte = byte;
     }
-    const dominantByte = counts.reduce((best, count, byte) => count > counts[best] ? byte : best, 0);
-    const entropyValue = entropyFromCounts(counts, chunk.length);
     const baseBlock = {
       offset,
-      endOffset: offset + chunk.length,
-      size: chunk.length,
-      entropy: entropyValue,
-      asciiRatio: chunk.length ? printable / chunk.length : 0,
-      zeroRatio: chunk.length ? zero / chunk.length : 0,
+      endOffset,
+      size,
+      entropy: entropyFromByteCounts(counts, size),
+      asciiRatio: printable / size,
+      zeroRatio: counts[0] / size,
       dominantByte,
-      dominantRatio: chunk.length ? counts[dominantByte] / chunk.length : 0
+      dominantRatio: counts[dominantByte] / size
     };
     blocks.push({
       ...baseBlock,
       ...classifyEntropyBlock(baseBlock)
     });
   }
-  const entropy = entropyFromCounts(overallCounts, bytes.length);
+  const entropy = entropyFromByteCounts(overallCounts, bytes.length);
   const ranges = mergeEntropyRanges(blocks);
   const highBlocks = blocks.filter((block) => block.size >= 64 && /high entropy/i.test(block.classification));
   const veryHighBlocks = blocks.filter((block) => block.size >= 64 && block.classification === "very-high entropy");
@@ -201,17 +189,18 @@ export function analyzeEntropy(bytes: Uint8Array, blockSize = 1024): EntropyAnal
     classRows,
     blocks,
     ranges,
-    distribution: byteDistribution(bytes).slice(0, 32),
+    distribution: byteDistribution(overallCounts, bytes.length),
     findings
   };
 }
 
 
-function entropyBlocksToCsv(blocks: EntropyBlock[]) {
-  const escape = (value: string | number) => {
-    const text = String(value);
-    return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
-  };
+function escapeCsv(value: string | number) {
+  const text = String(value);
+  return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
+}
+
+export function entropyBlocksToCsv(blocks: EntropyBlock[]) {
   return [
     ["offset_dec", "offset_hex", "end_dec", "end_hex", "size", "entropy", "ascii_ratio", "zero_ratio", "dominant_byte", "dominant_ratio", "classification", "level", "note"].join(","),
     ...blocks.map((block) => [
@@ -228,15 +217,11 @@ function entropyBlocksToCsv(blocks: EntropyBlock[]) {
       block.classification,
       block.level,
       block.note
-    ].map(escape).join(","))
+    ].map(escapeCsv).join(","))
   ].join("\n");
 }
 
-function entropyRangesToCsv(ranges: EntropyRange[]) {
-  const escape = (value: string | number) => {
-    const text = String(value);
-    return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
-  };
+export function entropyRangesToCsv(ranges: EntropyRange[]) {
   return [
     ["start_dec", "start_hex", "end_dec", "end_hex", "size", "block_count", "classification", "level", "avg_entropy", "avg_ascii_ratio", "avg_zero_ratio", "note"].join(","),
     ...ranges.map((range) => [
@@ -252,12 +237,15 @@ function entropyRangesToCsv(ranges: EntropyRange[]) {
       range.avgAsciiRatio.toFixed(6),
       range.avgZeroRatio.toFixed(6),
       range.note
-    ].map(escape).join(","))
+    ].map(escapeCsv).join(","))
   ].join("\n");
 }
 
-function entropyBlockKey(block: EntropyBlock) {
-  return `${block.offset}:${block.endOffset}:${block.classification}`;
+export function entropyDistributionToCsv(distribution: EntropyAnalysis["distribution"]) {
+  return [
+    "byte_hex,count,ratio",
+    ...distribution.map(({ byte, count, ratio }) => [
+      `0x${byte.toString(16).padStart(2, "0").toUpperCase()}`, count, ratio
+    ].join(","))
+  ].join("\n");
 }
-
-export { entropyBlockKey, entropyBlocksToCsv, entropyRangesToCsv };

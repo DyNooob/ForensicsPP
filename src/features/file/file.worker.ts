@@ -31,7 +31,13 @@ export type BinaryWorkerRequest = {
 self.onmessage = (event: MessageEvent<BinaryWorkerRequest>) => {
   try {
     const { bytes, name, size, options } = event.data;
-    self.postMessage({ type: "result", result: analyzeFileBytes(new Uint8Array(bytes), name, size, options) });
+    const result = analyzeFileBytes(new Uint8Array(bytes), name, size, options);
+    const transfers = new Set<ArrayBuffer>();
+    for (const payload of [result.trailerBytes, ...result.embeddedSignatures.map(item => item.bytes)]) {
+      const { buffer, byteLength } = payload;
+      if (buffer instanceof ArrayBuffer && byteLength > 0 && buffer.byteLength === byteLength) transfers.add(buffer);
+    }
+    self.postMessage({ type: "result", result }, { transfer: [...transfers] });
   } catch (caught) {
     self.postMessage({ type: "error", error: caught instanceof Error ? caught.message : String(caught) });
   }

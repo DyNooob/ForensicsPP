@@ -24,12 +24,14 @@ import { getToolTitle as resolveToolTitle, tools } from "../config/app";
 import type { ToolDefinition, ToolId } from "../config/app";
 import { copy } from "../i18n";
 import { useStoredState } from "../utils/storage";
-import { compactReportText, defaultCaseReportMeta, isBooleanValue, isCaseNotesValue, isCaseReportMetaValue, isStringValue } from "../utils/appGuards";
+import { compactReportText, defaultCaseReportMeta, isBooleanValue, isCaseReportMetaValue, isStringValue } from "../utils/appGuards";
 import type { CaseNote, CaseReportMeta, Lang } from "../models";
-import { fingerprintEvidenceFiles, rememberedEvidenceFiles } from "../features/reporter/evidence";
+import { fingerprintEvidenceFile, fingerprintEvidenceFiles, rememberedEvidenceFiles } from "../features/reporter/evidence";
 import { rememberedTimelineEvents } from "../features/reporter/timeline";
-import { currentAnalysisResult, subscribeAnalysisResult } from "../features/analysis/resultStore";
+import { currentWorkspaceAnalysisResult, currentAnalysisSourceFiles, subscribeAnalysisResult } from "../features/analysis/resultStore";
 import { analysisResultText, envelopeReportMarkdown } from "../features/analysis/result";
+import { MAX_CASE_NOTES } from "../features/reporter/caseLimits";
+import { recoverStoredCaseNotes } from "../features/reporter/importer";
 import { toolToShareUrl } from "../core/routeAdapter";
 
 function getToolTitle(tool: ToolDefinition, lang: Lang) {
@@ -52,26 +54,55 @@ export function useCaseReport({
   const t = copy[lang];
   const [reportAddBusy, setReportAddBusy] = React.useState(false);
   const reportAddAbortRef = React.useRef<AbortController | null>(null);
-  const [caseNotes, setCaseNotes] = useStoredState<CaseNote[]>("report.notes", [], isCaseNotesValue);
+  const [storedNotes, setStoredCaseNotes, notesHydrated] = useStoredState<unknown[]>("report.notes", [], Array.isArray);
+  const { notes: caseNotes, unreadable } = React.useMemo(() => recoverStoredCaseNotes(storedNotes), [storedNotes]);
+  const notesRef = React.useRef(caseNotes);
+  const unreadableRef = React.useRef(unreadable);
+  React.useLayoutEffect(() => {
+    notesRef.current = caseNotes;
+    unreadableRef.current = unreadable;
+  }, [caseNotes, unreadable]);
+  const setCaseNotes = React.useCallback<React.Dispatch<React.SetStateAction<CaseNote[]>>>((update) => {
+    const next = typeof update === "function" ? update(notesRef.current) : update;
+    notesRef.current = next;
+    if (typeof update !== "function") unreadableRef.current = [];
+    setStoredCaseNotes(unreadableRef.current.length ? [...next, ...unreadableRef.current] : next);
+  }, [setStoredCaseNotes]);
   const [caseReportMeta, setCaseReportMeta] = useStoredState<CaseReportMeta>("report.meta", defaultCaseReportMeta(), isCaseReportMetaValue);
   const [defaultExportFormat, setDefaultExportFormat] = useStoredState("app.defaultExportFormat", "md", isStringValue);
   const [autoSaveEvidence, setAutoSaveEvidence] = useStoredState("app.autoSaveEvidence", false, isBooleanValue);
-  const capturedRunIds = React.useRef<Set<string>>(new Set());
+  const capacityMessage = t.reportCapacityReached.replace("{limit}", String(MAX_CASE_NOTES));
+  const appendNote = React.useCallback((note: CaseNote) => {
+    if (note.analysisResultId && notesRef.current.some((existing) => existing.analysisResultId === note.analysisResultId)) return;
+    if (notesRef.current.length >= MAX_CASE_NOTES) {
+      setToolLinkMessage(capacityMessage);
+      return;
+    }
+    setCaseNotes((current) => [note, ...current]);
+  }, [capacityMessage, setCaseNotes, setToolLinkMessage]);
   React.useEffect(() => () => {
     reportAddAbortRef.current?.abort();
   }, []);
 
   const addCurrentToolToReport = async () => {
     if (reportAddBusy) return;
+    if (!notesHydrated) {
+      setToolLinkMessage(t.reportNotesLoading);
+      return;
+    }
     if (activeTool === "home") {
       setReporterOpen(true);
       return;
     }
     const toolView = Array.from(document.querySelectorAll<HTMLElement>(".tool-retained-view"))
       .find((element) => element.dataset.toolId === activeTool);
-    const structuredResult = currentAnalysisResult(activeTool);
-    if (structuredResult?.run.runId) capturedRunIds.current.add(structuredResult.run.runId);
-    const structuredContent = structuredResult ? compactReportText(analysisResultText(structuredResult)) : "";
+    const structuredResult = currentWorkspaceAnalysisResult(activeTool);
+    if ((structuredResult && notesRef.current.some((note) => note.analysisResultId === structuredResult.id)) ||
+      notesRef.current.length >= MAX_CASE_NOTES) {
+      setReporterOpen(true);
+      return;
+    }
+    const structuredContent = structuredResult ? compactReportText(analysisResultText(structuredResult, t)) : "";
     const domContent = compactReportText(toolView?.innerText || toolView?.textContent || "");
     const content = structuredContent || domContent;
     const hasFilledControl = Boolean(toolView && Array.from(toolView.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
@@ -93,27 +124,23 @@ export function useCaseReport({
     reportAddAbortRef.current?.abort();
     const controller = new AbortController();
     reportAddAbortRef.current = controller;
+    const timelineEvents = structuredResult?.timeline ?? (toolView ? rememberedTimelineEvents(toolView) : []);
     try {
-      const selectedFiles = Array.from(toolView?.querySelectorAll<HTMLInputElement>('input[type="file"]') ?? [])
-        .flatMap((input) => Array.from(input.files ?? []));
-      const fingerprintedFiles = await fingerprintEvidenceFiles([
-        ...selectedFiles,
-        ...(toolView ? rememberedEvidenceFiles(toolView) : [])
-      ], { signal: controller.signal });
+      const options = { signal: controller.signal };
+      const evidenceFiles = [];
+      if (structuredResult) {
+        const files = currentAnalysisSourceFiles(activeTool, structuredResult);
+        for (const [index, source] of structuredResult.source.entries()) {
+          const file = files[index];
+          const sha256 = source.sha256 || (file ? (await fingerprintEvidenceFile(file, options)).sha256 : undefined);
+          evidenceFiles.push({ ...source, ...(sha256 ? { sha256 } : {}) });
+        }
+      } else if (toolView) {
+        const selectedFiles = Array.from(toolView.querySelectorAll<HTMLInputElement>('input[type="file"]'))
+          .flatMap((input) => Array.from(input.files ?? []));
+        evidenceFiles.push(...await fingerprintEvidenceFiles([...selectedFiles, ...rememberedEvidenceFiles(toolView)], options));
+      }
       if (controller.signal.aborted) return;
-      const evidenceFiles = Array.from(new Map([
-        ...(structuredResult?.source ?? []).map((file) => [`${file.name}:${file.size}`, {
-          name: file.name,
-          size: file.size,
-          type: file.type,
-          ...(file.lastModified ? { lastModified: file.lastModified } : {}),
-          ...(file.sha256 ? { sha256: file.sha256 } : {})
-        }] as const),
-        ...fingerprintedFiles.map((file) => [`${file.name}:${file.size}`, file] as const)
-      ]).values());
-      const timelineEvents = structuredResult?.timeline.length
-        ? structuredResult.timeline
-        : toolView ? rememberedTimelineEvents(toolView) : [];
       const createdAt = new Date().toISOString();
       const note: CaseNote = {
         id: `${activeTool}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -127,6 +154,10 @@ export function useCaseReport({
         description: t[active.desc],
         route: `#${activeTool}`,
         sourceUrl: window.location.href,
+        ...(structuredResult?.run.runId ? { analysisRunId: structuredResult.run.runId } : {}),
+        ...(structuredResult ? { analysisResultId: structuredResult.id } : {}),
+        ...(structuredResult?.coverage ? { coverage: structuredResult.coverage } : {}),
+        ...(structuredResult?.limitations.length ? { limitations: structuredResult.limitations } : {}),
         ...(evidenceFiles.length ? { evidenceFiles } : {}),
         ...(timelineEvents.length ? { timelineEvents } : {}),
         ...(structuredResult?.findings.length ? { findings: structuredResult.findings } : {}),
@@ -134,7 +165,7 @@ export function useCaseReport({
         ...(structuredResult?.artifacts.length ? { artifacts: structuredResult.artifacts } : {}),
         createdAt
       };
-      setCaseNotes((current) => [note, ...current].slice(0, 40));
+      appendNote(note);
       setReporterOpen(true);
     } catch (caught) {
       if (!(caught instanceof DOMException && caught.name === "AbortError")) {
@@ -154,16 +185,24 @@ export function useCaseReport({
   const deleteCaseNote = (id: string) => {
     setCaseNotes((current) => current.filter((note) => note.id !== id));
   };
-  const clearCaseNotes = () => setCaseNotes([]);
+  const cancelReportAdd = () => {
+    reportAddAbortRef.current?.abort();
+    reportAddAbortRef.current = null;
+    setReportAddBusy(false);
+  };
+  const clearCaseNotes = () => {
+    cancelReportAdd();
+    setCaseNotes([]);
+  };
   React.useEffect(() => {
-    if (!autoSaveEvidence) return;
-    const unsubscribe = subscribeAnalysisResult("*", (resultToolId) => {
-      const result = currentAnalysisResult(resultToolId);
+    if (!autoSaveEvidence || !notesHydrated) return;
+    const unsubscribe = subscribeAnalysisResult("*", (resultToolId, origin) => {
+      if (origin !== "workspace") return;
+      const result = currentWorkspaceAnalysisResult(resultToolId);
       const runId = result?.run.runId;
-      if (!result || !runId || capturedRunIds.current.has(runId)) return;
+      if (!result || !runId || notesRef.current.some((note) => note.analysisResultId === result.id)) return;
       const resultTool = tools.find((tool) => tool.id === resultToolId);
       if (!resultTool) return;
-      capturedRunIds.current.add(runId);
       const createdAt = new Date().toISOString();
       const note: CaseNote = {
         id: `${resultToolId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -175,31 +214,27 @@ export function useCaseReport({
         description: t[resultTool.desc],
         route: `#${resultToolId}`,
         sourceUrl: toolToShareUrl(resultToolId, window.location.origin),
-        ...(result.source.length ? {
-          evidenceFiles: result.source.map((file) => ({
-            name: file.name,
-            size: file.size,
-            type: file.type,
-            ...(file.lastModified ? { lastModified: file.lastModified } : {}),
-            ...(file.sha256 ? { sha256: file.sha256 } : {})
-          }))
-        } : {}),
+        analysisRunId: runId,
+        analysisResultId: result.id,
+        ...(result.coverage ? { coverage: result.coverage } : {}),
+        ...(result.limitations.length ? { limitations: result.limitations } : {}),
+        ...(result.source.length ? { evidenceFiles: result.source.map((file) => ({ ...file })) } : {}),
         ...(result.timeline.length ? { timelineEvents: result.timeline } : {}),
         ...(result.findings.length ? { findings: result.findings } : {}),
         ...(result.indicators.length ? { indicators: result.indicators } : {}),
         ...(result.artifacts.length ? { artifacts: result.artifacts } : {}),
         createdAt
       };
-      setCaseNotes((current) => [note, ...current].slice(0, 40));
+      appendNote(note);
     });
     return unsubscribe;
-  }, [autoSaveEvidence, lang, t, setCaseNotes]);
+  }, [appendNote, autoSaveEvidence, lang, notesHydrated, t]);
 
   return {
     reportAddBusy,
-    reportAddAbortRef,
-    setReportAddBusy,
+    cancelReportAdd,
     caseNotes,
+    unreadableCaseNoteCount: unreadable.length,
     setCaseNotes,
     caseReportMeta,
     setCaseReportMeta,

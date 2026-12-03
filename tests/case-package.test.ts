@@ -23,6 +23,7 @@ import { readFileSync } from "node:fs";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import { buildCasePackage, readCasePackageBytes } from "../src/features/reporter/casePackage";
+import { MAX_CASE_NOTES } from "../src/features/reporter/caseLimits";
 import { sha256Bytes } from "../src/utils/hash";
 
 const FIXTURES = new URL("../tests/fixtures/", import.meta.url);
@@ -36,6 +37,30 @@ const source = {
 };
 
 describe(".fppcase", () => {
+  it("round-trips more than forty notes with full text and analysis context", () => {
+    const note = {
+      ...source.notes[0],
+      content: "A recovered row with its original context.\n".repeat(180),
+      analysisRunId: "sample/sqlite#1",
+      analysisResultId: "sqlite-run-one",
+      coverage: { status: "partial" as const, bytesProcessed: 512, totalBytes: 1024 },
+      limitations: [{ code: "FIXTURE_LIMIT", detail: "Only the first block was examined." }],
+      findings: [{ level: "warn", title: "A candidate row", detail: "Fragment found", confidence: "low" as const, review: true }],
+      artifacts: [{ id: "fragment-1", label: "Row fragment", kind: "fragment", offset: 512 }],
+      indicators: [{ type: "label", value: "fixture" }],
+    };
+    const notes = Array.from({ length: 64 }, (_, index) => ({ ...note, id: `note-${index}` }));
+    const imported = readCasePackageBytes(buildCasePackage({ ...source, notes }));
+    expect(imported.notes).toHaveLength(64);
+    expect(imported.notes[0]).toMatchObject(notes[0]);
+    expect(imported.notes.at(-1)).toMatchObject(notes[63]);
+  });
+
+  it("rejects exports over the same note limit used by the importer", () => {
+    const notes = Array.from({ length: MAX_CASE_NOTES + 1 }, (_, index) => ({ ...source.notes[0], id: `note-${index}` }));
+    expect(() => buildCasePackage({ ...source, notes })).toThrow(`at most ${MAX_CASE_NOTES}`);
+  });
+
   it("round-trips a reference-only case package", () => {
     const bytes = buildCasePackage(source);
     const imported = readCasePackageBytes(bytes);
@@ -67,6 +92,8 @@ describe(".fppcase", () => {
     const imported = readCasePackageBytes(legacy);
     expect(imported.notes[0].title).toBe("Recovered row");
     expect(imported.analysisResults ?? []).toHaveLength(0);
+    const withUnregisteredAnalysis = zipSync({ ...unzipSync(legacy), "analysis.json": strToU8(JSON.stringify(source.analysisResults)) });
+    expect(readCasePackageBytes(withUnregisteredAnalysis).analysisResults).toEqual([]);
   });
 
   it("rejects content changed without updating the manifest hash", () => {

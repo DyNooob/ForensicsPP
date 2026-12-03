@@ -102,7 +102,7 @@ type RuntimeProps = {
 type RuntimeRenderer = (props: RuntimeProps) => React.ReactNode;
 
 export const toolRuntimeRegistry: Record<ToolId, RuntimeRenderer> = {
-  home: ({ t, lang, recentTools, setActiveTool }) => <HomeTool t={t} lang={lang} recentTools={recentTools} setActiveTool={setActiveTool} />,
+  home: ({ t, lang, active, recentTools, setActiveTool }) => <HomeTool t={t} lang={lang} active={active} recentTools={recentTools} setActiveTool={setActiveTool} />,
   cyberchef: ({ t, active }) => <CyberChefTool t={t} active={active} />,
   image: ({ t, active }) => <ImageTool t={t} active={active} />,
   chinese: ({ lang, active }) => <div className="tool-grid chinese-workbench"><ChineseTool english={lang === "en"} active={active} /></div>,

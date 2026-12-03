@@ -22,11 +22,12 @@
 export function uniqueValues(values: string[], limit = 200) {
   const seen = new Set<string>();
   const output: string[] = [];
-  values.forEach((value) => {
+  for (const value of values) {
+    if (output.length >= limit) break;
     const normalized = value.trim().replace(/[),.;\]]+$/g, "");
-    if (!normalized || seen.has(normalized) || output.length >= limit) return;
+    if (!normalized || seen.has(normalized)) continue;
     seen.add(normalized);
     output.push(normalized);
-  });
+  }
   return output;
 }

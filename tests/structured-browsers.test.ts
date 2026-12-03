@@ -27,6 +27,7 @@ import { parseRegistryHive } from "../src/features/registry/analyzer";
 import { inspectSqliteDatabase } from "../src/features/sqlite/forensic";
 import { runSqliteQuery, sqliteObjectRisk, sqliteSensitiveHits, sqliteValueRisk } from "../src/features/sqlite/analyzer";
 import { applySqliteWal, inspectSqliteWal } from "../src/features/sqlite/wal";
+import { selectSqliteInputFiles } from "../src/features/sqlite/inputFiles";
 
 function writeBe32(bytes: Uint8Array, offset: number, value: number) {
   new DataView(bytes.buffer).setUint32(offset, value, false);
@@ -140,6 +141,34 @@ function registryFixture(sequence2 = 1) {
   return bytes;
 }
 
+describe("SQLite input file association", () => {
+  const fileAt = (path: string) => {
+    const file = new File([], path.split("/").pop()!);
+    if (path.includes("/")) Object.defineProperty(file, "webkitRelativePath", { value: path });
+    return file;
+  };
+
+  it("selects the main file of a leading sidecar and requires its full filename", () => {
+    const main = fileAt("case.sqlite");
+    const wal = fileAt("case.sqlite-wal");
+    const shm = fileAt("case.sqlite.shm");
+    const other = fileAt("recent.sqlite");
+    expect(selectSqliteInputFiles([wal, other, main, shm])).toEqual({ database: main, wal, shm });
+    expect(selectSqliteInputFiles([main, fileAt("case.wal"), fileAt("case.sqlite.backup-wal"), fileAt("recent.sqlite-wal")])).toEqual({ database: main });
+  });
+
+  it("preserves relative directories and skips duplicate companion or database names", () => {
+    const main = fileAt("profile-a/data.db");
+    const otherFolder = fileAt("profile-b/data.db-wal");
+    const wal = fileAt("profile-a/data.db-wal");
+    expect(selectSqliteInputFiles([main, otherFolder, wal])).toEqual({ database: main, wal });
+    expect(selectSqliteInputFiles([main, otherFolder])).toEqual({ database: main });
+    expect(selectSqliteInputFiles([main, wal, fileAt("profile-a/data.db-wal")])).toEqual({ database: main });
+    expect(selectSqliteInputFiles([main, wal, fileAt("profile-a/data.db")])).toEqual({ database: main });
+    expect(selectSqliteInputFiles([wal])).toBeUndefined();
+  });
+});
+
 describe("SQLite WAL", () => {
   it("applies frames through the last commit", () => {
     const database = sqliteDatabase();
@@ -206,13 +235,20 @@ describe("SQLite triage markers", () => {
     const result = runSqliteQuery({
       exec: (sql) => {
         calls.push(sql);
-        return [{ columns: ["id"], values: Array.from({ length: 2000 }, (_, index) => [index]) }];
+        return [{ columns: ["id"], values: Array.from({ length: 2001 }, (_, index) => [index]) }];
       }
     }, "SELECT id FROM evidence ORDER BY id;");
 
-    expect(calls[0]).toBe("SELECT * FROM (SELECT id FROM evidence ORDER BY id) LIMIT 2000");
+    expect(calls[0]).toBe("SELECT * FROM (SELECT id FROM evidence ORDER BY id) LIMIT 2001");
     expect(result.values).toHaveLength(2000);
     expect(result.truncated).toBe(true);
+  });
+
+  it("does not mark exactly 2,000 returned rows as truncated", () => {
+    const result = runSqliteQuery({ exec: () => [
+      { columns: ["id"], values: Array.from({ length: 2000 }, (_, index) => [index]) },
+    ] }, "SELECT id FROM evidence");
+    expect(result.truncated).toBe(false);
   });
 
   it("does not rewrite modifying CTE statements", () => {

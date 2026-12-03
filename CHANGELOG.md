@@ -2,6 +2,26 @@
 
 Forensics++ follows semantic versioning where practical. This file records user-visible changes and release engineering milestones.
 
+## [1.0.3] — 2026-12-03
+
+- Browse SQLite rows field by field, jump to a column by name, and inspect wide query results without dragging across the table.
+- Read disk partitions and memory candidates field by field on narrow screens. CyberChef uses the shared recipe picker.
+- Updated the bundled CyberChef to the official v11.6.0 release and verified the upstream archive checksum.
+- Quick Decode shows ranked candidates in a full-width, paginated list with direct copy and apply-to-input actions.
+- Expanded the codec catalog, added candidate search and Unicode character inspection, and enabled raw byte import and export.
+- Home can run text decoding, JSON processing and hidden-character inspection directly. Quick Decode distinguishes readable input and uncertain candidates. Text inspection supports category filters, paging through every occurrence and jumping to a match by number.
+- Settings keeps the same viewport-aware height as users switch tabs.
+- Updated the terms and privacy notice to cover local workspace storage, exported copies, and verification of ranked or recovered results.
+
+- Update IP lookup with a pinned IPv6 dataset and add validated lookup downloads, column controls and preserved export values.
+- Page and filter capture records, follow endpoints to packets, and inspect DNS, HTTP, TLS and TCP streams with source links.
+- Inspect Android APK containers, signing, component exposure and permission declarations, with consistent exports and safer draft restoration.
+- Use same-origin time samples for the hosted clock and the computer clock in the offline edition.
+
+## [1.0.2] — 2026-11-10
+
+- Open the complete offline package directly from `index.html`. The bundle includes self-contained workers, WASM resources and bundled lookup data.
+
 ## [1.0.1] — 2026-11-10
 
 - Recover PNG width/height with original IHDR CRC and bounded IDAT scanline validation, including packed samples and Adam7; preserve uncertain candidates and original evidence.
@@ -521,7 +541,9 @@ Forensics++ follows semantic versioning where practical. This file records user-
 
 - Historical compiled-site release.
 
-[Unreleased]: https://github.com/DyNooob/ForensicsPP/compare/v1.0.0-rc.1...HEAD
+[Unreleased]: https://github.com/DyNooob/ForensicsPP/compare/v1.0.3...HEAD
+[1.0.3]: https://github.com/DyNooob/ForensicsPP/compare/v1.0.2...v1.0.3
+[1.0.2]: https://github.com/DyNooob/ForensicsPP/compare/v1.0.1...v1.0.2
 [1.0.0-rc.1]: https://github.com/DyNooob/ForensicsPP/compare/v1.0.0-beta.7...v1.0.0-rc.1
 [1.0.0-beta.5]: https://github.com/DyNooob/ForensicsPP/compare/v1.0.0-beta.4...v1.0.0-beta.5
 [1.0.0-beta.4]: https://github.com/DyNooob/ForensicsPP/compare/v1.0.0-beta.3...v1.0.0-beta.4

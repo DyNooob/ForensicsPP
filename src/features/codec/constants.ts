@@ -19,6 +19,24 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
+type CodecErrorKey =
+  | "codecInvalidUrl" | "codecInvalidHex" | "codecInvalidBinary" | "codecInvalidShift" | "codecInvalidKey"
+  | "codecQuickLimit" | "codecInvalidByteCharset" | "codecInvalidBase64" | "codecInvalidBase32"
+  | "codecInvalidOctal" | "codecInvalidDecimal" | "codecInvalidBase45" | "codecInvalidAscii85"
+  | "codecInvalidZ85" | "codecInvalidZ85Bytes" | "codecInvalidLetterCode" | "codecLettersOnly"
+  | "codecInvalidTranspositionKey" | "codecInvalidCodePoint" | "codecBase58Limit"
+  | "codecInvalidBase91" | "codecInvalidLineArmor" | "codecInvalidEmojiBytes";
+
+export class CodecInputError extends Error {
+  constructor(readonly messageKey: CodecErrorKey) {
+    super(messageKey);
+  }
+}
+
+export function isCodecLetterKey(key: string) {
+  return /^[a-z]{1,128}$/i.test(key.trim());
+}
+
 export const coreValues = ["富强", "民主", "文明", "和谐", "自由", "平等", "公正", "法治", "爱国", "敬业", "诚信", "友善"];
 
 export const chineseTelegraphMap: Record<string, string> = {

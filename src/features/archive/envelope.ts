@@ -22,7 +22,7 @@
 import { appVersion } from "../../config/app";
 import type { CaseEvidenceFile } from "../../models";
 import type { AnalysisArtifact, AnalysisEnvelope, AnalysisFinding, AnalysisLimitation } from "../analysis/result";
-import type { ZipDirectoryEntry } from "./zipDirectory";
+import type { ZipDirectory, ZipDirectoryEntry } from "./zipDirectory";
 import type { ArchiveFormat } from "./archiveParse";
 
 export type ArchiveEnvelopeMeta = {
@@ -36,6 +36,7 @@ export type ArchiveAnalysis = {
   kind: string;
   entries: ZipDirectoryEntry[];
   skipped: number;
+  directoryIssue?: ZipDirectory["issue"];
   /** Container format; defaults to "zip" for backwards compatibility with callers that predate tar/cpio support. */
   format?: ArchiveFormat;
 };
@@ -68,11 +69,14 @@ export function buildArchiveEnvelope(analysis: ArchiveAnalysis, meta: ArchiveEnv
   const ratio = totalCompressed > 0 ? totalUncompressed / totalCompressed : totalUncompressed > 0 ? Number.POSITIVE_INFINITY : 0;
 
   const findings: AnalysisFinding[] = [];
-  if (analysis.skipped > 0) {
+  if (analysis.skipped > 0 || analysis.directoryIssue) {
+    const incomplete = analysis.directoryIssue === "malformed";
     findings.push({
-      level: "info",
-      title: "Directory truncated",
-      detail: `${analysis.skipped} declared central-directory entry/entries could not be listed (too many entries, Zip64, or a malformed archive).`,
+      level: incomplete ? "warn" : "info",
+      title: incomplete ? "Directory incomplete" : "Directory truncated",
+      detail: incomplete
+        ? "The directory is inconsistent or damaged. Only the entries that could be parsed are included."
+        : `The listing limit omitted ${analysis.skipped} entries. Search and export cover the listed entries.`,
       category: "archive-truncated",
       confidence: "high"
     });
@@ -130,6 +134,10 @@ export function buildArchiveEnvelope(analysis: ArchiveAnalysis, meta: ArchiveEnv
   const limitations: AnalysisLimitation[] = [
     { code: "ARCHIVE_DIRECTORY_ONLY", detail: formatLimitations[format] }
   ];
+  if (analysis.skipped || analysis.directoryIssue) limitations.push({
+    code: "ARCHIVE_DIRECTORY_PARTIAL",
+    detail: "File counts, size totals and findings apply to the listed entries."
+  });
 
   const sourceTypes: Record<ArchiveFormat, string> = {
     zip: "application/zip",
@@ -157,7 +165,7 @@ export function buildArchiveEnvelope(analysis: ArchiveAnalysis, meta: ArchiveEnv
     run: { startedAt, completedAt, parameters: { kind: analysis.kind, format } },
     summary: {
       title: formatTitles[format],
-      text: `${analysis.kind} container with ${entries.length.toLocaleString()} central-directory entries (${fileCount} files, ${dirCount} directories).`,
+      text: `${analysis.kind} container with ${entries.length.toLocaleString()} listed entries (${fileCount} files, ${dirCount} directories).`,
       metrics: [
         { label: "Type", value: analysis.kind },
         { label: "Size", value: `${analysis.size.toLocaleString()} B` },
@@ -170,6 +178,7 @@ export function buildArchiveEnvelope(analysis: ArchiveAnalysis, meta: ArchiveEnv
       ]
     },
     findings: findings.map((f) => ({ ...f, code: f.code ?? f.category ?? "archive.finding" })),
+    coverage: { status: analysis.skipped || analysis.directoryIssue ? "partial" : "structural", totalBytes: analysis.size },
     indicators: [],
     artifacts,
     timeline: [],
@@ -185,6 +194,7 @@ export function buildArchiveEnvelope(analysis: ArchiveAnalysis, meta: ArchiveEnv
       totalUncompressed,
       totalCompressed,
       skipped: analysis.skipped,
+      directoryIssue: analysis.directoryIssue,
       compressionRatio: Number.isFinite(ratio) ? Number(ratio.toFixed(2)) : null
     }
   };

@@ -50,7 +50,7 @@ Transforms without an evidence-analysis contract can return their text result di
 
 Firmware and disk workflows use random-access/chunked reading. Existing full-buffer workers remain appropriate only within their declared bounds. Adding a reader abstraction does not make an analyzer streaming if the caller immediately reads the entire source.
 
-The evidence inbox retains `File` references in memory for the session. Logical evidence identity is distinct from a computed content digest. A missing SHA-256 remains missing; metadata-derived IDs must never be presented as content hashes.
+The evidence inbox retains `File` references in memory for the session. Each acquisition has its own ID, including files with identical names, sizes and modification times. Passing the same `File` between tools preserves its acquisition ID. SHA-256 is computed for each file independently.
 
 ## Parsing, carving and extraction
 
@@ -74,9 +74,11 @@ Generated blob URLs, timers, canvases, abort listeners and large arrays have own
 
 ## Results and reporting
 
-[`AnalysisEnvelope<T>`](../src/features/analysis/result.ts) preserves analyzer identity, sources, run parameters/timestamps, summary, findings, indicators, artifacts, timeline, limitations and domain data. The result store assigns run history and serializes safe case snapshots. The reporter prefers structured results and retains a legacy fallback where necessary.
+[`AnalysisEnvelope<T>`](../src/features/analysis/result.ts) preserves analyzer identity, sources, run parameters/timestamps, summary, coverage when available, findings, indicators, artifacts, timeline, limitations and domain data. The result store tracks the current workspace result separately from imported history. The reporter prefers structured results and retains a legacy fallback where necessary.
 
-The `.fppcase` writer emits schema 1.1 and accepts 1.0/1.1 on import. Internal member digests and expansion limits are checked. Raw source evidence is reference-only by default. [Contract details and compatibility →](architecture/ANALYSIS_CONTRACTS.md)
+File-backed tools can bind the exact input objects to the current result. Those references stay in memory. The reporter uses them to fill missing SHA-256 values; a source registered from metadata alone may remain without a digest. Register verification reserves matches by filename, byte count and SHA-256 before considering weaker pairings.
+
+The `.fppcase` writer emits schema 1.1 and accepts 1.0/1.1 on import. Internal member digests and expansion limits are checked. Reports retain up to 250 notes and signal when capacity is reached. The case package and JSON bundles preserve structured coverage, limitations and findings when reimported. Raw source evidence is reference-only by default. [Contract details and compatibility →](architecture/ANALYSIS_CONTRACTS.md)
 
 ## Domain boundaries
 

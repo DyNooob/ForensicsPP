@@ -23,9 +23,11 @@ import CryptoJS from "crypto-js";
 import type { EvidenceReader } from "../../core/evidence/reader";
 import { analyzerForArtifact } from "../../core/analyzerRouting";
 import type { ToolId } from "../../config/app";
+import { entropyFromByteCounts } from "../../utils/binary";
 import { bytesToWordArray, sha256BytesAsync } from "../../utils/hash";
 import { carverFormats, type CarverConfidence, type CarverExtent, type CarverFormatDefinition } from "../file/carver";
 import { scanRecursiveCarvableObjects } from "../file/recursiveCarver";
+import { collectFirmwareZipRecords, createFirmwareZipScan, resolveFirmwareZipBoundaries, type FirmwareZipBoundary } from "./zipBoundaries";
 
 export type FirmwareEntropyBlock = {
   offset: number;
@@ -49,6 +51,7 @@ export type FirmwareObject = {
   depth: number;
   parentId?: string;
   virtualPath: string;
+  entryNumber?: number;
   origin: "signature" | "archive-entry" | "decompressed";
   sha256?: string;
   architecture?: string;
@@ -92,6 +95,7 @@ type Candidate = {
   extension: string;
   mime: string;
   formatIndex: number;
+  zipBoundary?: FirmwareZipBoundary;
 };
 
 const DEFAULT_CHUNK = 8 * 1024 * 1024;
@@ -127,19 +131,9 @@ function matchAt(bytes: Uint8Array, offset: number, magic: number[]) {
 function entropyStats(bytes: Uint8Array): Pick<FirmwareEntropyBlock, "entropy" | "classification"> {
   if (!bytes.length) return { entropy: 0, classification: "sparse" };
   const counts = new Uint32Array(256);
-  let zero = 0;
-  for (let index = 0; index < bytes.length; index += 1) {
-    const value = bytes[index];
-    counts[value] += 1;
-    if (value === 0) zero += 1;
-  }
-  let entropy = 0;
-  for (const count of counts) {
-    if (!count) continue;
-    const probability = count / bytes.length;
-    entropy -= probability * Math.log2(probability);
-  }
-  const classification: FirmwareEntropyBlock["classification"] = entropy <= 1 || zero / bytes.length >= 0.72
+  for (let index = 0; index < bytes.length; index += 1) counts[bytes[index]] += 1;
+  const entropy = entropyFromByteCounts(counts, bytes.length);
+  const classification: FirmwareEntropyBlock["classification"] = entropy <= 1 || counts[0] / bytes.length >= 0.72
     ? "sparse"
     : entropy >= 7.65
       ? "very-high"
@@ -161,7 +155,7 @@ function probeLengthFor(format: CarverFormatDefinition, remaining: number) {
 }
 
 function containerCandidate(label: string) {
-  return /^(?:ZIP|Gzip|Zlib|TAR|CPIO)/.test(label);
+  return label !== "ZIP header" && /^(?:ZIP|Gzip|Zlib|TAR|CPIO)/.test(label);
 }
 
 function view(bytes: Uint8Array) {
@@ -340,8 +334,11 @@ export async function analyzeFirmware(reader: EvidenceReader, name: string, opti
   const maxHashedObjects = Math.max(0, Math.min(512, options.maxHashedObjects ?? 24));
   const maxObjectHashBytes = Math.max(0, Math.min(2 * 1024 * 1024 * 1024, options.maxObjectHashBytes ?? DEFAULT_MAX_OBJECT_HASH_BYTES));
   const overlap = Math.min(128 * 1024, Math.max(...carverFormats.map((format) => (format.magicOffset ?? 0) + format.magic.length), 4096));
+  const zipFormatIndex = carverFormats.findIndex(format => format.label === "ZIP");
+  const zipScan = createFirmwareZipScan(Math.max(64, maxObjects * 2));
   const byFirst = new Map<number, Array<{ formatIndex: number; format: (typeof carverFormats)[number] }>>();
   carverFormats.forEach((format, formatIndex) => {
+    if (formatIndex === zipFormatIndex) return;
     const rows = byFirst.get(format.magic[0]) ?? [];
     rows.push({ formatIndex, format });
     byFirst.set(format.magic[0], rows);
@@ -368,6 +365,7 @@ export async function analyzeFirmware(reader: EvidenceReader, name: string, opti
     sha.update(bytesToWordArray(fresh));
     const scanBytes = previousTail.length ? concatBytes(previousTail, fresh) : fresh;
     const baseOffset = loaded - previousTail.length;
+    collectFirmwareZipRecords(zipScan, scanBytes, baseOffset, reader.size);
     if (!truncated) {
       scanGroups: for (const [firstByte, rows] of byFirst) {
         let position = scanBytes.indexOf(firstByte);
@@ -379,7 +377,7 @@ export async function analyzeFirmware(reader: EvidenceReader, name: string, opti
             if (localObjectOffset < 0 || globalOffset < 0 || globalOffset >= reader.size) continue;
             const key = `${formatIndex}:${globalOffset}`;
             if (seen.has(key)) continue;
-            if (format.label !== "ZIP" && format.validate && !format.validate(scanBytes, localObjectOffset)) continue;
+            if (format.validate && !format.validate(scanBytes, localObjectOffset)) continue;
             seen.add(key);
             candidates.push({ label: format.label, offset: globalOffset, extension: format.extension, mime: format.mime, formatIndex });
             if (candidates.length >= maxObjects) { truncated = true; break scanGroups; }
@@ -405,7 +403,8 @@ export async function analyzeFirmware(reader: EvidenceReader, name: string, opti
     entropyCarry = entropyBytes.slice(entropyCursor);
     entropyCarryOffset = entropyBase + entropyCursor;
     loaded += fresh.length;
-    previousTail = truncated ? new Uint8Array() : scanBytes.slice(Math.max(0, scanBytes.length - overlap));
+    const tailLength = truncated ? 30 : overlap;
+    previousTail = scanBytes.slice(Math.max(0, scanBytes.length - tailLength));
     options.onProgress?.(loaded, reader.size, "scan");
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
   }
@@ -414,8 +413,21 @@ export async function analyzeFirmware(reader: EvidenceReader, name: string, opti
     entropy.push({ offset: entropyCarryOffset, endOffset: entropyCarryOffset + entropyCarry.length, size: entropyCarry.length, ...stats });
   }
 
+  const sourceSha256 = sha.finalize().toString();
   const scanCompletedMs = nowMs();
+  const zipBoundaries = await resolveFirmwareZipBoundaries(reader, zipScan, name, options.signal);
+  for (const boundary of zipBoundaries) {
+    candidates.push({
+      label: boundary.label, offset: boundary.offset, extension: boundary.label === "ZIP" ? "zip" : "bin",
+      mime: boundary.label === "ZIP" ? "application/zip" : "application/octet-stream",
+      formatIndex: zipFormatIndex, zipBoundary: boundary,
+    });
+  }
   candidates.sort((left, right) => left.offset - right.offset || left.formatIndex - right.formatIndex);
+  if (candidates.length > maxObjects) {
+    candidates.length = maxObjects;
+    truncated = true;
+  }
   const resolved: FirmwareObject[] = [];
   let hashed = 0;
   let hashedBytes = 0;
@@ -434,10 +446,19 @@ export async function analyzeFirmware(reader: EvidenceReader, name: string, opti
     const candidate = candidates[index];
     const remaining = reader.size - candidate.offset;
     const format = carverFormats[candidate.formatIndex];
-    const probeLength = probeLengthFor(format, remaining);
-    const probe = await reader.read(candidate.offset, probeLength, { signal: options.signal });
-    const structural = structuralExtent(candidate.label, probe, remaining);
-    const directExtent = structural ?? format.extent?.(probe, 0) ?? null;
+    const { zipBoundary } = candidate;
+    const probe = zipBoundary ? new Uint8Array()
+      : await reader.read(candidate.offset, probeLengthFor(format, remaining), { signal: options.signal });
+    const structural = zipBoundary ? null : structuralExtent(candidate.label, probe, remaining);
+    const zipExtent = zipBoundary && {
+      size: zipBoundary.size,
+      extent: zipBoundary.extent,
+      confidence: zipBoundary.extent === "exact" ? "high" as const : "low" as const,
+      detail: zipBoundary.extent === "exact"
+        ? "Validated ZIP directory and end record."
+        : "ZIP local header without a validated classic ZIP directory.",
+    };
+    const directExtent = zipExtent ?? structural ?? format.extent?.(probe, 0) ?? null;
     const nextOffset = nextDistinctOffset[index];
     let size = directExtent?.size ?? Math.max(0, (nextOffset ?? reader.size) - candidate.offset);
     let extent: CarverExtent = structural ? "structural" : directExtent?.extent ?? (nextOffset ? "heuristic" : "unknown");
@@ -453,8 +474,12 @@ export async function analyzeFirmware(reader: EvidenceReader, name: string, opti
     const architecture = architectureFromHeader(candidate.label, header);
     let sha256: string | undefined;
     if (hashed < maxHashedObjects && size > 0 && size <= MAX_HASH_OBJECT && hashedBytes + size <= maxObjectHashBytes) {
-      const bytes = size <= probe.length ? probe.subarray(0, size) : await reader.read(candidate.offset, size, { signal: options.signal });
-      sha256 = await sha256BytesAsync(bytes);
+      if (candidate.offset === 0 && size === reader.size) {
+        sha256 = sourceSha256;
+      } else {
+        const bytes = size <= probe.length ? probe.subarray(0, size) : await reader.read(candidate.offset, size, { signal: options.signal });
+        sha256 = await sha256BytesAsync(bytes);
+      }
       hashed += 1;
       hashedBytes += size;
     }
@@ -474,8 +499,8 @@ export async function analyzeFirmware(reader: EvidenceReader, name: string, opti
       origin: "signature",
       ...(sha256 ? { sha256 } : {}),
       ...(architecture ? { architecture } : {}),
-      analyzer: analyzerForArtifact({ label: candidate.label, extension: candidate.extension, mime: candidate.mime, bytes: probe.subarray(0, Math.min(probe.length, 2 * 1024 * 1024)) }),
-      metadata: headerMetadata(candidate.label, header)
+      analyzer: zipBoundary?.analyzer ?? analyzerForArtifact({ label: candidate.label, extension: candidate.extension, mime: candidate.mime, bytes: probe.subarray(0, Math.min(probe.length, 2 * 1024 * 1024)) }),
+      metadata: zipBoundary?.count === undefined ? headerMetadata(candidate.label, header) : { Entries: String(zipBoundary.count) }
     };
     resolved.push(base);
     options.onProgress?.(index + 1, candidates.length, "resolve");
@@ -518,16 +543,18 @@ export async function analyzeFirmware(reader: EvidenceReader, name: string, opti
     options.onProgress?.(sourceIndex, recursiveSources.length, "recursive");
     const containerBytes = await reader.read(source.offset, source.size, { signal: options.signal });
     recursiveReadBytes += containerBytes.length;
-    const recursive = scanRecursiveCarvableObjects(containerBytes, { maxDepth: 5, maxObjects: Math.min(512, maxObjects - resolved.length + 1), maxExpandedBytes: 128 * 1024 * 1024, maxObjectBytes: MAX_RECURSIVE_OBJECT });
+    const recursive = scanRecursiveCarvableObjects(containerBytes, { maxDepth: 5, maxObjects: Math.min(512, maxObjects - resolved.length + 2), maxExpandedBytes: 128 * 1024 * 1024, maxObjectBytes: MAX_RECURSIVE_OBJECT });
+    const expandedIds = new Map<string, string>();
     for (const item of recursive) {
       if (item.origin === "signature") continue;
+      if (resolved.length >= maxObjects) { truncated = true; break; }
       const virtualPath = `${source.virtualPath}/${item.virtualPath.replace(/^source(?:::|\/)?/, "")}`.replace(/\/+/g, "/");
       if (interestingPath(virtualPath) && interestingPaths.length < 200) interestingPaths.push(virtualPath);
-      if (resolved.length >= maxObjects) { truncated = true; break; }
       const canHash = item.bytes.length > 0 && item.bytes.length <= MAX_HASH_OBJECT && hashed < maxHashedObjects && hashedBytes + item.bytes.length <= maxObjectHashBytes;
       const sha256 = canHash ? await sha256BytesAsync(item.bytes) : undefined;
       if (sha256) { hashed += 1; hashedBytes += item.bytes.length; }
       const recursiveId = `fw-rec-${resolved.length}-${item.depth}`;
+      expandedIds.set(item.objectKey, recursiveId);
       if (item.bytes.length && retainedBytes + item.bytes.length <= maxRetainedBytes) {
         retained.set(recursiveId, item.bytes.slice());
         retainedBytes += item.bytes.length;
@@ -544,8 +571,9 @@ export async function analyzeFirmware(reader: EvidenceReader, name: string, opti
         extent: item.extent,
         detail: item.detail ?? "Expanded nested object",
         depth: Math.min(16, source.depth + item.depth),
-        parentId: source.id,
+        parentId: (item.parentKey && expandedIds.get(item.parentKey)) || source.id,
         virtualPath,
+        entryNumber: item.entryNumber,
         origin: item.origin,
         ...(sha256 ? { sha256 } : {}),
         analyzer: analyzerForArtifact({ label: item.label, extension: item.extension, mime: item.mime, bytes: item.bytes })
@@ -565,6 +593,7 @@ export async function analyzeFirmware(reader: EvidenceReader, name: string, opti
     if (object.architecture) architectures[object.architecture] = (architectures[object.architecture] ?? 0) + 1;
   }
   const warnings: string[] = [];
+  if (zipScan.limited) warnings.push("Some ZIP directories exceeded the boundary validation budget.");
   if (resolved.some((object) => object.extent === "heuristic" || object.extent === "unknown")) warnings.push("Some object boundaries are heuristic or unresolved; verify them before relying on carved bytes as evidence.");
   if (recursiveSources.length && recursiveReadBytes >= maxRecursiveBytes) warnings.push(`Automatic recursive expansion reached its ${maxRecursiveBytes}-byte container-read budget; remaining objects can still be carved and sent to analyzers individually.`);
   if (truncated) warnings.push(`Object list reached the configured limit (${maxObjects}).`);
@@ -573,7 +602,7 @@ export async function analyzeFirmware(reader: EvidenceReader, name: string, opti
   const analysis: FirmwareAnalysis = {
     name,
     size: reader.size,
-    sha256: sha.finalize().toString(),
+    sha256: sourceSha256,
     scannedBytes: loaded,
     chunkSize,
     objects: resolved,
@@ -596,10 +625,30 @@ export async function analyzeFirmware(reader: EvidenceReader, name: string, opti
 }
 
 export async function materializeFirmwareObject(reader: EvidenceReader, session: FirmwareAnalysisSession, object: FirmwareObject, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const retained = session.retained.get(object.id);
   if (retained) return retained.slice();
   if (object.origin !== "signature" || object.size <= 0 || object.offset < 0 || object.offset + object.size > reader.size) return null;
   return reader.read(object.offset, object.size, { signal });
+}
+
+export async function previewFirmwareObject(reader: EvidenceReader, session: FirmwareAnalysisSession, object: FirmwareObject, maxBytes: number, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  if (object.origin !== "signature") {
+    return session.retained.get(object.id)?.subarray(0, maxBytes) ?? null;
+  }
+  if (object.size <= 0 || object.offset < 0 || object.offset >= reader.size) return null;
+  return reader.read(object.offset, Math.min(maxBytes, object.size, reader.size - object.offset), { signal });
+}
+
+export function firmwareManifestObject(object: FirmwareObject) {
+  const { offset, endOffset, ...metadata } = object;
+  return {
+    ...metadata,
+    ...(object.origin === "signature"
+      ? { offset, endOffset, hexOffset: `0x${offset.toString(16).toUpperCase()}` }
+      : { containerOffset: offset })
+  };
 }
 
 export function buildFirmwareManifest(analysis: FirmwareAnalysis) {
@@ -608,9 +657,7 @@ export function buildFirmwareManifest(analysis: FirmwareAnalysis) {
     generatedAt: new Date().toISOString(),
     source: { name: analysis.name, size: analysis.size, sha256: analysis.sha256 },
     scan: { chunkSize: analysis.chunkSize, recursive: analysis.recursive, truncated: analysis.truncated, timings: analysis.timings },
-    objects: analysis.objects.map(({ id, label, offset, size, endOffset, extension, mime, confidence, extent, detail, depth, parentId, virtualPath, origin, sha256, architecture, analyzer, metadata }) => ({
-      id, label, offset, hexOffset: `0x${offset.toString(16).toUpperCase()}`, size, endOffset, extension, mime, confidence, extent, detail, depth, parentId, virtualPath, origin, sha256, architecture, analyzer, metadata
-    })),
+    objects: analysis.objects.map(firmwareManifestObject),
     entropy: analysis.entropy,
     warnings: analysis.warnings
   };

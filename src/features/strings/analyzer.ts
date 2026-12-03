@@ -52,7 +52,11 @@ function stringsToCsv(items: ExtractedStringRow[]) {
   };
   return [
     ["offset_dec", "offset_hex", "encoding", "length", "detected_type", "value"].join(","),
-    ...items.map((item) => [item.offset, `0x${item.offset.toString(16).toUpperCase()}`, item.encoding, item.length, item.detectedType, item.value].map(escape).join(","))
+    ...items.map((item) => {
+      // Spreadsheet apps can interpret arbitrary extracted strings as formulas.
+      const value = /^\s*[=+@-]/.test(item.value) ? `'${item.value}` : item.value;
+      return [item.offset, `0x${item.offset.toString(16).toUpperCase()}`, item.encoding, item.length, item.detectedType, value].map(escape).join(",");
+    })
   ].join("\n");
 }
 
@@ -60,50 +64,75 @@ function stringRowKey(item: ExtractedStringRow) {
   return `${item.encoding}:${item.offset}:${item.length}`;
 }
 
-function extractPrintableStrings(bytes: Uint8Array, minLength: number): StringsAnalysis {
-  const items: ExtractedStringRow[] = [];
-  const scanLimit = Math.min(bytes.length, 64 * 1024 * 1024);
-  const valueLimit = 16 * 1024;
-  const scanTruncated = scanLimit < bytes.length;
-  let current = "";
-  let start = 0;
-  for (let index = 0; index < scanLimit && items.length < 5000; index += 1) {
-    const byte = bytes[index];
-    if (byte >= 32 && byte <= 126) current += String.fromCharCode(byte);
-    else {
-      if (current.length >= minLength) items.push(makeStringRow(start, "ASCII", current));
-      current = "";
-      start = index + 1;
-    }
-    if (current.length === valueLimit) {
-      items.push(makeStringRow(start, "ASCII", current));
-      current = "";
-      start = index + 1;
-    }
-  }
-  if (current.length >= minLength && items.length < 5000) items.push(makeStringRow(start, "ASCII", current));
+const MAX_STRING_CHARS = 16 * 1024;
+const MAX_LEGACY_SCAN_BYTES = 64 * 1024 * 1024;
+export const MAX_STRING_ROWS = 5000;
 
-  current = "";
-  start = 0;
-  for (let index = 0; index < scanLimit - 1 && items.length < 5000; index += 2) {
-    const code = bytes[index] | (bytes[index + 1] << 8);
-    if (code >= 32 && code <= 126) current += String.fromCharCode(code);
-    else {
-      if (current.length >= minLength) items.push(makeStringRow(start, "UTF-16LE", current));
-      current = "";
-      start = index + 2;
+type StringSpan = Pick<ExtractedStringRow, "offset" | "encoding" | "length">;
+
+const asciiDecoder = new TextDecoder();
+const utf16Decoder = new TextDecoder("utf-16le");
+
+function scanSpans(bytes: Uint8Array, minLength: number, encoding: StringSpan["encoding"], alignment: number, rowLimit: number, countAll: boolean) {
+  const spans: StringSpan[] = [];
+  const stride = encoding === "ASCII" ? 1 : 2;
+  let total = 0;
+  let start = alignment;
+  let length = 0;
+
+  const finish = () => {
+    if (length >= minLength) {
+      total += 1;
+      if (spans.length < rowLimit) spans.push({ offset: start, encoding, length });
     }
-    if (current.length === valueLimit) {
-      items.push(makeStringRow(start, "UTF-16LE", current));
-      current = "";
-      start = index + 2;
+    length = 0;
+  };
+
+  for (let index = alignment; index + stride <= bytes.length && (countAll || spans.length < rowLimit); index += stride) {
+    const byte = bytes[index];
+    if (byte >= 32 && byte <= 126 && (stride === 1 || bytes[index + 1] === 0)) {
+      if (length === 0) start = index;
+      length += 1;
+      if (length === MAX_STRING_CHARS) finish();
+    } else if (length > 0) {
+      finish();
     }
   }
-  if (current.length >= minLength && items.length < 5000) items.push(makeStringRow(start, "UTF-16LE", current));
-  const sorted = items
-    .filter((item, index, array) => array.findIndex((other) => other.encoding === item.encoding && other.value === item.value && other.offset === item.offset) === index)
-    .sort((a, b) => a.offset - b.offset || a.encoding.localeCompare(b.encoding))
-    .slice(0, 5000);
+  if (length) finish();
+  return { spans, total };
+}
+
+function decodeSpan(bytes: Uint8Array, span: StringSpan) {
+  const ascii = span.encoding === "ASCII";
+  const decoder = ascii ? asciiDecoder : utf16Decoder;
+  const end = span.offset + span.length * (ascii ? 1 : 2);
+  return makeStringRow(span.offset, span.encoding, decoder.decode(bytes.subarray(span.offset, end)));
+}
+
+const compareSpans = (left: StringSpan, right: StringSpan) =>
+  left.offset - right.offset || left.encoding.localeCompare(right.encoding);
+
+export function scanBinaryStringRows(bytes: Uint8Array, minLength: number, maxRetainedCharacters: number) {
+  const ascii = scanSpans(bytes, minLength, "ASCII", 0, MAX_STRING_ROWS, true);
+  const even = scanSpans(bytes, minLength, "UTF-16LE", 0, MAX_STRING_ROWS, true);
+  const odd = scanSpans(bytes, minLength, "UTF-16LE", 1, MAX_STRING_ROWS, true);
+  const spans = ascii.spans.concat(even.spans, odd.spans).sort(compareSpans).slice(0, MAX_STRING_ROWS);
+  const items = [];
+  let retainedCharacters = 0;
+  for (const span of spans) {
+    if (retainedCharacters + span.length > maxRetainedCharacters) break;
+    retainedCharacters += span.length;
+    items.push(decodeSpan(bytes, span));
+  }
+  return { items, stringsFound: ascii.total + even.total + odd.total, retainedCharacters };
+}
+
+function extractPrintableStrings(bytes: Uint8Array, minLength: number): StringsAnalysis {
+  const source = bytes.subarray(0, MAX_LEGACY_SCAN_BYTES);
+  const scanTruncated = source.length < bytes.length;
+  const ascii = scanSpans(source, minLength, "ASCII", 0, MAX_STRING_ROWS, false);
+  const utf16 = scanSpans(source, minLength, "UTF-16LE", 0, MAX_STRING_ROWS - ascii.spans.length, false);
+  const sorted = ascii.spans.concat(utf16.spans).sort(compareSpans).map(span => decodeSpan(source, span));
   const asciiItems = sorted.filter((item) => item.encoding === "ASCII");
   const utf16Items = sorted.filter((item) => item.encoding === "UTF-16LE");
   const iocs: StringsAnalysis["iocs"] = [];

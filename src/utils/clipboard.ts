@@ -66,7 +66,8 @@ export async function copyText(value: string, opts?: { feedback?: boolean }) {
     // The legacy path below can still work when clipboard permission is denied.
   }
 
-  if (typeof document === "undefined" || typeof document.execCommand !== "function") return false;
+  if (typeof document === "undefined" || !document.body || typeof document.execCommand !== "function") return false;
+  const previousFocus = document.activeElement;
   const textarea = document.createElement("textarea");
   textarea.value = value;
   textarea.setAttribute("readonly", "");
@@ -74,14 +75,20 @@ export async function copyText(value: string, opts?: { feedback?: boolean }) {
   textarea.style.top = "-1000px";
   textarea.style.left = "-1000px";
   textarea.style.opacity = "0";
-  document.body.appendChild(textarea);
-  textarea.focus();
-  textarea.select();
   try {
+    document.body.appendChild(textarea);
+    textarea.focus({ preventScroll: true });
+    textarea.select();
     const ok = document.execCommand("copy");
     if (ok && wantFeedback) showCopyToast();
     return ok;
+  } catch {
+    return false;
   } finally {
+    const restoreFocus = document.activeElement === textarea;
     textarea.remove();
+    if (restoreFocus && previousFocus instanceof HTMLElement && previousFocus.isConnected) {
+      previousFocus.focus({ preventScroll: true });
+    }
   }
 }

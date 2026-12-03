@@ -29,6 +29,7 @@ describe("clipboard import", () => {
     expect(acceptsClipboardFile(".img,.raw", { name: "disk.IMG", type: "" })).toBe(true);
     expect(acceptsClipboardFile("image/*,.bin", { name: "screenshot.png", type: "image/png" })).toBe(true);
     expect(acceptsClipboardFile(".db,.sqlite", { name: "screenshot.png", type: "image/png" })).toBe(false);
+    expect(acceptsClipboardFile(".db,", { name: "artifact.bin", type: "" })).toBe(false);
     expect(acceptsClipboardFile("", { name: "SYSTEM", type: "" })).toBe(true);
   });
   it("prefers the file list and does not import item representations twice", () => {

@@ -274,11 +274,11 @@ const HEX_LENGTH_RULES: Record<number, HashCandidate[]> = {
   ],
   56: [
     candidate({ id: "sha224", name: "SHA-224", zh: "SHA-224", descZh: "SHA-2 家族 224 位摘要。", descEn: "SHA-2 family 224-bit digest.", confidence: "high", category: "raw", hashcat: "1300", john: "raw-sha224", generateHint: null }),
-    candidate({ id: "sha3-224", name: "SHA3-224", zh: "SHA3-224", descZh: "Keccak/SHA3 224 位摘要。", descEn: "SHA3-224 digest.", confidence: "low", category: "raw", hashcat: "17300", generateHint: null })
+    candidate({ id: "sha3-224", name: "SHA3-224", zh: "SHA3-224", descZh: "标准 SHA3-224 摘要。", descEn: "SHA3-224 digest.", confidence: "low", category: "raw", hashcat: "17300", generateHint: null })
   ],
   64: [
     candidate({ id: "sha256", name: "SHA-256", zh: "SHA-256", descZh: "256 位摘要，最常见的现代原始哈希。可用本工具生成。", descEn: "256-bit SHA-256, common modern raw hash.", confidence: "high", category: "raw", hashcat: "1400", john: "raw-sha256", generateHint: "common" }),
-    candidate({ id: "sha3-256", name: "SHA3-256", zh: "SHA3-256", descZh: "Keccak/SHA3 256 位摘要。", descEn: "SHA3-256 digest.", confidence: "medium", category: "raw", hashcat: "17400", generateHint: null }),
+    candidate({ id: "sha3-256", name: "SHA3-256", zh: "SHA3-256", descZh: "标准 SHA3-256 摘要。", descEn: "SHA3-256 digest.", confidence: "medium", category: "raw", hashcat: "17400", generateHint: null }),
     candidate({ id: "sm3", name: "SM3", zh: "国密 SM3", descZh: "中国国密 256 位摘要。", descEn: "Chinese national standard SM3 256-bit digest.", confidence: "medium", category: "raw", generateHint: null }),
     candidate({ id: "ripemd256", name: "RIPEMD-256", zh: "RIPEMD-256", descZh: "256 位 RIPEMD 摘要。", descEn: "256-bit RIPEMD digest.", confidence: "low", category: "raw", generateHint: null }),
     candidate({ id: "blake2s", name: "BLAKE2s-256", zh: "BLAKE2s-256", descZh: "BLAKE2s 256 位摘要。", descEn: "BLAKE2s 256-bit digest.", confidence: "low", category: "raw", generateHint: null })
@@ -289,7 +289,7 @@ const HEX_LENGTH_RULES: Record<number, HashCandidate[]> = {
   ],
   128: [
     candidate({ id: "sha512", name: "SHA-512", zh: "SHA-512", descZh: "512 位摘要，常见现代原始哈希。可用本工具生成。", descEn: "512-bit SHA-512, common modern raw hash.", confidence: "high", category: "raw", hashcat: "1700", john: "raw-sha512", generateHint: "common" }),
-    candidate({ id: "sha3-512", name: "SHA3-512", zh: "SHA3-512", descZh: "Keccak/SHA3 512 位摘要。", descEn: "SHA3-512 digest.", confidence: "medium", category: "raw", hashcat: "17600", generateHint: "common" }),
+    candidate({ id: "sha3-512", name: "SHA3-512", zh: "SHA3-512", descZh: "标准 SHA3-512 摘要。", descEn: "SHA3-512 digest.", confidence: "medium", category: "raw", hashcat: "17600", generateHint: "common" }),
     candidate({ id: "whirlpool", name: "Whirlpool", zh: "Whirlpool", descZh: "512 位 Whirlpool 摘要。", descEn: "512-bit Whirlpool digest.", confidence: "low", category: "raw", hashcat: "6100", generateHint: null }),
     candidate({ id: "blake2b", name: "BLAKE2b-512", zh: "BLAKE2b-512", descZh: "BLAKE2b 512 位摘要。", descEn: "BLAKE2b 512-bit digest.", confidence: "low", category: "raw", hashcat: "600", generateHint: null })
   ]

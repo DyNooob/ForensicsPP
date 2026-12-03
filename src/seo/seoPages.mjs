@@ -55,13 +55,13 @@ export const seoPages = [
     h1: "IP, Mobile, ID and Bank Card Lookup",
     intro:
       "Forensics++ checks individual values or batches in the browser. Rule validation is local; versioned attribution data is downloaded only when needed and then cached.",
-    what: "IPv4 addresses, mainland Chinese mobile numbers and ID numbers, and bank-card numbers.",
+    what: "IPv4 and IPv6 addresses, mainland Chinese mobile numbers and ID numbers, and bank-card numbers.",
     extracts: [
-      "IPv4 attribution from a pinned ip2region data pack",
+      "IPv4 and IPv6 attribution from pinned ip2region data packs, plus special-purpose address checks",
       "Mobile-prefix region and carrier records from a pinned phone.dat data pack",
       "Chinese ID structure, birth date, sequence code, check digit, and administrative-division checks",
       "Bank BIN, card network, card type, length, and Luhn checks",
-      "CSV export and JSON copy for batch results",
+      "XLSX and CSV export, plus JSON copy for batch results",
     ],
     input: ["One value per line", "Comma-, semicolon-, or tab-separated batches"],
     useCases: [
@@ -91,13 +91,13 @@ export const seoPages = [
     h1: "IP、手机号、身份证号与银行卡号查询",
     intro:
       "Forensics++ 在浏览器中处理单条或批量输入。规则核验在本地执行；固定版本的归属地数据仅在需要时下载并缓存。",
-    what: "IPv4 地址、中国大陆手机号和身份证号，以及银行卡号。",
+    what: "IPv4 与 IPv6 地址、中国大陆手机号和身份证号，以及银行卡号。",
     extracts: [
-      "使用固定版本 ip2region 数据包查询 IPv4 记录",
+      "使用固定版本 ip2region 数据包查询 IPv4 与 IPv6 归属，并检查特殊用途地址",
       "使用固定版本 phone.dat 数据包查询手机号段地区与运营商记录",
       "检查身份证号结构、出生日期、顺序码、校验位和行政区划代码",
       "查询银行卡 BIN、卡组织和卡种，并检查长度与 Luhn 规则",
-      "批量结果导出 CSV 或复制 JSON",
+      "批量结果导出 XLSX 或 CSV，也可复制 JSON",
     ],
     input: ["每行一个值", "使用逗号、分号或制表符分隔的批量输入"],
     useCases: ["整理网络或身份标识列表", "在后续核查前检查号码结构", "导出规范化查询结果"],
@@ -328,7 +328,7 @@ export const seoPages = [
     h1: "PCAP Analyzer and Network Capture Forensics",
     intro:
       "Forensics++ parses network captures (.pcap, .pcapng) directly in the browser. Sessions are rebuilt locally; the capture is not uploaded.",
-    what: "Network captures: TCP sessions, HTTP, DNS, and TLS metadata, with a session timeline.",
+    what: "Full capture frame indexing and frame inspection, TCP sessions, HTTP, DNS, and TLS metadata.",
     extracts: [
       "TCP reassembly into sessions",
       "HTTP requests, responses, and hostnames",
@@ -344,7 +344,7 @@ export const seoPages = [
     ],
     limitations: [
       "TLS inspection is metadata-only — payloads are not decrypted",
-      "Very large captures are processed as a streaming, memory-bounded pass",
+      "Large files are indexed frame by frame. Protocol analysis covers up to 20,000 packets in a capture up to 128 MiB",
       "Some tunnelled or non-standard protocols may not be fully parsed",
     ],
     maturity: "Stable",
@@ -363,7 +363,7 @@ export const seoPages = [
     h1: "PCAP 分析与网络流量取证",
     intro:
       "Forensics++ 直接在浏览器中解析网络捕获文件（.pcap、.pcapng）。会话在本地方建，捕获文件不会被上传。",
-    what: "网络捕获文件：TCP 会话、HTTP、DNS 与 TLS 元数据，以及会话时间线。",
+    what: "全文件帧索引、原始帧检查、TCP 会话、HTTP、DNS 与 TLS 元数据。",
     extracts: [
       "重组为会话的 TCP 流",
       "HTTP 请求、响应与主机名",
@@ -375,7 +375,7 @@ export const seoPages = [
     useCases: ["网络取证与流量分诊", "发现异常或意料之外的会话", "提取主机与指标用于后续跟进"],
     limitations: [
       "TLS 检查仅含元数据——不对载荷解密",
-      "超大捕获以流式、受内存约束的方式处理",
+      "大文件支持逐帧索引。协议分析处理不超过 128 MiB 的抓包，每次解析前 20,000 帧",
       "部分隧道化或非标准协议可能无法完整解析",
     ],
     maturity: "稳定",

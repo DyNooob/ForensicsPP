@@ -19,6 +19,7 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
+import { digestSha3_512 } from "../../utils/hash";
 import CryptoJS from "crypto-js";
 import type { PasswordVerifyRow } from "../../models";
 import { detectHashType } from "../../utils/hash";
@@ -102,7 +103,8 @@ function verifyPasswordFast(candidate: string, target: string): PasswordVerifyRo
     ["SHA1", CryptoJS.SHA1(candidate).toString()],
     ["SHA256", CryptoJS.SHA256(candidate).toString()],
     ["SHA512", CryptoJS.SHA512(candidate).toString()],
-    ["SHA3-512", CryptoJS.SHA3(candidate, { outputLength: 512 }).toString()],
+    ["SHA3-512", digestSha3_512(new TextEncoder().encode(candidate))],
+    ["Keccak-512", CryptoJS.SHA3(candidate, { outputLength: 512 }).toString()],
     ["RIPEMD-160", CryptoJS.RIPEMD160(candidate).toString()],
     ["MySQL native password", mysqlNativePassword(candidate).toLowerCase()]
   ];

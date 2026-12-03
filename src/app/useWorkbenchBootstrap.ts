@@ -20,7 +20,7 @@
  */
 
 import React from "react";
-import { getToolTitle as resolveToolTitle } from "../config/app";
+import { getToolTitle as resolveToolTitle, isToolId } from "../config/app";
 import type { ToolDefinition, ToolId } from "../config/app";
 import { copy } from "../i18n";
 import { clearLegacyEvidenceStorage } from "../utils/storage";
@@ -57,26 +57,24 @@ export function useWorkbenchBootstrap({
   React.useEffect(() => {
     setCopyToastLabel(t.copyDone);
   }, [t]);
-  // Keep a live ref to the active tool so the file-capture delegation below
-  // (installed once with `[]` deps) can stamp each loaded file with the tool it
-  // was loaded into without re-binding global listeners on every navigation.
-  const activeToolRef = React.useRef(activeTool);
   React.useEffect(() => {
-    activeToolRef.current = activeTool;
-  }, [activeTool]);
-  React.useEffect(() => {
+    const record = (target: EventTarget | null, files: FileList, source: "upload" | "drop") => {
+      const owner = target instanceof Element
+        ? target.closest<HTMLElement>(".tool-retained-view:not([hidden])")?.dataset.toolId
+        : undefined;
+      // Home owns its batch import before routing to an analyzer.
+      if (!owner || owner === "home" || !isToolId(owner)) return;
+      rememberEvidenceFiles(target, files);
+      captureEvidence(files, source, owner);
+    };
     const rememberInputFiles = (event: Event) => {
       const target = event.target;
       if (target instanceof HTMLInputElement && target.type === "file" && target.files?.length) {
-        rememberEvidenceFiles(target, target.files);
-        captureEvidence(target.files, "upload", activeToolRef.current);
+        record(target, target.files, "upload");
       }
     };
     const rememberDroppedFiles = (event: DragEvent) => {
-      if (event.dataTransfer?.files.length) {
-        rememberEvidenceFiles(event.target, event.dataTransfer.files);
-        captureEvidence(event.dataTransfer.files, "drop", activeToolRef.current);
-      }
+      if (event.dataTransfer?.files.length) record(event.target, event.dataTransfer.files, "drop");
     };
     document.addEventListener("change", rememberInputFiles, true);
     document.addEventListener("drop", rememberDroppedFiles, true);

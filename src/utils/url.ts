@@ -27,11 +27,28 @@ export function safeDecodeURIComponent(value: string) {
   }
 }
 
-export function parseUrlInput(value: string) {
+export function sortUrlQuery(url: URL) {
+  if (!url.search) return url.href;
+  const fields = url.search.slice(1).split("&").map((raw) => ({
+    raw,
+    name: new URLSearchParams(`?${raw}`).keys().next().value ?? ""
+  }));
+  fields.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+  const sorted = new URL(url.href);
+  sorted.search = fields.map(({ raw }) => raw).join("&");
+  return sorted.href;
+}
+
+export function parseUrlInput(value: string, base?: string) {
   const normalized = value.trim()
-    .replace(/\[:\]/g, ":")
+    .replace(/^([a-z][a-z0-9+.-]*)\[:\](?=\/\/)/i, "$1:")
     .replace(/^hxxps:/i, "https:")
     .replace(/^hxxp:/i, "http:")
-    .replace(/\[\.\]|\(\.\)|\{\.\}/g, ".");
-  return new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(normalized) ? normalized : `https://${normalized}`);
+    .replace(/^((?:[a-z][a-z0-9+.-]*:\/\/)?[^/?#]+)/i, (authority) =>
+      authority.replace(/\[\.\]|\(\.\)|\{\.\}/g, "."));
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(normalized)) return new URL(normalized);
+  if (base) return new URL(normalized, new URL(base.trim()));
+  if (normalized.startsWith("//")) return new URL(`https:${normalized}`);
+  if (/^(?:[/?#]|\.{1,2}\/)/.test(normalized)) throw new TypeError("A base URL is required for this relative reference.");
+  return new URL(`https://${normalized}`);
 }

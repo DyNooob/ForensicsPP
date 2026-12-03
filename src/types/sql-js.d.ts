@@ -31,6 +31,7 @@ declare module "sql.js" {
     bind(values?: SqlValue[] | Record<string, SqlValue>): boolean;
     step(): boolean;
     getAsObject(): Record<string, SqlValue>;
+    getColumnNames(): string[];
     free(): void;
   };
 

@@ -25,6 +25,7 @@ export type HashBundle = {
   sha256: string;
   sha512: string;
   sha3: string;
+  keccak512?: string;
   sm3: string;
 };
 
@@ -35,8 +36,6 @@ export type AppCommand = {
   group: string;
   label: string;
   hint: string;
-  meta?: string;
-  keywords: string;
   run: () => void;
 };
 
@@ -308,6 +307,9 @@ export type PcapInfo = {
   linkType: number | null;
   sha256: string;
   summary: PcapSummary | null;
+  packetLimitReached?: boolean;
+  captureBytesParsed?: number;
+  captureStopReason?: "packet-limit" | "invalid-record";
   packets: PcapPacket[];
   conversations: PcapConversation[];
   tcpStreams: PcapTcpStream[];
@@ -430,7 +432,9 @@ export type CaseEvidenceFile = {
   };
 };
 
-export type CaseTimelineEvent = Pick<TimelineEvent, "iso" | "local" | "raw" | "format" | "line" | "source" | "context" | "epochMs">;
+export type CaseTimelineEvent = Pick<TimelineEvent,
+  "iso" | "local" | "raw" | "format" | "line" | "column" | "source" | "sourceId" | "context" | "contextTruncated" | "epochMs"
+>;
 
 export type CaseNote = {
   id: string;
@@ -446,6 +450,10 @@ export type CaseNote = {
   evidenceFiles?: CaseEvidenceFile[];
   timelineEvents?: CaseTimelineEvent[];
   findings?: import("./features/analysis/result").AnalysisFinding[];
+  analysisRunId?: string;
+  analysisResultId?: string;
+  coverage?: import("./features/analysis/result").AnalysisCoverage;
+  limitations?: import("./features/analysis/result").AnalysisLimitation[];
   indicators?: import("./features/analysis/result").AnalysisIndicator[];
   artifacts?: import("./features/analysis/result").AnalysisArtifact[];
   createdAt: string;
@@ -479,7 +487,10 @@ export type BatchHashRow = {
   sha256?: string;
   sha512?: string;
   sha3?: string;
+  keccak512?: string;
   sm3?: string;
+  relativePath?: string;
+  ambiguousExpectedPath?: boolean;
   matched?: boolean;
   matchedAlgorithms?: string[];
   matchedExpectedHashes?: string[];
@@ -502,6 +513,8 @@ export type PcapSummary = {
   lastTimestamp: string;
   topTalkers: Array<[string, number]>;
   topServices: Array<[string, number]>;
+  serviceStats?: PcapServiceStat[];
+  unattributedTransport?: { packets: number; bytes: number };
   protocols: Array<[string, number]>;
   dnsNames: string[];
   httpHosts: string[];
@@ -509,8 +522,10 @@ export type PcapSummary = {
 
 export type PcapPacket = {
   no: number;
+  frameOffset?: number;
+  linkType?: number | null;
   timestamp: string;
-  deltaMs: number;
+  deltaMs: number | null;
   captured: number;
   original: number;
   protocol: string;
@@ -521,14 +536,16 @@ export type PcapPacket = {
   flow: string;
   info: string;
   payloadPreview: string;
-  hexPreview: string;
+  hexPreview?: string;
   payloadBytes: Uint8Array;
   transportProtocol?: "TCP" | "UDP";
+  applicationProtocols?: ("DNS" | "HTTP" | "TLS")[];
   tcpSequence?: number;
   tcpAcknowledgment?: number;
   tcpFlags?: string;
   tcpPayloadSequence?: number;
   tcpPayloadLength?: number;
+  tcpFinSequence?: number;
   tcpStreamKey?: string;
 };
 
@@ -555,12 +572,20 @@ export type PcapTcpStream = {
   retransmittedBytes: number;
   gapBytesAtoB: number;
   gapBytesBtoA: number;
+  sequenceBoundsChecked?: true;
+  startSequenceAtoB?: number;
+  startSequenceBtoA?: number;
+  finSequenceAtoB?: number;
+  finSequenceBtoA?: number;
+  tailGapBytesAtoB?: number;
+  tailGapBytesBtoA?: number;
   segments: PcapTcpStreamSegment[];
 };
 
 export type PcapConversation = {
   key: string;
   protocol: string;
+  applicationProtocols?: string[];
   endpointA: string;
   endpointB: string;
   packets: number;
@@ -592,6 +617,15 @@ export type PcapPortStat = {
   risk: string[];
 };
 
+export type PcapServiceStat = {
+  protocol: "TCP" | "UDP";
+  port: number;
+  packets: number;
+  bytes: number;
+  endpoints: string[];
+  evidence: ("tcp-opening" | "application")[];
+};
+
 export type PcapTimelineBucket = {
   index: number;
   label: string;
@@ -614,6 +648,7 @@ export type PcapTimelineEvent = {
 
 export type PcapHttpItem = {
   packetNo: number;
+  frameNumbers?: number[];
   timestamp: string;
   source: string;
   destination: string;
@@ -624,6 +659,9 @@ export type PcapHttpItem = {
   userAgent: string;
   contentType: string;
   bodySize: number;
+  /** Captures from older workspaces may lack framing evidence. */
+  bodyState?: "complete" | "partial" | "unverified";
+  expectedBodySize?: number;
   bodyPreview: string;
   bodySha256: string;
   risk: string[];
@@ -643,6 +681,7 @@ export type PcapExtractedFile = {
   host: string;
   path: string;
   contentType: string;
+  framing?: "content-length" | "chunked" | "connection-close";
   filename: string;
   size: number;
   sha256: string;
@@ -653,8 +692,23 @@ export type PcapExtractedFile = {
 };
 
 
+export type X509CertificateFields = {
+  subject: string;
+  issuer: string;
+  serial: string;
+  validFrom: string;
+  validTo: string;
+};
+
+export type PcapTlsCertificate = Partial<X509CertificateFields> & {
+  size: number;
+  sha256: string;
+};
+
 export type PcapTlsHandshake = {
   streamKey: string;
+  packetNo?: number;
+  frameNumbers?: number[];
   direction: "a-to-b" | "b-to-a";
   timestamp: string;
   source: string;
@@ -670,7 +724,8 @@ export type PcapTlsHandshake = {
   ja3Hash?: string;
   ja3s?: string;
   ja3sHash?: string;
-  certificates: Array<{ size: number; sha256: string }>;
+  certificates: PcapTlsCertificate[];
+  certificatesPartial?: boolean;
 };
 
 export type PcapDnsItem = {
@@ -680,6 +735,15 @@ export type PcapDnsItem = {
   destination: string;
   name: string;
   type: string;
+  transport?: "UDP" | "TCP";
+  role?: "query" | "response";
+  transactionId?: number;
+  responseCode?: string;
+  truncated?: boolean;
+  endPacketNo?: number;
+  frameNumbers?: number[];
+  answerCount?: number;
+  answers?: { name: string; type: string; ttl: number; value?: string }[];
 };
 
 export type YaraStringDef = {
@@ -687,6 +751,7 @@ export type YaraStringDef = {
   kind: "text" | "hex" | "regex";
   pattern: string;
   modifiers: string[];
+  regexFlags?: string;
 };
 
 export type YaraRuleDef = {
@@ -697,13 +762,18 @@ export type YaraRuleDef = {
   strings: YaraStringDef[];
   condition: string;
   errors: string[];
+  isPrivate?: boolean;
+  isGlobal?: boolean;
+  sourceRange?: { start: number; end: number };
 };
 
 export type YaraStringHit = {
   id: string;
   pattern: string;
   count: number;
+  countIsLowerBound: boolean;
   offsets: number[];
+  matches: Array<{ offset: number; length: number; context?: string }>;
   preview: string;
   contexts: string[];
 };
@@ -722,6 +792,13 @@ export type YaraScanResult = {
   results: YaraRuleResult[];
   findings: Array<{ level: string; title: string; detail: string }>;
   warnings: string[];
+  coverage: {
+    sourceBytes: number;
+    sampleOffset: number;
+    scannedBytes: number;
+    engineMatchLimit: number;
+    countConditionsMayBeLimited: boolean;
+  };
 };
 
 export type YaraBatchRow = {
@@ -741,8 +818,11 @@ export type TimelineEvent = {
   format: string;
   category?: string;
   line: number;
+  column?: number;
   source: string;
+  sourceId?: string;
   context: string;
+  contextTruncated?: boolean;
   epochMs?: number;
   risk?: string[];
 };
@@ -771,6 +851,10 @@ export type FileEmbeddedSignature = {
   parentOffset?: number;
   depth?: number;
   virtualPath?: string;
+  sourceOffset?: number | null;
+  objectKey?: string;
+  parentKey?: string;
+  entryNumber?: number;
   origin?: "signature" | "archive-entry" | "decompressed";
   bytes: Uint8Array;
 };
@@ -884,29 +968,6 @@ export type JsonAnalysis = {
   error?: string;
 };
 
-export type RegexMatchRow = {
-  order: number;
-  index: number;
-  end: number;
-  line: number;
-  length: number;
-  value: string;
-  detectedType: string;
-  risk: string[];
-  groups: string;
-  namedGroups: string;
-  context: string;
-};
-
-export type RegexAnalysis = {
-  ok: boolean;
-  rows: Array<[string, string]>;
-  matches: RegexMatchRow[];
-  replaced: string;
-  findings: Array<{ level: string; title: string; detail: string }>;
-  error?: string;
-};
-
 export type HttpCookieRow = {
   source: string;
   name: string;
@@ -977,6 +1038,12 @@ export type WindowsArtifactRecord = {
   fields: Record<string, string>;
 };
 
+export type WindowsArtifactFinding = {
+  level: "info" | "warn" | "danger";
+  title: string;
+  detail: string;
+};
+
 export type WindowsArtifactAnalysis = {
   name: string;
   size: number;
@@ -986,6 +1053,8 @@ export type WindowsArtifactAnalysis = {
   strings: ExtractedStringRow[];
   textPreview: string;
   records?: WindowsArtifactRecord[];
+  findings?: WindowsArtifactFinding[];
+  coverage?: { status: "structural" | "partial"; bytesProcessed?: number };
 };
 
 export type EntropyBlock = {
@@ -1021,45 +1090,6 @@ export type EntropyAnalysis = {
   blocks: EntropyBlock[];
   ranges: EntropyRange[];
   distribution: Array<{ byte: number; count: number; ratio: number }>;
-  findings: Array<{ level: string; title: string; detail: string }>;
-};
-
-export type UuidAnalysis = {
-  input: string;
-  valid: boolean;
-  normalized: string;
-  rows: Array<[string, string]>;
-  findings: Array<{ level: string; title: string; detail: string }>;
-  bytes: string;
-  guidBytes: string;
-  version: string;
-  variant: string;
-  timestamp: string;
-  node: string;
-};
-
-export type BaseConvertRow = {
-  input: string;
-  detectedBase: string;
-  decimal: string;
-  hex: string;
-  binary: string;
-  octal: string;
-  bytesBE: string;
-  bytesLE: string;
-  ascii: string;
-  signed8: string;
-  signed16: string;
-  signed32: string;
-  interpretation: string;
-  evidenceType: string;
-  risk: string[];
-  error?: string;
-};
-
-export type BaseConvertAnalysis = {
-  rows: Array<[string, string]>;
-  items: BaseConvertRow[];
   findings: Array<{ level: string; title: string; detail: string }>;
 };
 
@@ -1195,12 +1225,17 @@ export type SqliteContentHit = {
   risk: string[];
 };
 
+export type AndroidExportedState = "true" | "false" | "implicit-true" | "implicit/invalid-on-31+" | "unknown";
+
 export type AndroidComponent = {
   type: string;
   name: string;
   exported: string;
   enabled: string;
   permission: string;
+  hasIntentFilters?: boolean;
+  effectiveExported?: AndroidExportedState;
+  effectivePermissions?: { permission: string | null } | { read: string | null; write: string | null };
   actions: string[];
   categories: string[];
   data: string[];
@@ -1218,14 +1253,9 @@ export type AndroidApkEntry = {
   preview: string;
 };
 
-export type AndroidSigningCertificate = {
+export type AndroidSigningCertificate = X509CertificateFields & {
   size: number;
   sha256: string;
-  subject: string;
-  issuer: string;
-  serial: string;
-  validFrom: string;
-  validTo: string;
 };
 
 export type AndroidSigningAlgorithm = {
@@ -1271,6 +1301,9 @@ export type AndroidJarV1Verification = {
   manifestEntries: number;
   verifiedEntries: number;
   sfManifestDigestVerified: boolean;
+  sfManifestDigestPresent?: boolean;
+  perSectionTotal?: number;
+  perSectionVerified?: number;
   cmsSignatureVerified: boolean;
   signerCertificateSha256: string;
   errors: string[];
@@ -1301,10 +1334,29 @@ export type AndroidSigningInfo = {
   verification?: AndroidSigningVerification;
 };
 
+export type AndroidPermissionDeclaration = {
+  tag: "uses-permission" | "uses-permission-sdk-23" | "uses-permission-sdk-m";
+  minSdk: 1 | 23;
+  maxSdkVersion?: string;
+};
+
+export type AndroidSkippedApk = {
+  name: string;
+  reason: "unreadable-apk" | "missing-manifest" | "invalid-manifest";
+};
+
+export type AndroidManifestSource = {
+  kind: "manifest" | "apk" | "apk-container" | "unknown";
+  manifestEncoding: "xml" | "axml" | "unknown";
+  nestedApkPath?: string;
+  skippedApks?: { count: number; entries: AndroidSkippedApk[] };
+};
+
 export type AndroidManifestInfo = {
   name: string;
   size: number;
   sourceFormat: string;
+  manifestSource?: AndroidManifestSource;
   packageName: string;
   versionCode: string;
   versionName: string;
@@ -1334,6 +1386,7 @@ export type AndroidManifestInfo = {
     severity: string;
     known: boolean;
     risk: string[];
+    declarations?: AndroidPermissionDeclaration[];
   }>;
   features: string[];
   libraries: string[];

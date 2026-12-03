@@ -21,23 +21,27 @@
 
 import { appVersion } from "../../config/app";
 import type { AnalysisEnvelope, AnalysisFinding } from "../analysis/result";
-import type { LookupKind, LookupResult } from "./rules";
+import { lookupResultStatus, type LookupKind, type LookupResult } from "./rules";
 
 export function buildLookupEnvelope(
   results: LookupResult[],
   options: { lang: "zh" | "en"; kind: LookupKind; startedAt: string; completedAt?: string }
 ): AnalysisEnvelope<LookupResult[]> {
   const zh = options.lang === "zh";
-  const valid = results.filter((result) => result.valid).length;
-  const matched = results.filter((result) => result.matched).length;
-  const invalid = results.length - valid;
-  const unmatched = results.filter((result) => result.valid && !result.matched).length;
+  const counts = { matched: 0, unmatched: 0, invalid: 0, unconfirmed: 0, unavailable: 0 };
+  let valid = 0;
+  for (const result of results) {
+    counts[lookupResultStatus(result)]++;
+    if (result.valid) valid++;
+  }
+  const { matched, unmatched, invalid, unconfirmed, unavailable } = counts;
 
   return {
     schemaVersion: "1",
     id: `lookup-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     analyzer: { id: "lookup", version: appVersion },
     source: [],
+    coverage: { status: unavailable ? "partial" : "complete" },
     run: {
       startedAt: options.startedAt,
       completedAt: options.completedAt ?? new Date().toISOString(),
@@ -46,17 +50,31 @@ export function buildLookupEnvelope(
     summary: {
       title: zh ? "归属地与规则核验" : "Attribution and rule checks",
       text: zh
-        ? `完成 ${results.length} 条查询：${matched} 条数据命中，${unmatched} 条规则通过但库未命中，${invalid} 条规则未通过。`
-        : `Completed ${results.length} lookup(s): ${matched} data match(es), ${unmatched} rule-valid value(s) without a data match, and ${invalid} invalid value(s).`,
+        ? `共 ${results.length} 条：${matched} 条数据命中，${unmatched} 条规则通过但库未命中，${invalid} 条规则未通过，${unconfirmed} 条待核验，${unavailable} 条查询未完成。`
+        : `${results.length} values: ${matched} matched, ${unmatched} passed rules without a data match, ${invalid} failed rules, ${unconfirmed} remain unconfirmed, and ${unavailable} could not be looked up.`,
       metrics: [
         { label: zh ? "总数" : "Total", value: String(results.length) },
         { label: zh ? "规则通过" : "Rule-valid", value: String(valid) },
         { label: zh ? "数据命中" : "Data matches", value: String(matched) },
-        { label: zh ? "规则未通过" : "Invalid", value: String(invalid) }
+        { label: zh ? "规则未通过" : "Invalid", value: String(invalid) },
+        { label: zh ? "待核验" : "Unconfirmed", value: String(unconfirmed) },
+        { label: zh ? "查询未完成" : "Lookup incomplete", value: String(unavailable) },
       ]
     },
     findings: results.flatMap<AnalysisFinding>((result, index) => {
-      if (!result.valid) {
+      const status = lookupResultStatus(result);
+      if (status === "unavailable") {
+        return [{
+          id: `lookup-unavailable-${index}`,
+          code: `lookup.${result.kind}.unavailable`,
+          level: "warn",
+          title: zh ? "查询未完成" : "Lookup incomplete",
+          detail: `${result.normalized || result.input}: ${result.summary}`,
+          category: "lookup-coverage",
+          review: true,
+        }];
+      }
+      if (status === "invalid") {
         return [{
           id: `lookup-invalid-${index}`,
           code: `lookup.${result.kind}.invalid`,
@@ -67,7 +85,18 @@ export function buildLookupEnvelope(
           confidence: "high" as const
         }];
       }
-      if (!result.matched) {
+      if (status === "unconfirmed") {
+        return [{
+          id: `lookup-unconfirmed-${index}`,
+          code: `lookup.${result.kind}.unconfirmed`,
+          level: "warn",
+          title: zh ? "待核验" : "Unconfirmed",
+          detail: [result.normalized || result.input, result.summary, ...result.notes].filter(Boolean).join(" · "),
+          category: "lookup-validation",
+          review: true,
+        }];
+      }
+      if (status === "unmatched") {
         return [{
           id: `lookup-unmatched-${index}`,
           code: `lookup.${result.kind}.unmatched`,
@@ -82,7 +111,7 @@ export function buildLookupEnvelope(
       return [];
     }),
     indicators: results
-      .filter((result) => result.kind === "ip" || result.kind === "phone")
+      .filter((result) => result.valid && (result.kind === "ip" || result.kind === "phone"))
       .map((result) => ({
         type: result.kind === "ip" ? "ip" : "phone",
         value: result.input,

@@ -287,7 +287,7 @@ export function YaraTool({ t, services, active = true }: { t: (typeof copy)["zh"
                     <td>{item.rule.name}</td>
                     <td>{item.matched ? (t.yes) : (t.no)}</td>
                     <td>{item.rule.tags.join(", ") || "--"}</td>
-                    <td>{item.hits.filter((hit) => hit.count).length}/{item.hits.length}</td>
+                    <td>{item.score}</td>
                     <td className="yara-simple-condition">{item.condition}</td>
                     <td>{item.errors.join("; ") || "--"}</td>
                   </tr>

@@ -77,13 +77,33 @@ describe("buildDiskImageEnvelope", () => {
       })]
     });
     const envelope = buildDiskImageEnvelope(analysis);
-    expect(envelope.findings.some((finding) => finding.title === "Deleted entries found")).toBe(true);
+    expect(envelope.findings.find((finding) => finding.title === "Deleted entries found")?.detail)
+      .toBe("The root listings contain 1 record marked as deleted.");
     expect(envelope.artifacts.filter((artifact) => artifact.kind === "deleted-entry")).toHaveLength(1);
   });
 
   it("maps warnings to findings", () => {
     const envelope = buildDiskImageEnvelope(makeAnalysis({ warnings: ["Sector size unusual"] }));
     expect(envelope.findings.some((finding) => finding.title === "Disk analysis warning")).toBe(true);
+    const damaged = buildDiskImageEnvelope(makeAnalysis({ warnings: ["Backup GPT header CRC32 mismatch."] }));
+    expect(damaged.findings.find((finding) => finding.title === "Disk analysis warning")?.level).toBe("danger");
+  });
+
+  it("carries FAT root coverage into the exported analysis and limitations", () => {
+    const envelope = buildDiskImageEnvelope(makeAnalysis({
+      partitions: [
+        makePartition({ index: 1, filesystem: "FAT32", fatRoot: { status: "partial", clustersRead: 2 } }),
+        makePartition({ index: 2, filesystem: "FAT16", fatRoot: { status: "complete", clustersRead: 0 } }),
+      ],
+    }));
+    expect(envelope.data?.fatRoots).toEqual([
+      { partition: 1, entryCount: 0, status: "partial", clustersRead: 2 },
+      { partition: 2, entryCount: 0, status: "complete", clustersRead: 0 },
+    ]);
+    expect(envelope.limitations).toContainEqual({
+      code: "DISK_FAT_ROOT_PARTIAL",
+      detail: "FAT root directory listings are partial for partitions 1.",
+    });
   });
 });
 

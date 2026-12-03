@@ -1,6 +1,6 @@
 # Documentation / 文档中心
 
-Documentation for Forensics++ **1.0.0**. Start with a task, then follow the corresponding guide. Current operational guidance is separated from historical release and audit records.
+Documentation for Forensics++ **v1.0.3**. Start with a task, then follow the corresponding guide.
 
 ## Use the application / 使用
 
@@ -18,6 +18,7 @@ Documentation for Forensics++ **1.0.0**. Start with a task, then follow the corr
 | Document | Purpose |
 | --- | --- |
 | [Architecture / 架构](ARCHITECTURE.md) | Module ownership, execution boundaries and data flow |
+| [项目开发书（中文）](PROJECT-DEVELOPMENT-PLAN.zh-CN.md) | v1.0.3 实际使用问题、改进方案、验收样本和本地开发顺序 |
 | [Analysis contracts / 分析契约](architecture/ANALYSIS_CONTRACTS.md) | Sources, runs, artifacts, findings and `.fppcase` |
 | [Runtime lifecycle / 运行时](architecture/RUNTIME.md) | Lazy tools, worker cancellation, handoff and resource cleanup |
 | [Workbench design / 工作台组织](WORKBENCH_CONSOLIDATION.md) | Shared evidence state and historical aliases |

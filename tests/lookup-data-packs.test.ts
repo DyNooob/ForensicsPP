@@ -20,7 +20,22 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DataPackError, fetchLookupDataPack, inspectLookupDataPacks, lookupDataPackMessage, lookupDataPackUrl, LOOKUP_DATA_CACHE, LOOKUP_DATA_PACKS } from "../src/features/lookup/dataPacks";
+import { gzipSync } from "node:zlib";
+import { DataPackError, fetchLookupDataPack, inspectLookupDataPacks, lookupDataPackMessage, lookupDataPackUrl, LOOKUP_DATA_CACHE, LOOKUP_DATA_PACKS, readLookupPack } from "../src/features/lookup/dataPacks";
+
+const fixtures = vi.hoisted(() => ({
+  id: JSON.stringify({ areas: { "110105": [{ name: "朝阳区" }] } }),
+  phone: "Pinned phone fixture",
+}));
+vi.mock("../src/features/lookup/dataSources.json", async (importOriginal) => {
+  const { createHash } = await import("node:crypto");
+  const { default: sources } = await importOriginal<typeof import("../src/features/lookup/dataSources.json")>();
+  const overrides = Object.fromEntries(Object.entries(fixtures).map(([id, content]) => [id, {
+    ...sources[id as keyof typeof sources], bytes: Buffer.byteLength(content),
+    sha256: createHash("sha256").update(content).digest("hex"),
+  }]));
+  return { default: { ...sources, ...overrides } };
+});
 
 const originalCaches = Object.getOwnPropertyDescriptor(globalThis, "caches");
 
@@ -44,7 +59,7 @@ function mockCache(failPut = false) {
 }
 
 describe("proactive lookup localization", () => {
-  const areaPack = JSON.stringify({ areas: { "110105": [{ name: "朝阳区" }] } });
+  const areaPack = fixtures.id;
 
   it("persists a complete download that a later offline lookup reuses", async () => {
     const cache = mockCache();
@@ -56,7 +71,7 @@ describe("proactive lookup localization", () => {
     expect(progress).toHaveBeenLastCalledWith({ received: new TextEncoder().encode(areaPack).length, total: new TextEncoder().encode(areaPack).length });
     expect((await inspectLookupDataPacks()).find((pack) => pack.id === "id")?.cached).toBe(true);
     fetch.mockImplementation(async () => { throw new Error("offline"); });
-    expect(await (await fetchLookupDataPack("id")).json()).toEqual(JSON.parse(areaPack));
+    expect(new TextDecoder().decode(await fetchLookupDataPack("id"))).toBe(areaPack);
     expect(fetch).toHaveBeenCalledOnce();
   });
 
@@ -73,7 +88,7 @@ describe("proactive lookup localization", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(areaPack)));
     await expect(fetchLookupDataPack("id", { requireCache: true })).rejects.toMatchObject({ code: "storage" });
     expect((await inspectLookupDataPacks()).every((pack) => !pack.cached)).toBe(true);
-    expect(await (await fetchLookupDataPack("id")).json()).toEqual(JSON.parse(areaPack));
+    expect(new TextDecoder().decode(await fetchLookupDataPack("id"))).toBe(areaPack);
   });
 
   it.each(["<html>CDN error</html>", '{"areas": []}', '{"areas":{}}'])("rejects invalid content without poisoning the cache: %s", async (body) => {
@@ -91,6 +106,51 @@ describe("proactive lookup localization", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("error", { status: 503 })));
     await expect(fetchLookupDataPack("id", { requireCache: true })).rejects.toMatchObject({ code: "network" });
     expect(cache.put).not.toHaveBeenCalled();
+  });
+
+  it("rejects valid-looking JSON with the correct size and a different digest", async () => {
+    const cache = mockCache();
+    const modified = areaPack.replace("朝阳区", "海淀区");
+    expect(Buffer.byteLength(modified)).toBe(LOOKUP_DATA_PACKS.id.bytes);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(modified)));
+    await expect(fetchLookupDataPack("id")).rejects.toMatchObject({ code: "invalid" });
+    expect(cache.put).not.toHaveBeenCalled();
+  });
+
+  it("does not advertise damaged cache entries and replaces them only after a verified download", async () => {
+    const cache = mockCache();
+    const idUrl = LOOKUP_DATA_PACKS.id.url;
+    cache.entries.set(idUrl, new Response(areaPack.replace("朝阳区", "海淀区")));
+    cache.entries.set(LOOKUP_DATA_PACKS.phone.url, new Response(fixtures.phone));
+    const fetch = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue(new Response(areaPack));
+    vi.stubGlobal("fetch", fetch);
+    expect((await inspectLookupDataPacks()).filter(pack => pack.cached).map(({ id }) => id)).toEqual(["phone"]);
+    await expect(fetchLookupDataPack("id")).rejects.toMatchObject({ code: "invalid" });
+    expect(cache.put).not.toHaveBeenCalled();
+    expect(new TextDecoder().decode(await fetchLookupDataPack("id"))).toBe(areaPack);
+    expect(fetch).toHaveBeenLastCalledWith(expect.any(Request), expect.objectContaining({ cache: "no-store" }));
+    expect(await cache.entries.get(idUrl)?.clone().text()).toBe(areaPack);
+    expect((await inspectLookupDataPacks()).filter(pack => pack.cached).map(({ id }) => id)).toEqual(["phone", "id"]);
+  });
+
+  it("checks the decompressed bytes before accepting a bundled or CDN pack", async () => {
+    const compressed = new Uint8Array(gzipSync(areaPack));
+    expect(new TextDecoder().decode(await readLookupPack("id", new Response(compressed), { compressed: true }))).toBe(areaPack);
+    await expect(readLookupPack("id", new Response(compressed.slice(0, -4)), { compressed: true })).rejects.toMatchObject({ code: "invalid" });
+    const tooBig = new Uint8Array(gzipSync(areaPack + " "));
+    await expect(readLookupPack("id", new Response(tooBig), { compressed: true })).rejects.toMatchObject({ code: "invalid" });
+  });
+
+  it("keeps a verified cache entry usable after a cancelled lookup", async () => {
+    const cache = mockCache();
+    cache.entries.set(LOOKUP_DATA_PACKS.id.url, new Response(areaPack));
+    const controller = new AbortController();
+    controller.abort();
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    await expect(fetchLookupDataPack("id", { signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+    expect(new TextDecoder().decode(await fetchLookupDataPack("id"))).toBe(areaPack);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("cancels a pending download without saving a partial response", async () => {
@@ -135,12 +195,13 @@ describe("lookup data-pack manifest", () => {
     expect(lookupDataPackUrl(pack, "")).toBe(pack.upstream);
   });
 
-  it("pins every remote pack to an immutable revision", () => {
-    for (const pack of Object.values(LOOKUP_DATA_PACKS)) {
-      expect(pack.upstream).toMatch(/githubusercontent|jsdelivr/);
-      expect(pack.upstream).toMatch(/@[a-f0-9]{7,40}\//);
-      expect(pack.path).toMatch(/^lookup\/[a-z]+-[a-f0-9]{12}\./);
+  it("pins every remote pack to an immutable revision", async () => {
+    const { default: manifest } = await vi.importActual<typeof import("../src/features/lookup/dataSources.json")>("../src/features/lookup/dataSources.json");
+    for (const pack of Object.values(manifest)) {
+      expect(pack.upstream).toMatch(/^https:\/\/(?:raw\.githubusercontent\.com\/[^/]+\/[^/]+\/|cdn\.jsdelivr\.net\/gh\/[^/]+\/[^/@]+@)[a-f0-9]{40}\//);
+      expect(pack.path).toMatch(/^lookup\/[a-z0-9]+-[a-f0-9]{12}\./);
       expect(pack.sha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(pack.path).toContain(pack.sha256.slice(0, 12));
       expect(pack.version).toBeTruthy();
       expect(pack.source).toBeTruthy();
     }
@@ -157,12 +218,12 @@ describe("lookup data-pack manifest", () => {
     Object.defineProperty(globalThis, "caches", { configurable: true, value: { has } });
     const statuses = await inspectLookupDataPacks();
     expect(has).toHaveBeenCalledWith(LOOKUP_DATA_CACHE);
-    expect(statuses).toHaveLength(3);
+    expect(statuses.map((pack) => pack.id)).toEqual(["ip", "ip6", "phone", "id"]);
     expect(statuses.every((status) => status.cacheSupported && !status.cached)).toBe(true);
   });
 
   it("checks cached responses against the current manifest URLs", async () => {
-    const match = vi.fn(async (url: string) => url === LOOKUP_DATA_PACKS.phone.url ? new Response("cached") : undefined);
+    const match = vi.fn(async (url: string) => url === LOOKUP_DATA_PACKS.phone.url ? new Response(fixtures.phone) : undefined);
     const open = vi.fn(async () => ({ match }));
     Object.defineProperty(globalThis, "caches", { configurable: true, value: { has: async () => true, open } });
     const statuses = await inspectLookupDataPacks();
