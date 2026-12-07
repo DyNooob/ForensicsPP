@@ -23,6 +23,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { unzipSync } from "fflate";
 import { describe, expect, it, vi } from "vitest";
 import { packageCdn } from "../scripts/cdn-package.mjs";
@@ -95,5 +96,28 @@ describe("CDN archive integrity", () => {
     await expect(verifyCdnManifest(manifest, async () => response("text/javascript", origin))).rejects.toThrow("missing resource CORS");
     await expect(verifyCdnManifest(manifest, async () => response("text/javascript", "*", bytes.subarray(1)))).rejects.toThrow("expected 25 bytes, received 24");
     await expect(verifyCdnManifest(manifest, async () => response("text/javascript", "*", Buffer.alloc(bytes.length, 1)))).rejects.toThrow("does not match this build");
+  });
+
+  it("accepts the gzip platform byte difference only for lookup packs", async () => {
+    const linux = gzipSync("Pinned lookup data");
+    linux[9] = 3;
+    const mac = Buffer.from(linux);
+    mac[9] = 19;
+    const manifest = (path: string, expected: Buffer) => ({
+      base: origin, files: [{ path, url: `${origin}/${path}`, bytes: expected.length, sha256: digest(expected) }],
+    });
+    const response = (bytes: Buffer) => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes.subarray(0, 9));
+        controller.enqueue(bytes.subarray(9));
+        controller.close();
+      },
+    }), { headers: { "Access-Control-Allow-Origin": "*" } });
+    const lookup = "static/lookup/id-123456789abc.json.pack";
+    expect(await verifyCdnManifest(manifest(lookup, linux), async () => response(mac))).toBe(1);
+    expect(await verifyCdnManifest(manifest(lookup, mac), async () => response(linux))).toBe(1);
+    await expect(verifyCdnManifest(manifest("static/releases/current/assets/data.pack", linux), async () => response(mac))).rejects.toThrow("does not match this build");
+    mac[10] ^= 1;
+    await expect(verifyCdnManifest(manifest(lookup, linux), async () => response(mac))).rejects.toThrow("does not match this build");
   });
 });

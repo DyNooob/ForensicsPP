@@ -90,7 +90,12 @@ jobs:
 
       - name: Verify uploaded full resource CDN
         if: env.ASSET_CDN_URL != ''
-        run: node scripts/package-resource-cdn.mjs && npm run verify:resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/package-resource-cdn.mjs
+          git show "${GITHUB_WORKFLOW_SHA}:scripts/verify-vendor-cdn.mjs" > scripts/verify-deployment-cdn.mjs
+          node scripts/verify-deployment-cdn.mjs --resource
 
       - name: Preserve resources referenced by cached pages
         env:

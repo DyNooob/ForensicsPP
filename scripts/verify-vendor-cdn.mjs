@@ -26,6 +26,8 @@ import { pathToFileURL } from "node:url";
 import { parseCdnBase, safeCdnPath } from "./cdn-package.mjs";
 
 const siteOrigin = "https://www.forensicspp.com";
+const sharedLookupPack = /(?:^|\/)lookup\/[\w.-]+\.pack$/;
+const gzipPlatformByte = 9;
 const mimeRules = {
   js: /^(?:application\/(?:x-)?(?:javascript|ecmascript)|text\/(?:x-)?(?:ecmascript|javascript(?:1\.[0-5])?)|text\/(?:jscript|livescript))$/,
   css: /^text\/css$/,
@@ -56,6 +58,7 @@ async function verifyResource(file, fetchResource) {
   const response = await fetchResource(file.url, { redirect: "error", signal: AbortSignal.timeout(15000), headers: { Origin: siteOrigin } })
     .catch(error => { throw new Error(`${file.url}: ${error.cause?.code || error.message}`, { cause: error }); });
   const hash = createHash("sha256");
+  const platformHash = sharedLookupPack.test(file.path) ? createHash("sha256") : null;
   let size = 0;
   try {
     if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
@@ -67,13 +70,28 @@ async function verifyResource(file, fetchResource) {
     if (expectedMime && !expectedMime.test(mime)) throw new Error(`invalid MIME type ${mime}`);
     if (response.body) {
       for await (const chunk of response.body) {
+        const platformOffset = gzipPlatformByte - size;
         size += chunk.length;
         if (size > file.bytes) throw new Error(`expected ${file.bytes} bytes, received more`);
         hash.update(chunk);
+        // zlib writes 3 (Unix) on Linux and 19 (macOS) in the same gzip header.
+        // The alternate digest still checks every other byte of the pinned pack.
+        if (platformHash) {
+          const platform = chunk[platformOffset];
+          if (platform === 3 || platform === 19) {
+            platformHash.update(chunk.subarray(0, platformOffset));
+            platformHash.update(Uint8Array.of(platform === 3 ? 19 : 3));
+            platformHash.update(chunk.subarray(platformOffset + 1));
+          } else {
+            platformHash.update(chunk);
+          }
+        }
       }
     }
     if (size !== file.bytes) throw new Error(`expected ${file.bytes} bytes, received ${size}`);
-    if (hash.digest("hex") !== file.sha256) throw new Error("file does not match this build");
+    if (hash.digest("hex") !== file.sha256 && platformHash?.digest("hex") !== file.sha256) {
+      throw new Error("file does not match this build");
+    }
   } catch (error) {
     await response.body?.cancel().catch(() => undefined);
     throw new Error(`${file.url}: ${error.message}`, { cause: error });
