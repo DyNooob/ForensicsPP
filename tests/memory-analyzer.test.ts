@@ -22,6 +22,7 @@
 import { describe, expect, it } from "vitest";
 import { MemoryEvidenceReader, type EvidenceReadOptions } from "../src/core/evidence/reader";
 import { analyzeMemoryTriage, memoryWarningLevel } from "../src/features/memory/analyzer";
+import { locateMemoryAddress, parseMemoryAddress } from "../src/features/memory/minidump";
 
 function minidump(directoryRva: number, moduleRva: number, nameRva: number) {
   const bytes = new Uint8Array(nameRva + 128);
@@ -53,6 +54,46 @@ class CountingReader extends MemoryEvidenceReader {
 }
 
 describe("memory triage", () => {
+  it("maps 64-bit addresses through overlapping MemoryList and sequential Memory64 ranges without inventing backing bytes", async () => {
+    const bytes = new Uint8Array(700);
+    const view = new DataView(bytes.buffer);
+    bytes.set(new TextEncoder().encode("MDMP"));
+    view.setUint32(8, 2, true);
+    view.setUint32(12, 32, true);
+    [5, 36, 80, 9, 64, 128].forEach((value, index) => view.setUint32(32 + index * 4, value, true));
+    const address = 0x20000000000001n;
+    view.setUint32(80, 2, true);
+    for (const [index, [start, length, rva]] of [[address, 16, 256], [address + 8n, 8, 300]].entries()) {
+      const offset = 84 + index * 16;
+      view.setBigUint64(offset, BigInt(start), true);
+      view.setUint32(offset + 8, Number(length), true);
+      view.setUint32(offset + 12, Number(rva), true);
+    }
+    view.setBigUint64(128, 3n, true);
+    view.setBigUint64(136, 688n, true);
+    for (const [index, [start, size]] of [[0xffff_ffff_ffff_fffen, 4n], [address + 100n, 16n], [address + 512n, 1n << 56n]].entries()) {
+      const offset = 144 + index * 16;
+      view.setBigUint64(offset, start, true);
+      view.setBigUint64(offset + 8, size, true);
+    }
+    const analysis = await analyzeMemoryTriage(new MemoryEvidenceReader(bytes), "ranges.dmp");
+    expect(analysis.ranges).toMatchObject([
+      { stream: "MemoryList", startAddress: "0x20000000000001", fileOffset: 256, availableBytes: 16 },
+      { stream: "MemoryList", fileOffset: 300, availableBytes: 8 },
+      { stream: "Memory64List", descriptorOffset: 160, fileOffset: 692, availableBytes: 8, byteLength: "16" },
+      { stream: "Memory64List", fileOffset: null, availableBytes: 0, byteLength: "72057594037927936" },
+    ]);
+    expect(analysis.ranges.map(range => locateMemoryAddress(range, address + 10n))).toEqual([{ fileOffset: 266 }, { fileOffset: 302 }, null, null]);
+    expect(locateMemoryAddress(analysis.ranges[2], address + 107n)).toEqual({ fileOffset: 699 });
+    expect(locateMemoryAddress(analysis.ranges[2], address + 108n)).toEqual({ fileOffset: null });
+    expect(analysis.warnings).toContain("Minidump memory range directory contains 1 invalid virtual span(s).");
+    expect(analysis.warnings).toContain("Minidump backing data is missing or incomplete for 2 memory range(s).");
+    expect(parseMemoryAddress("9007199254740993")).toBe(address);
+    expect(parseMemoryAddress("FFFF8000`00000134")).toBe(0xffff800000000134n);
+    expect(parseMemoryAddress("FFFF800000000134")).toBe(0xffff800000000134n);
+    expect(parseMemoryAddress("0x10000000000000000")).toBeNull();
+    expect(parseMemoryAddress("123junk")).toBeNull();
+  });
   it("reports an incomplete Minidump header without discarding the format and size", async () => {
     const bytes = new TextEncoder().encode("MDMP");
     const result = await analyzeMemoryTriage(new MemoryEvidenceReader(bytes), "short.dmp");

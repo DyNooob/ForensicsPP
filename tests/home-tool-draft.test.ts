@@ -20,7 +20,7 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { readHomeToolDraft, saveHomeToolDraft, consumeHomeToolDraft, clearHomeToolDrafts } from "../src/app/useHomeToolDraft";
+import { readHomeToolDraft, saveHomeToolDraft, consumeHomeToolDraft, clearHomeToolDrafts, discardPendingHomeToolDraft } from "../src/app/useHomeToolDraft";
 
 afterEach(clearHomeToolDrafts);
 
@@ -58,6 +58,14 @@ describe("transient handoff safety", () => {
     expect(latest.input).toBe("new token");
     consumeHomeToolDraft("jwt", latest.serialized);
     expect(readHomeToolDraft("jwt")).toBeNull();
+  });
+
+  it("discards only the pending input for the workspace that was left", () => {
+    saveHomeToolDraft("json", '{"pending":true}');
+    saveHomeToolDraft("codec", "SGVsbG8=");
+    discardPendingHomeToolDraft("json");
+    expect(readHomeToolDraft("json")).toBeNull();
+    expect(readHomeToolDraft("codec")?.input).toBe("SGVsbG8=");
   });
 
   it("removes superseded drafts and clears legacy drafts without clearing other session data", () => {

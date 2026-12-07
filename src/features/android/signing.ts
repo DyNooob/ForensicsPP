@@ -148,6 +148,13 @@ function parseAdditionalAttributes(bytes: Uint8Array, sequence: Slice) {
   });
 }
 
+export function checkApkSignedDataEnd(bytes: Uint8Array, cursor: number, end: number, scheme: AndroidSigningSigner["scheme"]) {
+  if (cursor === end) return;
+  // Android apksig includes an empty length-prefixed field after the V2 attributes.
+  if (scheme === "v2" && end - cursor === 4 && readU32(bytes, cursor) === 0) return;
+  throw new Error(`APK ${scheme} signed-data has trailing bytes.`);
+}
+
 function parseSignedData(bytes: Uint8Array, signedData: Slice, scheme: "v2" | "v3" | "v3.1") {
   let cursor = signedData.start;
   const digestsField = readLengthPrefixed(bytes, cursor, signedData.end); cursor = digestsField.next;
@@ -159,7 +166,7 @@ function parseSignedData(bytes: Uint8Array, signedData: Slice, scheme: "v2" | "v
     minSdk = readU32(bytes, cursor); maxSdk = readU32(bytes, cursor + 4); cursor += 8;
   }
   const attrsField = readLengthPrefixed(bytes, cursor, signedData.end); cursor = attrsField.next;
-  if (cursor !== signedData.end) throw new Error(`APK ${scheme} signed-data has trailing bytes.`);
+  checkApkSignedDataEnd(bytes, cursor, signedData.end, scheme);
   return {
     digests: parseAlgorithmRecords(bytes, digestsField.slice),
     certificates: parseCertificates(bytes, certificatesField.slice),

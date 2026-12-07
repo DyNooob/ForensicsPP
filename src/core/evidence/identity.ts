@@ -20,6 +20,7 @@
  */
 
 import type { CaseEvidenceFile } from "../../models";
+import { fileDisplayPath } from "../../utils/filePaths";
 
 /**
  * Forensic verification state for a piece of evidence.
@@ -70,7 +71,7 @@ export function describeEvidenceFile(file: File): CaseEvidenceFile {
   const modified = new Date(file.lastModified);
   return {
     id: evidenceIdForFile(file),
-    name: file.webkitRelativePath || file.name,
+    name: fileDisplayPath(file),
     size: file.size,
     type: file.type || "application/octet-stream",
     lastModified: file.lastModified && Number.isFinite(modified.getTime()) ? modified.toISOString() : ""

@@ -1,115 +1,116 @@
 {
-  "generatedAt": "2026-08-30T07:35:28.614Z",
-  "totalJsRaw": 38462939,
-  "totalJsGzip": 12401267,
-  "chunks": 127,
+  "version": "1.0.3",
+  "generatedAt": "2026-12-04T01:40:52.032Z",
+  "totalJsRaw": 59465607,
+  "totalJsGzip": 17519456,
+  "chunks": 153,
   "groups": {
     "vendor:cyberchef": {
-      "raw": 32761988,
-      "gzip": 10491575,
-      "chunks": 24
+      "raw": 48550241,
+      "gzip": 14029865,
+      "chunks": 27
     },
     "worker": {
-      "raw": 2443967,
-      "gzip": 842815,
-      "chunks": 26
+      "raw": 6933100,
+      "gzip": 2173716,
+      "chunks": 34
     },
     "app": {
-      "raw": 1523102,
-      "gzip": 512662,
-      "chunks": 68
+      "raw": 1964689,
+      "gzip": 664866,
+      "chunks": 83
     },
     "vendor:antd": {
-      "raw": 714380,
-      "gzip": 225353,
+      "raw": 821254,
+      "gzip": 255538,
       "chunks": 1
     },
     "entry": {
-      "raw": 543520,
-      "gzip": 166904,
+      "raw": 718359,
+      "gzip": 233136,
       "chunks": 2
     },
     "vendor:react": {
       "raw": 197574,
-      "gzip": 61815,
+      "gzip": 61750,
       "chunks": 1
     },
     "vendor:jsqr": {
       "raw": 131033,
-      "gzip": 47658,
+      "gzip": 47510,
       "chunks": 1
     },
     "vendor:crypto": {
-      "raw": 91231,
-      "gzip": 30105,
+      "raw": 91687,
+      "gzip": 30345,
       "chunks": 1
     },
     "vendor:sql": {
-      "raw": 40329,
-      "gzip": 14582,
+      "raw": 40304,
+      "gzip": 14522,
       "chunks": 1
     },
     "vendor:fflate": {
-      "raw": 13516,
-      "gzip": 6563,
+      "raw": 15067,
+      "gzip": 6980,
       "chunks": 1
     },
     "vendor:email": {
       "raw": 2299,
-      "gzip": 1235,
+      "gzip": 1228,
       "chunks": 1
     }
   },
   "largest": [
     {
-      "file": "node_modules/.fpp-perf/cyberchef/assets/main.js",
-      "raw": 12150517,
-      "gzip": 3655044
+      "file": "cyberchef/assets/main.js",
+      "raw": 13690632,
+      "gzip": 4019676
     },
     {
-      "file": "node_modules/.fpp-perf/cyberchef/assets/tesseract/tesseract-core.wasm.js",
-      "raw": 4734034,
-      "gzip": 1770335
+      "file": "cyberchef/assets/tesseract/tesseract-core.wasm.js",
+      "raw": 4687103,
+      "gzip": 1769449
     },
     {
-      "file": "node_modules/.fpp-perf/cyberchef/modules/Encodings.js",
-      "raw": 2492717,
-      "gzip": 924796
+      "file": "cyberchef/modules/Encodings.js",
+      "raw": 2627359,
+      "gzip": 964241
     },
     {
-      "file": "node_modules/.fpp-perf/cyberchef/modules/Code.js",
-      "raw": 2170824,
-      "gzip": 649903
+      "file": "cyberchef/modules/Shellcode.js",
+      "raw": 5644569,
+      "gzip": 844810
     },
     {
-      "file": "node_modules/.fpp-perf/cyberchef/modules/Yara.js",
-      "raw": 1340776,
-      "gzip": 506916
+      "file": "cyberchef/modules/Code.js",
+      "raw": 2751948,
+      "gzip": 801050
     },
     {
-      "file": "node_modules/.fpp-perf/cyberchef/modules/Crypto.js",
-      "raw": 1438130,
-      "gzip": 441996
+      "file": "assets/heic.worker-E_8kRkUF.js",
+      "raw": 3225953,
+      "gzip": 793519
     },
     {
-      "file": "node_modules/.fpp-perf/cyberchef/modules/Ciphers.js",
-      "raw": 1471302,
-      "gzip": 431376
+      "file": "cyberchef/modules/Jq.js",
+      "raw": 2626558,
+      "gzip": 716356
     },
     {
-      "file": "node_modules/.fpp-perf/cyberchef/modules/PGP.js",
-      "raw": 1379312,
-      "gzip": 406039
+      "file": "cyberchef/modules/Ciphers.js",
+      "raw": 2429180,
+      "gzip": 667452
     },
     {
-      "file": "node_modules/.fpp-perf/assets/pdf.worker-DOgpw8eT.js",
-      "raw": 1204252,
-      "gzip": 375783
+      "file": "cyberchef/modules/Crypto.js",
+      "raw": 2185486,
+      "gzip": 612583
     },
     {
-      "file": "node_modules/.fpp-perf/cyberchef/modules/Image.js",
-      "raw": 940046,
-      "gzip": 301139
+      "file": "cyberchef/modules/PGP.js",
+      "raw": 1923250,
+      "gzip": 571864
     }
   ]
 }

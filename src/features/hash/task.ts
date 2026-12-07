@@ -19,7 +19,7 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import type { HashWorkerRequest, HashWorkerResult } from "./hash.worker";
+import type { HashBatchProgress, HashBatchRequest, HashBatchResult, HashWorkerRequest, HashWorkerResult } from "./hash.worker";
 import type { FileHashProgress } from "../../utils/hash";
 import { runWorkerTask } from "../../utils/workerTask";
 
@@ -43,6 +43,18 @@ export function runHashTask(request: HashWorkerRequest, options: HashTaskOptions
 
 export function hashFileInWorker(file: Blob, algorithms: string[], options: HashTaskOptions = {}) {
   return runHashTask({ mode: "file", file, algorithms }, options);
+}
+
+export function hashFilesInWorker(files: Blob[], algorithms: string[], options: {
+  signal?: AbortSignal;
+  onProgress?: (progress: HashBatchProgress) => void;
+} = {}) {
+  return runWorkerTask<HashBatchRequest, HashBatchResult[], HashBatchProgress>({
+    createWorker: () => new Worker(new URL("./hash.worker.ts", import.meta.url), { type: "module" }),
+    request: { mode: "file-batch", files, algorithms },
+    timeoutMs: Math.min(2_147_483_647, 180_000 * files.length),
+    ...options,
+  });
 }
 
 export function hashBytesInWorker(bytes: Uint8Array, algorithms: string[], options: HashTaskOptions = {}) {

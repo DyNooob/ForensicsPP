@@ -27,6 +27,10 @@ export class ReplacementOutput {
 
   constructor(private readonly limit: number) {}
 
+  get remaining() {
+    return this.limit - this.length;
+  }
+
   write(text: string, start = 0, end = text.length) {
     if (this.limited) return;
     const length = end - start;

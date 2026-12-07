@@ -22,11 +22,33 @@
 import React from "react";
 import { getToolTitle, visibleTools, type ToolId } from "../config/app";
 import { copy } from "../i18n";
-import { searchScore, toolSearchScore } from "../utils/toolSearch";
-import type { AppCommand, Lang } from "../models";
+import { searchScore, scoreTools } from "../utils/toolSearch";
+import type { AppCommand, Lang, OpenWorkspace } from "../models";
+import { workspaceActivityLabel, workspaceUnsavedLabel } from "../core/runtime/workspaceActivity";
+import type { WorkbenchFilePicker } from "../components/ClipboardImport";
+import { canChooseFolder } from "../utils/droppedFiles";
+
+type PaletteMode = "catalog" | "workspaces";
+type PaletteFocusTarget = HTMLElement | null | (() => HTMLElement | null);
+type WorkbenchShortcut = "catalog" | "workspaces" | "open-files" | "sidebar" | "details";
+
+export function getWorkbenchShortcut(event: KeyboardEvent): WorkbenchShortcut | null {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey
+    || event.getModifierState("AltGraph") || event.ctrlKey === event.metaKey) return null;
+  const key = event.key.toLowerCase();
+  if (key === "k") return event.shiftKey ? "workspaces" : "catalog";
+  if (event.shiftKey) return null;
+  if (key === "o") return "open-files";
+  if (key === "b") return "sidebar";
+  if (key === ".") return "details";
+  return null;
+}
 
 export function useCommandPalette({
   activeTool,
+  openWorkspaces,
+  getWorkspaceFocus,
+  onCloseWorkspace,
   lang,
   sidebarCollapsed,
   setSidebarCollapsed,
@@ -36,13 +58,16 @@ export function useCommandPalette({
   onToggleFavorite,
   caseNotesCount,
   setActiveTool,
-  setReporterOpen,
+  openReporter,
   setThemeMode,
   enabled,
-  settingsOpen,
   setSettingsOpen,
+  chooseFiles,
 }: {
   activeTool: ToolId;
+  openWorkspaces: readonly OpenWorkspace[];
+  getWorkspaceFocus: (tool: ToolId) => HTMLElement | null;
+  onCloseWorkspace: (tool: ToolId, trigger: HTMLButtonElement) => void;
   lang: Lang;
   sidebarCollapsed: boolean;
   setSidebarCollapsed: React.Dispatch<React.SetStateAction<boolean>>;
@@ -52,49 +77,64 @@ export function useCommandPalette({
   onToggleFavorite: (tool: ToolId) => void;
   caseNotesCount: number;
   setActiveTool: (id: ToolId) => void;
-  setReporterOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  openReporter: (trigger: HTMLElement | null) => void;
   setThemeMode: (mode: "dark" | "light" | "auto") => void;
   enabled: boolean;
-  settingsOpen: boolean;
   setSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  chooseFiles: WorkbenchFilePicker;
 }) {
   const t = copy[lang];
   const [commandOpen, setCommandOpen] = React.useState(false);
+  const [commandMode, setCommandMode] = React.useState<PaletteMode>("catalog");
   const [commandQuery, setCommandQuery] = React.useState("");
   const [settingsStartPage, setSettingsStartPage] = React.useState<"appearance" | "storage">("appearance");
   const commandTriggerRef = React.useRef<HTMLElement | null>(null);
-  const focusAfterCloseRef = React.useRef<HTMLElement | null>(null);
+  const settingsTriggerRef = React.useRef<HTMLElement | null>(null);
+  const focusAfterCloseRef = React.useRef<{ target: PaletteFocusTarget; alternatives?: string[] } | null>(null);
   const commandOpenedAtRef = React.useRef(0);
   const detailsToggleLabel = detailsExpanded ? (lang === "zh" ? "精简" : "Compact") : (lang === "zh" ? "详情" : "Details");
 
-  const openSettingsPanel = React.useCallback((page: "appearance" | "storage" = "appearance") => {
+  const openSettingsPanel = React.useCallback((page: "appearance" | "storage" = "appearance", trigger?: HTMLElement) => {
+    settingsTriggerRef.current = trigger ?? commandTriggerRef.current
+      ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     setSettingsStartPage(page);
     setSettingsOpen(true);
   }, [setSettingsOpen]);
 
-  const openCommandPalette = React.useCallback((trigger?: HTMLElement) => {
-    if (!enabled || commandOpen) return;
-    commandOpenedAtRef.current = performance.now();
-    commandTriggerRef.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
-    setCommandOpen(true);
-  }, [commandOpen, enabled]);
+  const restoreSettingsFocus = () => {
+    restoreWorkbenchFocus(settingsTriggerRef.current);
+    settingsTriggerRef.current = null;
+  };
 
-  const closeCommandPalette = (focusTarget = commandTriggerRef.current) => {
-    focusAfterCloseRef.current = focusTarget;
+  const openPalette = React.useCallback((mode: PaletteMode, trigger?: HTMLElement) => {
+    if (!enabled) return;
+    if (!commandOpen) {
+      commandOpenedAtRef.current = performance.now();
+      commandTriggerRef.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      setCommandOpen(true);
+    }
+    if (!commandOpen || commandMode !== mode) {
+      setCommandMode(mode);
+      setCommandQuery("");
+    }
+  }, [commandMode, commandOpen, enabled]);
+  const openCommandPalette = React.useCallback((trigger?: HTMLElement) => openPalette("catalog", trigger), [openPalette]);
+  const openWorkspacePalette = React.useCallback((trigger?: HTMLElement) => openPalette("workspaces", trigger), [openPalette]);
+
+  const closeCommandPalette = React.useCallback((focusTarget: PaletteFocusTarget = commandTriggerRef.current) => {
+    const alternatives = commandMode === "workspaces" && focusTarget === commandTriggerRef.current
+      ? ["workspaces", "toolbar-more"] : undefined;
+    focusAfterCloseRef.current = { target: focusTarget, alternatives };
     commandTriggerRef.current = null;
     setCommandOpen(false);
     setCommandQuery("");
-  };
+  }, [commandMode]);
 
   React.useLayoutEffect(() => {
     if (commandOpen) return;
-    const target = focusAfterCloseRef.current;
+    const focus = focusAfterCloseRef.current;
     focusAfterCloseRef.current = null;
-    if (target?.isConnected && !target.closest("[inert]") && target.getClientRects().length) {
-      target.focus({ preventScroll: true });
-    } else if (target) {
-      document.getElementById("main-content")?.focus({ preventScroll: true });
-    }
+    if (focus) restoreWorkbenchFocus(typeof focus.target === "function" ? focus.target() : focus.target, focus.alternatives);
   }, [commandOpen]);
 
   const shouldIgnoreBackdropClick = React.useCallback(() => (
@@ -103,10 +143,48 @@ export function useCommandPalette({
 
   const filteredCommands = React.useMemo<AppCommand[]>(() => {
     if (!commandOpen) return [];
-    const toolCommands = visibleTools.map((tool) => ({
-      score: toolSearchScore(tool, commandQuery),
+    if (commandMode === "workspaces") {
+      // Surface background activity while keeping recency within each group.
+      const workspaces: OpenWorkspace[] = [...openWorkspaces].reverse();
+      const current = workspaces.find(workspace => workspace.id === activeTool);
+      const activityPriority = ({ activity }: OpenWorkspace) => activity?.state === "running" ? 2 : activity ? 1 : 0;
+      const candidates = workspaces.filter(workspace => workspace !== current)
+        .sort((a, b) => activityPriority(b) - activityPriority(a));
+      if (current) candidates.push(current);
+      candidates.push({ id: "home", title: t.home });
+      const catalogScores = new Map(scoreTools(visibleTools, commandQuery).map(({ tool, score }) => [tool.id, score]));
+      return candidates.map((workspace) => {
+        const { id, title, unsaved, activity, sessionData } = workspace;
+        const status = workspaceActivityLabel(activity, t);
+        const hint = [id === activeTool ? t.currentWorkspace : "", workspaceUnsavedLabel(unsaved, t, true), status,
+          sessionData && t.workspaceSessionData].filter(Boolean).join(" · ");
+        return {
+          score: Math.max(catalogScores.get(id) ?? -1, searchScore(commandQuery, { names: [title], keywords: [id], descriptions: [hint] })),
+          command: {
+            id: `workspace:${id}`,
+            toolId: id,
+            group: t.openWorkspaces,
+            label: title,
+            hint,
+            run: () => setActiveTool(id),
+            ...(activity?.state === "running" ? { stopTask: {
+              label: (activity.count ? t.workspaceStopNamedTasks : t.workspaceStopNamedTask).replace("{name}", () => title),
+              buttonLabel: activity.count ? t.workspaceStopAllTasks : t.workspaceStopTask,
+              run: activity.cancel,
+            } } : {}),
+            ...(id === "home" ? {} : { close: {
+              label: t.closeWorkspace.replace("{name}", () => title),
+              run: (trigger: HTMLButtonElement) => onCloseWorkspace(id, trigger),
+            } }),
+          }
+        };
+      }).filter(({ score }) => score >= 0).sort((a, b) => b.score - a.score).map(({ command }) => command);
+    }
+    const toolCommands = scoreTools(visibleTools, commandQuery).map(({ tool, score }) => ({
+      score,
       command: {
         id: `tool:${tool.id}`,
+        toolId: tool.id,
         group: t.commandGroupTools,
         label: getToolTitle(tool, lang, t),
         hint: t[tool.desc],
@@ -114,6 +192,30 @@ export function useCommandPalette({
       }
     }));
     const actionCommands: Array<AppCommand & { keywords: string }> = [
+      {
+        id: "action:open-files",
+        group: t.commandGroupActions,
+        label: t.workbenchOpenFiles,
+        hint: "Ctrl/⌘+O",
+        keywords: "open file choose files import evidence 打开文件 选择文件 导入",
+        run: () => chooseFiles(commandTriggerRef.current, "files"),
+      },
+      ...(canChooseFolder() ? [{
+        id: "action:open-folder",
+        group: t.commandGroupActions,
+        label: t.evidenceChooseFolder,
+        hint: "",
+        keywords: "open folder directory import evidence 打开文件夹 导入目录",
+        run: () => chooseFiles(commandTriggerRef.current, "folder"),
+      }] : []),
+      ...(openWorkspaces.length ? [{
+        id: "action:workspaces",
+        group: t.commandGroupActions,
+        label: t.openWorkspaces,
+        hint: "Ctrl/⌘+Shift+K",
+        keywords: "tabs tab workspaces switch 切换 工作区 已打开 标签",
+        run: () => openWorkspacePalette(),
+      }] : []),
       {
         id: "action:settings",
         group: t.commandGroupActions,
@@ -128,7 +230,7 @@ export function useCommandPalette({
         label: t.openReport,
         hint: `${caseNotesCount} ${t.reportItems}`,
         keywords: "report notes evidence case report 报告 笔记 案件",
-        run: () => setReporterOpen(true)
+        run: () => openReporter(commandTriggerRef.current)
       },
       {
         id: "action:sidebar",
@@ -202,54 +304,98 @@ export function useCommandPalette({
       .filter(({ score }) => score >= 0)
       .sort((a, b) => b.score - a.score)
       .map(({ command }) => command);
-  }, [activeIsFavorite, activeTool, caseNotesCount, commandOpen, commandQuery, detailsExpanded, detailsToggleLabel, lang, onToggleFavorite, openSettingsPanel, setActiveTool, setDetailsExpanded, setReporterOpen, setSidebarCollapsed, setThemeMode, sidebarCollapsed, t]);
+  }, [activeIsFavorite, activeTool, caseNotesCount, chooseFiles, commandMode, commandOpen, commandQuery, detailsExpanded, detailsToggleLabel, lang, onCloseWorkspace, onToggleFavorite, openReporter, openSettingsPanel, openWorkspacePalette, openWorkspaces, setActiveTool, setDetailsExpanded, setSidebarCollapsed, setThemeMode, sidebarCollapsed, t]);
 
   React.useEffect(() => {
     const handleKeydown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        if (!enabled) return;
+      const shortcut = enabled ? getWorkbenchShortcut(event) : null;
+      if (!shortcut) return;
+      // The sidebar and palette are workbench destinations. Tool and settings
+      // dialogs keep the keyboard while they are visible, even during focus changes.
+      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]:not(.tool-sidebar, .command-panel)');
+      if (Array.from(dialogs).some(dialog => dialog.getClientRects().length > 0)) return;
+      if (shortcut === "catalog" || shortcut === "workspaces") {
         event.preventDefault();
-        openCommandPalette();
+        if (!event.repeat) {
+          if (shortcut === "workspaces") openWorkspacePalette();
+          else openCommandPalette();
+        }
+        return;
+      }
+      if (shortcut === "open-files") {
+        event.preventDefault();
+        if (event.repeat) return;
+        const sidebarOpen = Boolean(document.querySelector('.tool-sidebar[aria-modal="true"]'));
+        const focused = document.activeElement;
+        const trigger = sidebarOpen ? document.querySelector<HTMLElement>(".tool-topbar .top-menu-toggle")
+          : commandOpen ? commandTriggerRef.current
+          : focused instanceof HTMLElement && focused !== document.body ? focused : null;
+        if (sidebarOpen) setSidebarCollapsed(true);
+        if (commandOpen) closeCommandPalette(trigger);
+        chooseFiles(trigger, "files");
         return;
       }
       if (commandOpen) return;
-      const target = event.target as HTMLElement | null;
-      const isEditableTarget = Boolean(target?.closest("input, textarea, select, [contenteditable='true']"));
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "b" && !isEditableTarget) {
-        event.preventDefault();
-        setSidebarCollapsed((value) => !value);
-        return;
-      }
-      if ((event.metaKey || event.ctrlKey) && event.key === "." && !isEditableTarget && activeTool !== "home") {
-        event.preventDefault();
-        setDetailsExpanded((value) => !value);
-        return;
-      }
-      if (event.key === "Escape" && settingsOpen) {
-        setSettingsOpen(false);
-      }
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select"))) return;
+      if (shortcut === "details" && activeTool === "home") return;
+      event.preventDefault();
+      if (event.repeat) return;
+      if (shortcut === "sidebar") setSidebarCollapsed(value => !value);
+      else setDetailsExpanded(value => !value);
     };
     window.addEventListener("keydown", handleKeydown);
     return () => window.removeEventListener("keydown", handleKeydown);
-  }, [activeTool, commandOpen, enabled, openCommandPalette, setDetailsExpanded, setSettingsOpen, setSidebarCollapsed, settingsOpen]);
+  }, [activeTool, chooseFiles, closeCommandPalette, commandOpen, enabled, openCommandPalette, openWorkspacePalette, setDetailsExpanded, setSidebarCollapsed]);
 
-  const runCommand = (command: AppCommand) => {
+  const runCommand = (command: AppCommand, keyboard: boolean) => {
     command.run();
-    if (command.id.startsWith("tool:")) closeCommandPalette(document.getElementById("main-content"));
-    else closeCommandPalette();
+    if (command.id === "action:workspaces") return;
+    const tool = command.toolId;
+    if (!tool) closeCommandPalette();
+    else if (keyboard) {
+      // Resolve the control after showing the workspace at its saved scroll position.
+      closeCommandPalette(() => getWorkspaceFocus(tool));
+    } else closeCommandPalette(document.getElementById("main-content"));
   };
 
   return {
     commandOpen,
+    commandMode,
     closeCommandPalette,
     runCommand,
     commandQuery,
     setCommandQuery,
     openSettingsPanel,
+    restoreSettingsFocus,
     settingsStartPage,
     openCommandPalette,
+    openWorkspacePalette,
     shouldIgnoreBackdropClick,
     filteredCommands,
   };
+}
+
+export function canRestoreFocus(target: HTMLElement) {
+  return Boolean(target.isConnected && target !== document.body && !target.matches(":disabled")
+    && !target.closest("[inert], [hidden]") && target.getClientRects().length && getComputedStyle(target).visibility === "visible");
+}
+
+export function restoreWorkbenchFocus(target: HTMLElement | null, alternatives: readonly string[] = []) {
+  if (target && canRestoreFocus(target)) {
+    target.focus({ preventScroll: true });
+    return;
+  }
+  const keys = [target?.dataset.workbenchLauncher, ...alternatives].filter(Boolean);
+  if (keys.length) {
+    const launchers = [...document.querySelectorAll<HTMLElement>("[data-workbench-launcher]")];
+    for (const key of keys) {
+      const visible = launchers.find(launcher => launcher.dataset.workbenchLauncher === key && canRestoreFocus(launcher));
+      if (visible) {
+        visible.focus({ preventScroll: true });
+        return;
+      }
+    }
+  }
+  document.getElementById("main-content")?.focus({ preventScroll: true });
 }

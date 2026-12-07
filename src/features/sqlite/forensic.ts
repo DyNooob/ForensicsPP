@@ -19,7 +19,7 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { applySqliteWal, inspectSqliteWal, type SqliteWalFrameInfo, type SqliteWalInfo } from "./wal";
+import { inspectSqliteWal, replayInspectedSqliteWal, type SqliteWalInspection } from "./wal";
 import { recoverSqliteRecords, recoverSqliteTableLeafCell, type SqliteRecoveredRecord, type SqliteRecoveryRegion } from "./recovery";
 
 export type SqlitePageKind =
@@ -36,6 +36,7 @@ export type SqlitePageKind =
 export type SqlitePageInfo = {
   pageNumber: number;
   offset: number;
+  fileOffset: number;
   kind: SqlitePageKind;
   source: "main" | "wal";
   walFrame: number | null;
@@ -48,7 +49,9 @@ export type SqlitePageInfo = {
 export type SqliteRecoveredFragment = {
   pageNumber: number;
   offset: number;
+  fileOffset: number;
   source: "main" | "wal";
+  walFrame: number | null;
   area: "freelist" | "freeblock" | "unallocated";
   encoding: "ASCII" | "UTF-16LE";
   text: string;
@@ -72,7 +75,7 @@ export type SqliteForensicAnalysis = {
   pages: SqlitePageInfo[];
   fragments: SqliteRecoveredFragment[];
   recoveredRecords: SqliteRecoveredRecord[];
-  wal: { info: SqliteWalInfo; frames: SqliteWalFrameInfo[]; trailingBytes: number } | null;
+  wal: SqliteWalInspection | null;
   walError: string | null;
 };
 
@@ -148,7 +151,7 @@ function collectFreelistPages(bytes: Uint8Array, pageSize: number) {
   return { trunks, leaves };
 }
 
-function extractAscii(bytes: Uint8Array, region: FragmentRegion, source: SqlitePageInfo["source"], output: SqliteRecoveredFragment[]) {
+function extractAscii(bytes: Uint8Array, region: FragmentRegion, page: SqlitePageInfo, output: SqliteRecoveredFragment[]) {
   let start = -1;
   const flush = (end: number) => {
     if (start < 0 || end - start < 6 || output.length >= maximumFragments) {
@@ -159,7 +162,9 @@ function extractAscii(bytes: Uint8Array, region: FragmentRegion, source: SqliteP
     output.push({
       pageNumber: region.pageNumber,
       offset: start,
-      source,
+      fileOffset: page.fileOffset + start - page.offset,
+      source: page.source,
+      walFrame: page.walFrame,
       area: region.area,
       encoding: "ASCII",
       text: textDecoder.decode(raw)
@@ -201,17 +206,20 @@ function recoverHistoricalWalCells(walBytes: Uint8Array, wal: NonNullable<Sqlite
         walFrame: frame.index
       });
       if (!recovered) continue;
-      recovered.notes.unshift(frame.committed
-        ? `Historical committed WAL page version from frame ${frame.index}; a newer frame superseded this page.`
-        : `Valid but uncommitted WAL page version from frame ${frame.index}; treat this as transaction residue rather than committed database state.`);
+      const note = frame.committed
+        ? frame.pageNumber > wal.info.databasePages
+          ? `Historical committed WAL page from frame ${frame.index}; the final commit excludes this page.`
+          : `Historical committed WAL page version from frame ${frame.index}; a newer frame superseded this page.`
+        : `Valid but uncommitted WAL page version from frame ${frame.index}; treat this as transaction residue rather than committed database state.`;
+      recovered.notes.unshift(note);
       records.push(recovered);
     }
   }
   return records;
 }
 
-function extractUtf16Le(bytes: Uint8Array, region: FragmentRegion, source: SqlitePageInfo["source"], output: SqliteRecoveredFragment[]) {
-  let offset = region.start + (region.start % 2);
+function extractUtf16Le(bytes: Uint8Array, region: FragmentRegion, page: SqlitePageInfo, output: SqliteRecoveredFragment[]) {
+  let offset = region.start;
   while (offset + 1 < region.end && output.length < maximumFragments) {
     const start = offset;
     const characters: number[] = [];
@@ -223,13 +231,15 @@ function extractUtf16Le(bytes: Uint8Array, region: FragmentRegion, source: Sqlit
       output.push({
         pageNumber: region.pageNumber,
         offset: start,
-        source,
+        fileOffset: page.fileOffset + start - page.offset,
+        source: page.source,
+        walFrame: page.walFrame,
         area: region.area,
         encoding: "UTF-16LE",
         text: String.fromCharCode(...characters.slice(0, maximumFragmentLength))
       });
     }
-    offset = Math.max(offset + 2, start + 2);
+    offset = characters.length >= 6 ? offset : start + 1;
   }
 }
 
@@ -237,21 +247,25 @@ export function inspectSqliteDatabase(database: Uint8Array, walBytes?: Uint8Arra
   const sourcePageSize = sqliteDatabasePageSize(database);
   let wal: SqliteForensicAnalysis["wal"] = null;
   let walError: string | null = null;
+  let merged = database;
   if (walBytes?.byteLength) {
     try {
-      wal = inspectSqliteWal(database, walBytes);
+      const inspected = inspectSqliteWal(database, walBytes);
+      if (inspected.info.committedFrames) {
+        const replayed = replayInspectedSqliteWal(database, walBytes, inspected);
+        if (sqliteDatabasePageSize(replayed) !== sourcePageSize) throw new Error("SQLite 主库与合并结果的页大小不一致。");
+        merged = replayed;
+      }
+      wal = inspected;
     } catch (error) {
       walError = error instanceof Error ? error.message : String(error);
     }
   }
-  const merged = wal && wal.info.committedFrames ? applySqliteWal(database, walBytes as Uint8Array).bytes : database;
-  const pageSize = sqliteDatabasePageSize(merged);
-  if (pageSize !== sourcePageSize) throw new Error("SQLite 主库与合并结果的页大小不一致。");
-
+  const pageSize = sourcePageSize;
   const pageCount = Math.floor(merged.byteLength / pageSize);
-  const latestWalFrame = new Map<number, number>();
+  const latestWalFrame = new Map<number, SqliteWalInspection["frames"][number]>();
   wal?.frames.forEach((frame) => {
-    if (frame.latestForPage) latestWalFrame.set(frame.pageNumber, frame.index);
+    if (frame.latestForPage) latestWalFrame.set(frame.pageNumber, frame);
   });
   const freelist = collectFreelistPages(merged, pageSize);
   const pages: SqlitePageInfo[] = [];
@@ -266,7 +280,7 @@ export function inspectSqliteDatabase(database: Uint8Array, walBytes?: Uint8Arra
     else if (freelist.leaves.has(pageNumber)) kind = "freelist-leaf";
     else if (kind === "unknown" && pageIsEmpty(merged, pageStart, pageEnd)) kind = "empty";
 
-    const source = latestWalFrame.has(pageNumber) ? "wal" : "main";
+    const frame = latestWalFrame.get(pageNumber);
     let cellCount: number | null = null;
     let firstFreeblock: number | null = null;
     let contentOffset: number | null = null;
@@ -311,9 +325,10 @@ export function inspectSqliteDatabase(database: Uint8Array, walBytes?: Uint8Arra
     pages.push({
       pageNumber,
       offset: pageStart,
+      fileOffset: frame ? frame.offset + 24 : pageStart,
       kind,
-      source,
-      walFrame: latestWalFrame.get(pageNumber) ?? null,
+      source: frame ? "wal" : "main",
+      walFrame: frame?.index ?? null,
       cellCount,
       freeBytes,
       firstFreeblock,
@@ -323,10 +338,11 @@ export function inspectSqliteDatabase(database: Uint8Array, walBytes?: Uint8Arra
 
   const fragments: SqliteRecoveredFragment[] = [];
   for (const region of fragmentRegions) {
-    if (fragments.length >= maximumFragments || region.end <= region.start) break;
-    const source = pages[region.pageNumber - 1]?.source ?? "main";
-    extractAscii(merged, region, source, fragments);
-    extractUtf16Le(merged, region, source, fragments);
+    if (fragments.length >= maximumFragments) break;
+    if (region.end <= region.start) continue;
+    const page = pages[region.pageNumber - 1];
+    extractAscii(merged, region, page, fragments);
+    extractUtf16Le(merged, region, page, fragments);
   }
   const recoveryRegions: SqliteRecoveryRegion[] = fragmentRegions.map((region) => ({
     ...region,
@@ -334,7 +350,11 @@ export function inspectSqliteDatabase(database: Uint8Array, walBytes?: Uint8Arra
     walFrame: pages[region.pageNumber - 1]?.walFrame ?? null
   }));
   const encoding = sqliteEncoding(readU32(merged, 56));
-  const freeSpaceRecords = recoverSqliteRecords(merged, recoveryRegions, encoding);
+  const freeSpaceRecords = recoverSqliteRecords(merged, recoveryRegions, encoding).map((record) => {
+    const { fileOffset, offset } = pages[record.pageNumber - 1];
+    const delta = fileOffset - offset;
+    return { ...record, fileOffset: record.offset + delta, payloadFileOffset: record.payloadOffset + delta };
+  });
   const historicalWalRecords = wal && walBytes?.byteLength ? recoverHistoricalWalCells(walBytes, wal, encoding) : [];
   const confidenceRank = { high: 0, medium: 1, low: 2 } as const;
   const recoveredRecords = [...historicalWalRecords, ...freeSpaceRecords]

@@ -20,16 +20,36 @@
  */
 
 import initSqlJs from "sql.js";
-import sqlWasmUrl from "sql.js/dist/sql-wasm.wasm?url";
-import { analyzeBrowserArtifacts, type BrowserArtifactInput } from "./analyzer";
+import { analyzeBrowserArtifact, summarizeBrowserArtifacts } from "./analyzer";
 
-type WorkerInput = Omit<BrowserArtifactInput, "bytes"> & { bytes: ArrayBuffer };
+type WorkerInput = { file: File; path: string };
 
-self.onmessage = async (event: MessageEvent<{ inputs: WorkerInput[] }>) => {
+export type BrowserArtifactRequest = {
+  inputs: WorkerInput[];
+  engine: { wasmBinary: ArrayBuffer } | { wasmUrl: string };
+};
+export type BrowserArtifactProgress = { index: number };
+
+async function readInput({ file, path }: WorkerInput) {
+  const source = { name: file.name, path, size: file.size };
   try {
-    const SQL = await initSqlJs({ locateFile: () => sqlWasmUrl });
-    const inputs: BrowserArtifactInput[] = event.data.inputs.map((input) => ({ ...input, bytes: new Uint8Array(input.bytes) }));
-    self.postMessage({ type: "result", result: analyzeBrowserArtifacts(inputs, SQL) });
+    return { ...source, bytes: new Uint8Array(await file.arrayBuffer()) };
+  } catch (caught) {
+    return { ...source, readError: caught instanceof Error ? caught.message : String(caught) };
+  }
+}
+
+self.onmessage = async (event: MessageEvent<BrowserArtifactRequest>) => {
+  try {
+    const { engine, inputs: sources } = event.data;
+    const SQL = await initSqlJs("wasmBinary" in engine ? engine : { locateFile: () => engine.wasmUrl });
+    const results = [];
+    for (const [index, source] of sources.entries()) {
+      const progress: BrowserArtifactProgress = { index };
+      self.postMessage({ type: "progress", progress });
+      results.push(analyzeBrowserArtifact(await readInput(source), SQL, index));
+    }
+    self.postMessage({ type: "result", result: summarizeBrowserArtifacts(results) });
   } catch (caught) {
     self.postMessage({ type: "error", error: caught instanceof Error ? caught.message : String(caught) });
   }

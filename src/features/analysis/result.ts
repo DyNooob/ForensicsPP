@@ -47,6 +47,7 @@ export type AnalysisArtifact = {
   label: string;
   kind: string;
   offset?: number;
+  streamOffset?: number;
   path?: string;
   entryNumber?: number;
   size?: number;
@@ -123,6 +124,11 @@ export function analysisCoverageLabel(coverage: AnalysisCoverage | undefined, t:
   }
 }
 
+function reportedArtifactCount(shown: number, total: number, t?: Translation) {
+  const message = t?.analysisReportArtifactCount ?? "This report lists the first {shown} of {total} artifacts from this analysis.";
+  return message.replace("{shown}", String(shown)).replace("{total}", String(total));
+}
+
 export function analysisResultText(result: AnalysisEnvelope, t?: Translation) {
   const L = {
     findings: t?.findingsSection ?? "Findings",
@@ -143,8 +149,14 @@ export function analysisResultText(result: AnalysisEnvelope, t?: Translation) {
     lines.push("", `${L.findings}:`, ...result.findings.map((finding) => `[${finding.level}] ${finding.title}: ${finding.detail}`));
   }
   if (result.artifacts.length) {
-    lines.push("", `${L.artifacts}:`, ...result.artifacts.slice(0, 100).map((artifact) => {
-      const offset = artifact.offset == null ? "" : ` @ 0x${artifact.offset.toString(16).toUpperCase()}`;
+    const artifacts = result.artifacts.slice(0, 100);
+    lines.push("", `${L.artifacts}:`);
+    if (artifacts.length < result.artifacts.length) {
+      lines.push(reportedArtifactCount(artifacts.length, result.artifacts.length, t));
+    }
+    lines.push(...artifacts.map((artifact) => {
+      const location = artifactOffsetText(artifact, t);
+      const offset = location ? ` @ ${location}` : "";
       const size = artifact.size == null ? "" : ` (${artifact.size} bytes)`;
       return `${artifact.label}${offset}${size}`;
     }));
@@ -153,6 +165,12 @@ export function analysisResultText(result: AnalysisEnvelope, t?: Translation) {
     lines.push("", `${L.limitations}:`, ...result.limitations.map((item) => `${item.code}: ${item.detail}`));
   }
   return lines.filter((line, index) => line || index > 0).join("\n").trim();
+}
+
+function artifactOffsetText(artifact: AnalysisArtifact, t?: Translation) {
+  if (artifact.offset != null) return `0x${artifact.offset.toString(16).toUpperCase()}`;
+  if (artifact.streamOffset != null) return `${t?.imageStreamOffset ?? "LSB stream"} +0x${artifact.streamOffset.toString(16).toUpperCase()}`;
+  return "";
 }
 
 function markdownEscapeCell(value: unknown) {
@@ -202,13 +220,15 @@ export function envelopeReportMarkdown(result: AnalysisEnvelope, t: Translation)
     );
   }
   if (result.artifacts.length) {
+    const artifacts = result.artifacts.slice(0, 200);
+    sections.push("", `### ${t.artifactsSection}`, "");
+    if (artifacts.length < result.artifacts.length) {
+      sections.push(reportedArtifactCount(artifacts.length, result.artifacts.length, t), "");
+    }
     sections.push(
-      "",
-      `### ${t.artifactsSection}`,
-      "",
       "| Label | Kind | Offset | Size |",
       "| --- | --- | --- | --- |",
-      ...result.artifacts.slice(0, 200).map((artifact) => `| ${markdownEscapeCell(artifact.label)} | ${markdownEscapeCell(artifact.kind)} | ${artifact.offset == null ? "--" : `0x${artifact.offset.toString(16).toUpperCase()}`} | ${artifact.size == null ? "--" : `${artifact.size}`} |`)
+      ...artifacts.map((artifact) => `| ${markdownEscapeCell(artifact.label)} | ${markdownEscapeCell(artifact.kind)} | ${artifactOffsetText(artifact, t) || "--"} | ${artifact.size == null ? "--" : `${artifact.size}`} |`)
     );
   }
   if (result.limitations.length) {

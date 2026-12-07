@@ -43,8 +43,8 @@ const ARTIFACT_CAP = 200;
  * value lists, FILETIME `lastWrite` timestamps) and surfaces forensic warnings
  * (sequence-number mismatch -> transaction-log recovery; header checksum). The
  * envelope carries that as structured findings, a key-last-write timeline, and
- * key-path artifacts. Provenance is **logical** (key path + value name) — the
- * parser does not expose cell byte offsets, so no offset is fabricated.
+ * key-path artifacts. Report provenance uses logical key paths. Byte ranges
+ * kept for downloading a selected value remain in the Hive browser.
  */
 export function buildRegistryEnvelope(hive: RegistryHive, meta: RegistryEnvelopeMeta = {}): AnalysisEnvelope {
   const startedAt = meta.startedAt ?? new Date().toISOString();
@@ -110,8 +110,8 @@ export function buildRegistryEnvelope(hive: RegistryHive, meta: RegistryEnvelope
   }));
 
   const limitations: AnalysisLimitation[] = [
-    { code: "REGISTRY_LOGICAL_LOCATION", detail: "Keys and values are identified by logical path (key path + value name), not byte offset. The parser does not expose cell offsets, so no exact byte provenance is fabricated." },
-    { code: "REGISTRY_VALUE_TYPES", detail: "Value data is decoded for common types (REG_SZ, REG_EXPAND_SZ, REG_DWORD, REG_QWORD, REG_MULTI_SZ, REG_LINK); opaque binary values are shown as truncated hex previews." }
+    { code: "REGISTRY_LOGICAL_LOCATION", detail: "Report entries use logical paths (key path and value name)." },
+    { code: "REGISTRY_VALUE_TYPES", detail: "Common registry types are decoded. The Hive browser shows a short hex preview for large opaque values and can export the full bytes while the source is open." }
   ];
   if (hive.dirty) {
     limitations.push({ code: "REGISTRY_TRANSACTION_LOG", detail: "Sequence-number mismatch indicates the hive may be incomplete; transaction-log recovery was not performed." });

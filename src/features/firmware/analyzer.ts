@@ -19,12 +19,13 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import CryptoJS from "crypto-js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import type { EvidenceReader } from "../../core/evidence/reader";
 import { analyzerForArtifact } from "../../core/analyzerRouting";
 import type { ToolId } from "../../config/app";
 import { entropyFromByteCounts } from "../../utils/binary";
-import { bytesToWordArray, sha256BytesAsync } from "../../utils/hash";
+import { sha256BytesAsync } from "../../utils/sha256";
 import { carverFormats, type CarverConfidence, type CarverExtent, type CarverFormatDefinition } from "../file/carver";
 import { scanRecursiveCarvableObjects } from "../file/recursiveCarver";
 import { collectFirmwareZipRecords, createFirmwareZipScan, resolveFirmwareZipBoundaries, type FirmwareZipBoundary } from "./zipBoundaries";
@@ -352,7 +353,7 @@ export async function analyzeFirmware(reader: EvidenceReader, name: string, opti
   const seen = new Set<string>();
   const entropy: FirmwareEntropyBlock[] = [];
   const entropyBlockSize = Math.max(64 * 1024, Math.min(1024 * 1024, 2 ** Math.ceil(Math.log2(Math.max(64 * 1024, reader.size / 4096)))));
-  const sha = CryptoJS.algo.SHA256.create();
+  const sha = sha256.create();
   let previousTail = new Uint8Array();
   let loaded = 0;
   let entropyCarry = new Uint8Array();
@@ -362,7 +363,7 @@ export async function analyzeFirmware(reader: EvidenceReader, name: string, opti
   while (loaded < reader.size) {
     if (options.signal?.aborted) throw abortError();
     const fresh = await reader.read(loaded, Math.min(chunkSize, reader.size - loaded), { signal: options.signal });
-    sha.update(bytesToWordArray(fresh));
+    sha.update(fresh);
     const scanBytes = previousTail.length ? concatBytes(previousTail, fresh) : fresh;
     const baseOffset = loaded - previousTail.length;
     collectFirmwareZipRecords(zipScan, scanBytes, baseOffset, reader.size);
@@ -413,7 +414,7 @@ export async function analyzeFirmware(reader: EvidenceReader, name: string, opti
     entropy.push({ offset: entropyCarryOffset, endOffset: entropyCarryOffset + entropyCarry.length, size: entropyCarry.length, ...stats });
   }
 
-  const sourceSha256 = sha.finalize().toString();
+  const sourceSha256 = bytesToHex(sha.digest());
   const scanCompletedMs = nowMs();
   const zipBoundaries = await resolveFirmwareZipBoundaries(reader, zipScan, name, options.signal);
   for (const boundary of zipBoundaries) {
@@ -632,13 +633,22 @@ export async function materializeFirmwareObject(reader: EvidenceReader, session:
   return reader.read(object.offset, object.size, { signal });
 }
 
-export async function previewFirmwareObject(reader: EvidenceReader, session: FirmwareAnalysisSession, object: FirmwareObject, maxBytes: number, signal?: AbortSignal) {
-  signal?.throwIfAborted();
+export function firmwarePreviewRange(reader: EvidenceReader, session: FirmwareAnalysisSession, object: FirmwareObject) {
   if (object.origin !== "signature") {
-    return session.retained.get(object.id)?.subarray(0, maxBytes) ?? null;
+    return { base: 0, length: session.retained.get(object.id)?.byteLength ?? 0 };
   }
-  if (object.size <= 0 || object.offset < 0 || object.offset >= reader.size) return null;
-  return reader.read(object.offset, Math.min(maxBytes, object.size, reader.size - object.offset), { signal });
+  if (!Number.isSafeInteger(object.offset) || object.offset < 0) return { base: 0, length: 0 };
+  return { base: object.offset, length: Math.max(0, Math.min(object.size, reader.size - object.offset)) };
+}
+
+export async function previewFirmwareObject(reader: EvidenceReader, session: FirmwareAnalysisSession, object: FirmwareObject, maxBytes: number, signal?: AbortSignal, relativeOffset = 0) {
+  signal?.throwIfAborted();
+  const { base, length } = firmwarePreviewRange(reader, session, object);
+  if (!Number.isSafeInteger(relativeOffset) || relativeOffset < 0 || relativeOffset >= length
+    || !Number.isSafeInteger(maxBytes) || maxBytes <= 0) return null;
+  const count = Math.min(maxBytes, length - relativeOffset);
+  if (object.origin !== "signature") return session.retained.get(object.id)?.subarray(relativeOffset, relativeOffset + count) ?? null;
+  return reader.read(base + relativeOffset, count, { signal });
 }
 
 export function firmwareManifestObject(object: FirmwareObject) {

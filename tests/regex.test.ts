@@ -20,7 +20,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { analyzeRegex, regexMatchesToCsv, regexMatchValue } from "../src/features/regex/analyzer";
+import { analyzeRegex, browseRegexMatches, exportRegexMatches, filterRegexMatches, locateRegexMatch, regexMatchValue, replaceRegex } from "../src/features/regex/analyzer";
 
 describe("regex analyzer", () => {
   it("returns match positions, groups and replacement output", () => {
@@ -60,6 +60,94 @@ describe("regex analyzer", () => {
     expect(result.replaced).toBe("_".repeat(1001));
   });
 
+  it("filters past the first 1,000 matches and keeps the capture ranges of later results", () => {
+    const source = "entry=ordinary\r\n".repeat(1100) + "-".repeat(120) + "\r\nentry=unique-value";
+    const filtered = filterRegexMatches("entry=(?<value>[^\\r\\n]+)", "g", source, "unique-value");
+    expect(filtered).toMatchObject({ totalMatches: 1101, matchingCount: 1, truncated: false, replaced: "" });
+    expect(filtered.matches[0]).toMatchObject({ order: 1101, line: 1102, column: 1 });
+    const [start, end] = filtered.matches[0].namedGroupRanges!.value!;
+    expect(source.slice(start, end)).toBe("unique-value");
+    const many = filterRegexMatches("entry=(?<value>[^\\r\\n]+)", "g", source, "ordinary");
+    expect(many).toMatchObject({ totalMatches: 1101, matchingCount: 1100, truncated: true });
+    expect(many.matches).toHaveLength(1000);
+  });
+
+  it("loads matches beyond the initial window with original line numbers and UTF-16 capture positions", () => {
+    const source = "entry=😀\r\n".repeat(2254);
+    const pattern = "entry=(?<value>😀)";
+    const window = browseRegexMatches(pattern, "gu", source, "😀", 2000);
+    expect(window.error).toBe("");
+    expect(window.matches).toHaveLength(254);
+    const [match] = window.matches;
+    expect(match).toMatchObject({ order: 2001, line: 2001, column: 1, namedGroups: { value: "😀" },
+      namedGroupRanges: { value: [20_006, 20_008] } });
+    expect(source.slice(...match.namedGroupRanges!.value!)).toBe("😀");
+    const zeroWidth = browseRegexMatches("(?=(?<value>.))", "gu", "😀".repeat(2254), "", 2000);
+    expect(zeroWidth.matches[0]).toMatchObject({ order: 2001, index: 4000, end: 4000, groupRanges: [[4000, 4002]] });
+  });
+
+  it("locates the original number at its filtered position, including zero-width Unicode matches and context", () => {
+    const pattern = "(?=(?<letter>[^\r\n]))";
+    const source = "😀\r\n".repeat(1120) + "x";
+    expect(locateRegexMatch(pattern, "gu", source, "😀", 1101)).toEqual({ position: 1100, error: "" });
+    expect(locateRegexMatch(pattern, "gu", source, "😀", 1121)).toEqual({ position: 1120, error: "" });
+    const lines = "item\r\n".repeat(1100) + "-".repeat(100) + "\r\nother";
+    expect(locateRegexMatch("item|other", "g", lines, "item", 1101)).toEqual({ position: null, error: "" });
+    expect(locateRegexMatch(pattern, "u", source, "", 2)).toEqual({ position: null, error: "" });
+    expect(locateRegexMatch(pattern, "gu", source, "", 0)).toEqual({ position: null, error: "" });
+  });
+
+  it("exports all filtered matches or the exact requested range with complete values", async () => {
+    const value = "a".repeat(620);
+    const source = "skip\n" + "entry=ok\r\n".repeat(1005) + "-".repeat(160) + `\r\nentry=${value}`;
+    const pattern = "entry=(?<value>[^\\r\\n]+)";
+    const full = await exportRegexMatches(pattern, "g", source, "entry", "json").blob!.text();
+    const records = JSON.parse(full);
+    expect(records).toHaveLength(1006);
+    expect(records.at(-1)).toMatchObject({ order: 1006, line: 1008, value: `entry=${value}`, groups: [value],
+      namedGroups: { value }, capturesTruncated: false });
+    const page = exportRegexMatches(pattern, "g", source, "entry", "json", { offset: 1000, limit: 3 });
+    expect(page.count).toBe(3);
+    expect(JSON.parse(await page.blob!.text()).map((match: { order: number }) => match.order)).toEqual([1001, 1002, 1003]);
+    const latest = exportRegexMatches(pattern, "g", source, value.slice(0, 20), "csv");
+    expect(latest.count).toBe(1);
+    expect(await latest.blob!.text()).toContain(value);
+    expect(exportRegexMatches(pattern, "g", source, "entry", "text", { offset: 1004 })).toMatchObject({
+      text: `entry=ok\nentry=${value}`, count: 2, error: "",
+    });
+  });
+
+  it("reports oversized exports without returning an incomplete file or clipboard text", () => {
+    const source = "a".repeat(100);
+    for (const format of ["json", "csv", "text"] as const) {
+      expect(exportRegexMatches("(a+)", "g", source, "", format, { outputLimit: 64 })).toEqual({ error: "REGEX_EXPORT_LIMIT", count: 0 });
+    }
+    expect(exportRegexMatches("a", "g", source, "", "text", { offset: 60, limit: 3, outputLimit: 5 })).toEqual({
+      error: "", count: 3, text: "a\na\na",
+    });
+  });
+
+  it("matches a long capture outside the visible match and exports its exact text within the budget", async () => {
+    const value = "x".repeat(650) + "tail-marker";
+    const source = "tag:" + value;
+    const result = filterRegexMatches("tag:(?=(?<value>.+))", "g", source, "tail-marker");
+    expect(result).toMatchObject({ totalMatches: 1, matchingCount: 1, matches: [{ value: "tag:", capturesTruncated: true }] });
+    const [exact] = JSON.parse(await exportRegexMatches("tag:(?=(?<value>.+))", "g", source, "tail-marker", "json").blob!.text());
+    expect(exact).toMatchObject({ value: "tag:", groups: [value], namedGroups: { value }, capturesTruncated: false });
+    expect(exact.namedGroupRanges).toEqual(result.matches[0].namedGroupRanges);
+    const csv = exportRegexMatches("tag:(?=(?<value>.+))", "g", source, "tail-marker", "csv");
+    expect(await csv.blob!.text()).toContain("tail-marker");
+  });
+
+  it("can regenerate replacement output without collecting any match rows", () => {
+    const source = "a😀 ab 😀";
+    const replacement = "[$&/$<named>]";
+    const pattern = "(?<named>a)?😀";
+    const result = replaceRegex(pattern, "gu", source, replacement);
+    expect(result).toMatchObject({ totalMatches: 2, matchingCount: 2, matches: [],
+      replaced: source.replace(new RegExp(pattern, "gu"), replacement), replacementLimited: false });
+  });
+
   it("respects no-global, global and sticky flags and rejects duplicate flags", () => {
     expect(analyzeRegex("a", "", "a a", "x")).toMatchObject({ totalMatches: 1, replaced: "x a", flags: "" });
     expect(analyzeRegex("a", "g", "a a", "x")).toMatchObject({ totalMatches: 2, replaced: "x x", flags: "g" });
@@ -68,8 +156,10 @@ describe("regex analyzer", () => {
     expect(analyzeRegex("a", "gg", "aa", "x").error).toContain("flags");
   });
 
-  it("reports unmatched, empty and nonempty captures separately, with native ranges", () => {
-    const result = analyzeRegex("(?<optional>a)?(?<matchedEmpty>)(?<actual>😀)", "du", "q\r\n😀", "$<optional>-$<actual>");
+  it("reports unmatched, empty and nonempty captures separately, with native ranges", async () => {
+    const pattern = "(?<optional>a)?(?<matchedEmpty>)(?<actual>😀)";
+    const source = "q\r\n😀";
+    const result = analyzeRegex(pattern, "du", source, "$<optional>-$<actual>");
     expect(result.matches[0]).toMatchObject({
       line: 2, column: 1, index: 3, end: 5,
       groups: [null, "", "😀"], groupRanges: [null, [3, 3], [3, 5]],
@@ -77,7 +167,7 @@ describe("regex analyzer", () => {
       namedGroupRanges: { optional: null, matchedEmpty: [3, 3], actual: [3, 5] }
     });
     expect(result.replaced).toBe("q\r\n-😀");
-    expect(regexMatchesToCsv(result.matches, "q\r\n😀")).toContain('[null,"""",""😀""]');
+    expect(await exportRegexMatches(pattern, "du", source, "", "csv").blob!.text()).toContain('[null,"""",""😀""]');
   });
 
   it("advances zero-length global matches by the appropriate Unicode unit", () => {

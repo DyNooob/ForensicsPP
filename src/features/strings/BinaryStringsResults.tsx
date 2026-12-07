@@ -20,6 +20,7 @@
  */
 
 import React from "react";
+import { PagedResults } from "../../components/PageJump";
 import { AButton, ASegmentedButton, ASegmentedGroup, InfoTable, ResponsiveDataTable } from "../../components/ui";
 import type { Translation } from "../../i18n";
 import { copyText } from "../../utils/clipboard";
@@ -28,8 +29,25 @@ import { stringsToCsv } from "./analyzer";
 import type { BinaryStringsCoverage, BinaryStringsData } from "./binaryStrings";
 
 type View = "strings" | "iocs" | "timeline";
+type Review = { query: string; page: number };
 const PAGE_SIZE = 50;
+const INITIAL_REVIEW: Review = { query: "", page: 0 };
 const hex = (offset: number) => `0x${offset.toString(16).toUpperCase()}`;
+
+function SourceOffsets({ sources, jump, t }: {
+  sources: NonNullable<BinaryStringsData["iocs"][number]["sourceStrings"]>;
+  jump: (offset: number | undefined) => React.ReactNode;
+  t: Translation;
+}) {
+  const [open, setOpen] = React.useState(false);
+  if (sources.length < 2) return jump(sources[0]?.offset);
+  return <details className="binary-string-sources" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{t.binary_strings_source_count.replace("{count}", sources.length.toLocaleString())}</summary>
+    {open && <ul className="binary-string-source-list">{sources.map(source => (
+      <li key={source.stringId}>{jump(source.offset)} <small>{source.encoding}</small></li>
+    ))}</ul>}
+  </details>;
+}
 
 export function BinaryStringsResults({ data, coverage, sourceName, sourceBytes, savedScope, t, onSelect }: {
   data: BinaryStringsData;
@@ -38,57 +56,54 @@ export function BinaryStringsResults({ data, coverage, sourceName, sourceBytes, 
   sourceBytes: number;
   savedScope: string;
   t: Translation;
-  onSelect?: (offset: number) => void;
+  onSelect?: (offset: number, trigger: HTMLElement) => void;
 }) {
-  const [view, setView] = React.useState<View>("strings");
-  const [query, setQuery] = React.useState("");
-  const [page, setPage] = React.useState(0);
+  const [review, setReview] = React.useState<{ data: BinaryStringsData; view: View; views: Partial<Record<View, Review>> }>();
+  const views = review?.data === data ? review.views : undefined;
+  const view = review?.data === data ? review.view : "strings";
+  const { query, page } = views?.[view] ?? INITIAL_REVIEW;
+  const changeView = (view: View) => setReview({ data, view, views: views ?? {} });
+  const updateReview = (next: Review) => setReview({ data, view, views: { ...views, [view]: next } });
   const needle = query.trim().toLowerCase();
-  const matches = (values: Array<string | number>) => !needle || values.some(value => String(value).toLowerCase().includes(needle));
-  const items = needle && view === "strings"
-    ? data.items.filter(item => matches([item.value, item.detectedType, item.encoding, item.offset, hex(item.offset)])) : data.items;
-  const iocs = needle && view === "iocs"
-    ? data.iocs.filter(item => matches([item.normalized, item.type, item.context, ...(item.sourceStrings ?? []).map(sighting => hex(sighting.offset))])) : data.iocs;
-  const timeline = needle && view === "timeline"
-    ? data.timeline.filter(item => {
-      const offset = item.byteOffset ?? item.sourceString?.offset;
-      return matches([item.iso, item.raw, item.format, item.context, offset === undefined ? "" : hex(offset)]);
-    }) : data.timeline;
-  const count = view === "strings" ? items.length : view === "iocs" ? iocs.length : timeline.length;
+  const { items, iocs, timeline } = React.useMemo(() => {
+    const matches = (values: Array<string | number>) => values.some(value => String(value).toLowerCase().includes(needle));
+    return {
+      items: needle && view === "strings"
+        ? data.items.filter(item => matches([item.value, item.detectedType, item.encoding, item.offset, hex(item.offset)])) : data.items,
+      iocs: needle && view === "iocs"
+        ? data.iocs.filter(item => matches([item.normalized, item.type, item.context]) || item.sourceStrings?.some(source => matches([hex(source.offset), source.offset]))) : data.iocs,
+      timeline: needle && view === "timeline" ? data.timeline.filter(item => {
+        const offset = item.byteOffset ?? item.sourceString?.offset;
+        return matches([item.iso, item.raw, item.format, item.context]) || (offset !== undefined && matches([hex(offset), offset]));
+      }) : data.timeline,
+    };
+  }, [data, needle, view]);
+  const entries = view === "strings" ? items : view === "iocs" ? iocs : timeline;
+  const label = view === "strings" ? t.strings_2 : view === "iocs" ? "IOC" : t.timestamps;
+  const count = entries.length;
   const first = page * PAGE_SIZE;
   const pageSlice = <T,>(values: T[]) => values.slice(first, first + PAGE_SIZE);
-  const changeView = (next: View) => {
-    setView(next);
-    setQuery("");
-    setPage(0);
-  };
+  const pagination = { first, total: count };
   const jump = (offset: number | undefined) => offset === undefined ? "—" : !onSelect ? hex(offset) : (
-    <AButton variant="text" aria-label={`${t.hex_viewer} · ${hex(offset)}`} onClick={() => onSelect(offset)}>{hex(offset)}</AButton>
+    <AButton variant="text" aria-label={`${t.hex_viewer} · ${hex(offset)}`} onClick={event => onSelect(offset, event.currentTarget)}>{hex(offset)}</AButton>
   );
 
   const renderTable = () => {
     if (!count) return <div className="empty-state">{t.no_matching_entries}</div>;
     if (view === "iocs") {
-      return <ResponsiveDataTable headings={[t.componentType, t.httpHeaderValue, t.binary_source_string_offset, t.iocCount, t.regexContext]}
-        rows={pageSlice(iocs).map(item => {
-          const [firstSource, ...otherSources] = item.sourceStrings ?? [];
-          return {
-            key: item.id,
-            cells: [
-              item.type, item.normalized,
-              <>{jump(firstSource?.offset)}{otherSources.length > 0 && <small> +{otherSources.length}</small>}</>,
-              item.count, item.context
-            ]
-          };
-        })} />;
+      return <ResponsiveDataTable label={label} pagination={pagination} headings={[t.componentType, t.httpHeaderValue, t.binary_source_string_offset, t.iocCount, t.regexContext]}
+        rows={pageSlice(iocs).map(item => ({
+          key: item.id,
+          cells: [item.type, item.normalized, <SourceOffsets sources={item.sourceStrings ?? []} jump={jump} t={t} />, item.count, item.context],
+        }))} />;
     }
     if (view === "timeline") {
-      return <ResponsiveDataTable headings={[t.stringOffset, t.binary_timestamp_utc, t.httpHeaderValue, t.regexContext]}
+      return <ResponsiveDataTable label={label} pagination={pagination} headings={[t.stringOffset, t.binary_timestamp_utc, t.httpHeaderValue, t.regexContext]}
         rows={pageSlice(timeline).map(item => ({
           key: item.id, cells: [jump(item.byteOffset ?? item.sourceString?.offset), item.iso, item.raw, item.context]
         }))} />;
     }
-    return <ResponsiveDataTable headings={[t.stringOffset, t.stringEncoding, t.componentType, t.httpHeaderValue, t.commandGroupActions]}
+    return <ResponsiveDataTable label={label} pagination={pagination} headings={[t.stringOffset, t.stringEncoding, t.componentType, t.httpHeaderValue, t.commandGroupActions]}
       rows={pageSlice(items).map(item => ({
         key: item.id,
         cells: [
@@ -129,8 +144,8 @@ export function BinaryStringsResults({ data, coverage, sourceName, sourceBytes, 
         <ASegmentedButton value="timeline" onClick={() => changeView("timeline")}>{t.timestamps}</ASegmentedButton>
       </ASegmentedGroup>
       <div className="button-row compact-buttons">
-        <input className="text-input" aria-label={t.filter_type_value} placeholder={t.filter_type_value}
-          value={query} onChange={event => { setQuery(event.currentTarget.value); setPage(0); }} />
+        <input type="search" className="text-input" aria-label={t.filter_type_value} placeholder={t.filter_type_value}
+          value={query} onChange={event => updateReview({ query: event.currentTarget.value, page: 0 })} />
         {view === "strings" && <AButton variant="outlined" disabled={!items.length}
           onClick={() => downloadTextFile("binary-strings.csv", stringsToCsv(items), "text/csv;charset=utf-8")}>{t.exportStringsCsv}</AButton>}
         <AButton variant="outlined" onClick={() => downloadJsonFile("binary-strings.json", {
@@ -138,11 +153,7 @@ export function BinaryStringsResults({ data, coverage, sourceName, sourceBytes, 
         })}>{t.binary_strings_export_all}</AButton>
       </div>
     </div>
-    {renderTable()}
-    {count > PAGE_SIZE && <div className="button-row compact-buttons binary-strings-pagination">
-      <AButton variant="outlined" disabled={page === 0} onClick={() => setPage(page - 1)}>{t.previous}</AButton>
-      <span role="status">{first + 1}–{Math.min(count, first + PAGE_SIZE)} / {count}</span>
-      <AButton variant="outlined" disabled={first + PAGE_SIZE >= count} onClick={() => setPage(page + 1)}>{t.next}</AButton>
-    </div>}
+    <PagedResults key={view} t={t} label={label} page={page} total={count} pageSize={PAGE_SIZE}
+      scope={entries} onPageChange={page => updateReview({ query, page })}>{renderTable()}</PagedResults>
   </div>;
 }

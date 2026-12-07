@@ -19,19 +19,39 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { analyzeRegex, type RegexAnalysis } from "./analyzer";
+import { analyzeRegex, browseRegexMatches, exportRegexMatches, filterRegexMatches, locateRegexMatch, replaceRegex, type RegexExportFormat } from "./analyzer";
+import { sha256Text } from "../../utils/sha256";
 
-export type RegexWorkerRequest = {
+export type RegexSource = {
   pattern: string;
   flags: string;
   source: string;
-  replacement: string;
 };
 
-self.onmessage = (event: MessageEvent<RegexWorkerRequest>) => {
+export type RegexWorkerRequest = RegexSource & (
+  | { mode: "analyze" | "replace"; replacement: string }
+  | { mode: "filter"; query: string }
+  | { mode: "window"; query: string; offset: number }
+  | { mode: "locate"; query: string; order: number }
+  | { mode: "export"; query: string; format: RegexExportFormat; offset?: number; limit?: number }
+);
+
+async function analyzeForReview(pattern: string, flags: string, source: string, replacement: string) {
+  const result = analyzeRegex(pattern, flags, source, replacement);
+  if (!result.error) result.reviewSignature = await sha256Text(JSON.stringify([pattern, flags, source])).catch(() => undefined);
+  return result;
+}
+
+self.onmessage = async (event: MessageEvent<RegexWorkerRequest>) => {
   try {
-    const { pattern, flags, source, replacement } = event.data;
-    const result: RegexAnalysis = analyzeRegex(pattern, flags, source, replacement);
+    const request = event.data;
+    const { pattern, flags, source } = request;
+    const result = request.mode === "export" ? exportRegexMatches(pattern, flags, source, request.query, request.format, request)
+      : request.mode === "window" ? browseRegexMatches(pattern, flags, source, request.query, request.offset)
+      : request.mode === "locate" ? locateRegexMatch(pattern, flags, source, request.query, request.order)
+      : request.mode === "filter" ? filterRegexMatches(pattern, flags, source, request.query)
+      : request.mode === "replace" ? replaceRegex(pattern, flags, source, request.replacement)
+        : await analyzeForReview(pattern, flags, source, request.replacement);
     self.postMessage({ type: "result", result });
   } catch (caught) {
     self.postMessage({ type: "error", error: caught instanceof Error ? caught.message : String(caught) });

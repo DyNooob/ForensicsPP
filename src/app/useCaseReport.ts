@@ -24,10 +24,12 @@ import { getToolTitle as resolveToolTitle, tools } from "../config/app";
 import type { ToolDefinition, ToolId } from "../config/app";
 import { copy } from "../i18n";
 import { useStoredState } from "../utils/storage";
+import { getToolSessionGeneration } from "../utils/toolSessions";
 import { compactReportText, defaultCaseReportMeta, isBooleanValue, isCaseReportMetaValue, isStringValue } from "../utils/appGuards";
 import type { CaseNote, CaseReportMeta, Lang } from "../models";
 import { fingerprintEvidenceFile, fingerprintEvidenceFiles, rememberedEvidenceFiles } from "../features/reporter/evidence";
 import { rememberedTimelineEvents } from "../features/reporter/timeline";
+import { captureWorkspaceSnapshot, workspaceSnapshotMarkdown } from "../features/reporter/workspaceSnapshot";
 import { currentWorkspaceAnalysisResult, currentAnalysisSourceFiles, subscribeAnalysisResult } from "../features/analysis/resultStore";
 import { analysisResultText, envelopeReportMarkdown } from "../features/analysis/result";
 import { MAX_CASE_NOTES } from "../features/reporter/caseLimits";
@@ -42,17 +44,18 @@ export function useCaseReport({
   activeTool,
   active,
   lang,
-  setReporterOpen,
+  openReporter,
   setToolLinkMessage,
 }: {
   activeTool: ToolId;
   active: ToolDefinition;
   lang: Lang;
-  setReporterOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  openReporter: (trigger: HTMLElement, tool: ToolId) => void;
   setToolLinkMessage: React.Dispatch<React.SetStateAction<string>>;
 }) {
   const t = copy[lang];
   const [reportAddBusy, setReportAddBusy] = React.useState(false);
+  const [storageGeneration] = React.useState(getToolSessionGeneration);
   const reportAddAbortRef = React.useRef<AbortController | null>(null);
   const [storedNotes, setStoredCaseNotes, notesHydrated] = useStoredState<unknown[]>("report.notes", [], Array.isArray);
   const { notes: caseNotes, unreadable } = React.useMemo(() => recoverStoredCaseNotes(storedNotes), [storedNotes]);
@@ -73,25 +76,31 @@ export function useCaseReport({
   const [autoSaveEvidence, setAutoSaveEvidence] = useStoredState("app.autoSaveEvidence", false, isBooleanValue);
   const capacityMessage = t.reportCapacityReached.replace("{limit}", String(MAX_CASE_NOTES));
   const appendNote = React.useCallback((note: CaseNote) => {
+    if (storageGeneration !== getToolSessionGeneration()) return false;
     if (note.analysisResultId && notesRef.current.some((existing) => existing.analysisResultId === note.analysisResultId)) return;
     if (notesRef.current.length >= MAX_CASE_NOTES) {
       setToolLinkMessage(capacityMessage);
       return;
     }
     setCaseNotes((current) => [note, ...current]);
-  }, [capacityMessage, setCaseNotes, setToolLinkMessage]);
+    return true;
+  }, [capacityMessage, setCaseNotes, setToolLinkMessage, storageGeneration]);
   React.useEffect(() => () => {
     reportAddAbortRef.current?.abort();
   }, []);
 
-  const addCurrentToolToReport = async () => {
+  const addCurrentToolToReport = async (trigger: HTMLElement) => {
     if (reportAddBusy) return;
+    if (storageGeneration !== getToolSessionGeneration()) {
+      setToolLinkMessage(t.cacheCleared);
+      return;
+    }
     if (!notesHydrated) {
       setToolLinkMessage(t.reportNotesLoading);
       return;
     }
     if (activeTool === "home") {
-      setReporterOpen(true);
+      openReporter(trigger, activeTool);
       return;
     }
     const toolView = Array.from(document.querySelectorAll<HTMLElement>(".tool-retained-view"))
@@ -99,25 +108,14 @@ export function useCaseReport({
     const structuredResult = currentWorkspaceAnalysisResult(activeTool);
     if ((structuredResult && notesRef.current.some((note) => note.analysisResultId === structuredResult.id)) ||
       notesRef.current.length >= MAX_CASE_NOTES) {
-      setReporterOpen(true);
+      openReporter(trigger, activeTool);
       return;
     }
-    const structuredContent = structuredResult ? compactReportText(analysisResultText(structuredResult, t)) : "";
-    const domContent = compactReportText(toolView?.innerText || toolView?.textContent || "");
-    const content = structuredContent || domContent;
-    const hasFilledControl = Boolean(toolView && Array.from(toolView.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
-      'input:not([type="file"]), textarea'
-    )).some((control) => control.value.trim()));
-    const hasLoadedFile = Boolean(toolView && Array.from(toolView.querySelectorAll<HTMLInputElement>('input[type="file"]'))
-      .some((control) => Boolean(control.files?.length)));
-    const hasRenderedOutput = Boolean(toolView && Array.from(toolView.querySelectorAll<HTMLElement>(
-      "table tbody tr, pre, code, img, .tool-result, .result-panel, [data-report-output]"
-    )).some((element) => {
-      const rect = element.getBoundingClientRect();
-      return !element.hidden && rect.width > 0 && rect.height > 0 && (element.textContent?.trim() || element.tagName === "IMG");
-    }));
-    if (!content || (!structuredResult && !hasFilledControl && !hasLoadedFile && !hasRenderedOutput)) {
-      setReporterOpen(true);
+    const content = structuredResult
+      ? compactReportText(analysisResultText(structuredResult, t))
+      : captureWorkspaceSnapshot(toolView, { input: t.input_text, output: t.output_text, truncated: t.truncated });
+    if (!content) {
+      openReporter(trigger, activeTool);
       return;
     }
     setReportAddBusy(true);
@@ -150,7 +148,7 @@ export function useCaseReport({
         summary: structuredResult?.summary.text || content.replace(/\s+/g, " ").slice(0, 420),
         markdown: structuredResult
           ? envelopeReportMarkdown(structuredResult, t)
-          : ["```text", content, "```"].join("\n"),
+          : workspaceSnapshotMarkdown(content),
         description: t[active.desc],
         route: `#${activeTool}`,
         sourceUrl: window.location.href,
@@ -165,8 +163,7 @@ export function useCaseReport({
         ...(structuredResult?.artifacts.length ? { artifacts: structuredResult.artifacts } : {}),
         createdAt
       };
-      appendNote(note);
-      setReporterOpen(true);
+      if (appendNote(note) !== false) openReporter(trigger, activeTool);
     } catch (caught) {
       if (!(caught instanceof DOMException && caught.name === "AbortError")) {
         setToolLinkMessage(t.reportAddFailed);

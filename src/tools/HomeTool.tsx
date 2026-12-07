@@ -25,9 +25,11 @@ import { ArrowRightOutlined, ClockCircleOutlined, FileSearchOutlined, FolderOpen
 import { saveHomeToolDraft } from "../app/useHomeToolDraft";
 import { AButton, ASelect, ASegmentedButton, ASegmentedGroup, ATextField } from "../components/ui";
 import { recommendTextLaunch, textLaunchTools, type TextLaunchTool } from "../core/launchTarget";
+import { isPlainNavigationClick, toolToNavigationHref } from "../core/routeAdapter";
 import { searchTools } from "../utils/toolSearch";
-import { analyzerForCapturedFile, captureEvidence, handoffCapturedEvidence } from "../core/evidence/inbox";
-import { useStaleRunGuard } from "../core/runtime/useToolRuntime";
+import type { WorkbenchFilePicker } from "../components/ClipboardImport";
+import type { ToolNavigationOptions } from "../app/useToolNavigation";
+import { canChooseFolder } from "../utils/droppedFiles";
 import {
   appVersion,
   getToolTitle,
@@ -43,23 +45,30 @@ import type { Lang } from "../models";
 type HomeToolProps = {
   t: Translation;
   lang: Lang;
-  active: boolean;
   recentTools: ToolId[];
-  setActiveTool: (tool: ToolId) => void;
+  setActiveTool: (tool: ToolId, options?: ToolNavigationOptions) => void;
+  chooseFiles: WorkbenchFilePicker;
 };
 
-export function HomeTool({ t, lang, active, recentTools, setActiveTool }: HomeToolProps) {
+const categories = ["all", "featured", "analysis", "transform", "network"] as const;
+const searchableTools = visibleTools.filter((tool) => tool.id !== "home");
+const launchShortcuts: ReadonlyArray<{ id: ToolId; icon: React.ReactNode; zh: string; en: string; hintZh: string; hintEn: string }> = [
+  { id: "lookup", icon: <SearchOutlined />, zh: "归属地查询", en: "Attribution", hintZh: "IP、手机号、身份证、银行卡", hintEn: "IP, mobile, ID, bank card" },
+  { id: "image", icon: <PictureOutlined />, zh: "图片取证", en: "Image forensics", hintZh: "隐写、尾部数据、容器修复", hintEn: "Stego, trailer, container repair" },
+  { id: "timestamp", icon: <ClockCircleOutlined />, zh: "时间转换", en: "Time conversion", hintZh: "取证时间戳与时区", hintEn: "Forensic timestamps and zones" },
+  { id: "ioc", icon: <FileSearchOutlined />, zh: "IOC 提取", en: "IOC extraction", hintZh: "日志、文本与批量指标", hintEn: "Logs, text, and bulk indicators" }
+];
+
+export function HomeTool({ t, lang, recentTools, setActiveTool, chooseFiles }: HomeToolProps) {
   const [query, setQuery] = React.useState("");
   const [launchInput, setLaunchInput] = React.useState("");
   const [launchTool, setLaunchTool] = React.useState<TextLaunchTool | "auto">("auto");
   const [dragActive, setDragActive] = React.useState(false);
-  const [category, setCategory] = React.useState<"all" | "featured" | "analysis" | "transform" | "network">("all");
-  const fileInputRef = React.useRef<HTMLInputElement | null>(null);
-  const directoryRef = React.useRef<HTMLElement | null>(null);
-  const openGuard = useStaleRunGuard(active);
-  React.useEffect(() => () => { openGuard.next(); }, [active, openGuard]);
-  const categories = ["all", "featured", "analysis", "transform", "network"] as const;
-  const searchableTools = visibleTools.filter((tool) => tool.id !== "home");
+  const [category, setCategory] = React.useState<(typeof categories)[number]>("all");
+  const directoryListRef = React.useRef<HTMLDivElement | null>(null);
+  React.useLayoutEffect(() => {
+    directoryListRef.current?.scrollTo({ top: 0 });
+  }, [query, category]);
   const titleFor = (tool: (typeof visibleTools)[number]) => getToolTitle(tool, lang, t);
 
   const recentValidTools = recentTools
@@ -72,39 +81,29 @@ export function HomeTool({ t, lang, active, recentTools, setActiveTool }: HomeTo
   )), query);
   const categoryLabel = (item: (typeof categories)[number]) => item === "all" ? (lang === "zh" ? "全部" : "All") : t[item];
   const openTool = (target: ToolId) => {
-    openGuard.next();
     setActiveTool(target);
+    document.getElementById("main-content")?.focus({ preventScroll: true });
   };
+  const toolLink = (target: ToolId) => ({
+    href: toolToNavigationHref(target),
+    onClick: (event: React.MouseEvent<HTMLAnchorElement>) => {
+      if (!isPlainNavigationClick(event)) return;
+      event.preventDefault();
+      openTool(target);
+    }
+  });
   const suggestion = React.useMemo(() => recommendTextLaunch(launchInput), [launchInput]);
   const suggestedTool = suggestion.tool;
   const targetTool = launchTool === "auto" ? suggestedTool : launchTool;
   const action = targetTool === suggestedTool ? suggestion.action : undefined;
   const canLaunch = Boolean(launchInput.trim()) || action === "inspectText";
-  const openLaunchTarget = () => {
+  const openLaunchTarget = (trigger: HTMLElement) => {
     if (!canLaunch) return;
     saveHomeToolDraft(targetTool, launchInput, action);
-    openTool(targetTool);
+    setActiveTool(targetTool, { sourceTrigger: trigger });
   };
   const detectedTool = searchableTools.find((tool) => tool.id === targetTool);
 
-  const openEvidenceFiles = async (files: File[], source: "upload" | "drop") => {
-    const file = files[0];
-    if (!file) return;
-    const request = openGuard.next();
-    captureEvidence(files, source, "home");
-    const { target } = await analyzerForCapturedFile(file);
-    openGuard.commit(request, () => {
-      handoffCapturedEvidence(file, "home", target);
-      setActiveTool(target);
-    });
-  };
-
-const launchShortcuts: Array<{ id: ToolId; icon: React.ReactNode; zh: string; en: string; hintZh: string; hintEn: string }> = [
-    { id: "lookup", icon: <SearchOutlined />, zh: "归属地查询", en: "Attribution", hintZh: "IP、手机号、身份证、银行卡", hintEn: "IP, mobile, ID, bank card" },
-    { id: "image", icon: <PictureOutlined />, zh: "图片取证", en: "Image forensics", hintZh: "隐写、尾部数据、容器修复", hintEn: "Stego, trailer, container repair" },
-    { id: "timestamp", icon: <ClockCircleOutlined />, zh: "时间转换", en: "Time conversion", hintZh: "取证时间戳与时区", hintEn: "Forensic timestamps and zones" },
-    { id: "ioc", icon: <FileSearchOutlined />, zh: "IOC 提取", en: "IOC extraction", hintZh: "日志、文本与批量指标", hintEn: "Logs, text, and bulk indicators" }
-  ];
   const continueTools = (recentValidTools.length
     ? recentValidTools
     : ["image", "sqlite", "evtx"].map((id) => searchableTools.find((tool) => tool.id === id)).filter((tool): tool is (typeof visibleTools)[number] => Boolean(tool)))
@@ -119,9 +118,9 @@ const launchShortcuts: Array<{ id: ToolId; icon: React.ReactNode; zh: string; en
               <h1>{lang === "zh" ? "本地分析工作台" : "Local Analysis Workbench"}</h1>
               <p>{lang === "zh" ? "输入内容或文件，选择操作并查看结果。" : "Add text or a file, choose an operation, and inspect the result."}</p>
             </div>
-            <button type="button" className="home-open-evidence" onClick={() => fileInputRef.current?.click()}>
+            <button type="button" className="home-open-evidence" onClick={event => chooseFiles(event.currentTarget, "files")}>
               <FolderOpenOutlined aria-hidden="true" />
-              <span>{lang === "zh" ? "打开文件" : "Open files"}</span>
+              <span>{t.workbenchOpenFiles}</span>
             </button>
           </div>
           <div className="home-command-box">
@@ -133,9 +132,9 @@ const launchShortcuts: Array<{ id: ToolId; icon: React.ReactNode; zh: string; en
               value={launchInput}
               onChange={(event) => setLaunchInput(event.currentTarget.value)}
               onKeyDown={(event) => {
-                if (event.nativeEvent.isComposing || !(event.metaKey || event.ctrlKey) || event.key !== "Enter") return;
+                if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || !(event.metaKey || event.ctrlKey) || event.key !== "Enter") return;
                 event.preventDefault();
-                openLaunchTarget();
+                openLaunchTarget(event.currentTarget);
               }}
               placeholder={lang === "zh" ? "IP、手机号、身份证号、银行卡号、URL、哈希、时间戳、日志" : "IP, mobile, ID, bank card, URL, hash, timestamp, logs"}
               aria-label={lang === "zh" ? "工作台输入" : "Workbench input"}
@@ -156,20 +155,20 @@ const launchShortcuts: Array<{ id: ToolId; icon: React.ReactNode; zh: string; en
               />
               <div className="button-row">
                 <AButton variant="text" disabled={!launchInput} onClick={() => setLaunchInput("")}>{t.clear}</AButton>
-                <AButton variant="filled" disabled={!canLaunch} onClick={openLaunchTarget}>{action === "inspectText" ? t.codecInspect : action ? t.run : (lang === "zh" ? "打开工具" : "Open tool")}</AButton>
+                <AButton variant="filled" disabled={!canLaunch} onClick={event => openLaunchTarget(event.currentTarget)}>{action === "inspectText" ? t.codecInspect : action ? t.run : (lang === "zh" ? "打开工具" : "Open tool")}</AButton>
               </div>
             </div>
           </div>
           <div className="home-launch-shortcuts">
             {launchShortcuts.map((shortcut) => (
-              <button type="button" key={shortcut.id} onClick={() => openTool(shortcut.id)}>
+              <a key={shortcut.id} {...toolLink(shortcut.id)}>
                 <span className="home-shortcut-icon" aria-hidden="true">{shortcut.icon}</span>
                 <span className="home-shortcut-copy">
                   <strong>{lang === "zh" ? shortcut.zh : shortcut.en}</strong>
                   <small>{lang === "zh" ? shortcut.hintZh : shortcut.hintEn}</small>
                 </span>
                 <ArrowRightOutlined className="home-shortcut-arrow" aria-hidden="true" />
-              </button>
+              </a>
             ))}
           </div>
           <div className="home-meta-bar">
@@ -180,53 +179,37 @@ const launchShortcuts: Array<{ id: ToolId; icon: React.ReactNode; zh: string; en
         </div>
         <aside className="home-evidence-panel" aria-label={lang === "zh" ? "文件输入" : "File input"}>
           <div className="home-panel-heading">
-            <div><span>INPUT</span><h2>{lang === "zh" ? "文件" : "File"}</h2></div>
-            <strong>FILE</strong>
+            <h2>{lang === "zh" ? "文件" : "Files"}</h2>
+            {canChooseFolder() && <AButton variant="outlined" size="small" className="home-open-folder"
+              onClick={event => chooseFiles(event.currentTarget, "folder")}>{t.evidenceChooseFolder}</AButton>}
           </div>
-          <input
-            ref={fileInputRef}
-            className="hidden-file-input"
-            type="file"
-            multiple
-            aria-hidden="true"
-            tabIndex={-1}
-            onChange={(event) => {
-              const files = Array.from(event.currentTarget.files ?? []);
-              event.currentTarget.value = "";
-              void openEvidenceFiles(files, "upload");
-            }}
-          />
           <div
             className={`home-file-drop ${dragActive ? "active" : ""}`}
             role="button"
             tabIndex={0}
-            onClick={() => fileInputRef.current?.click()}
-            onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); fileInputRef.current?.click(); } }}
-            onDragOver={(event) => { event.preventDefault(); setDragActive(true); }}
+            onClick={event => chooseFiles(event.currentTarget, "files")}
+            onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); chooseFiles(event.currentTarget, "files"); } }}
+            onDragOver={(event) => { if (event.dataTransfer.types.includes("Files")) { event.preventDefault(); setDragActive(true); } }}
             onDragLeave={() => setDragActive(false)}
-            onDrop={(event) => {
-              event.preventDefault();
-              setDragActive(false);
-              void openEvidenceFiles(Array.from(event.dataTransfer.files), "drop");
-            }}
+            onDrop={() => setDragActive(false)}
           >
             <FileSearchOutlined aria-hidden="true" />
-            <strong>{lang === "zh" ? "拖入文件" : "Drop files"}</strong>
-            <span>{lang === "zh" ? "自动打开首个文件，其余可在证据收件箱打开" : "Opens the first file automatically. Find the rest in Evidence Inbox."}</span>
+            <strong>{lang === "zh" ? "拖入文件或文件夹" : "Drop files or folders"}</strong>
+            <span>{lang === "zh" ? "单个文件直接打开，多份文件可先在证据收件箱查看" : "Open a single file directly or review a batch in Evidence Inbox."}</span>
           </div>
           <div className="home-continue-tools">
             <div className="home-session-heading"><span>{recentValidTools.length ? (lang === "zh" ? "最近操作" : "Recent operations") : (lang === "zh" ? "建议工具" : "Suggested tools")}</span></div>
             {continueTools.map((tool) => (
-              <button type="button" key={tool.id} onClick={() => openTool(tool.id)}>
+              <a key={tool.id} {...toolLink(tool.id)}>
                 <span><strong>{titleFor(tool)}</strong><small>{t[tool.category]}</small></span>
                 <ArrowRightOutlined aria-hidden="true" />
-              </button>
+              </a>
             ))}
           </div>
         </aside>
       </section>
 
-      <section className="home-directory" ref={directoryRef}>
+      <section className="home-directory">
         <div className="directory-title">
           <h2>{lang === "zh" ? "操作" : "Operations"}</h2>
         </div>
@@ -236,10 +219,23 @@ const launchShortcuts: Array<{ id: ToolId; icon: React.ReactNode; zh: string; en
             variant="outlined"
             type="search"
             clearable
-            placeholder={t.search}
+            placeholder={t.toolSearchPlaceholder}
             aria-label={t.search}
             value={query}
             onChange={(event) => setQuery(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+              if (event.key === "Escape" && query) {
+                event.preventDefault();
+                setQuery("");
+              } else if (event.key === "Enter" && query.trim() && directoryTools[0]) {
+                event.preventDefault();
+                openTool(directoryTools[0].id);
+              } else if (event.key === "ArrowDown" && directoryTools.length) {
+                event.preventDefault();
+                directoryListRef.current?.querySelector("a")?.focus();
+              }
+            }}
           />
           <ASegmentedGroup className="home-category-tabs" value={category} selects="single" aria-label={t.category}>
             {categories.map((item) => (
@@ -247,15 +243,15 @@ const launchShortcuts: Array<{ id: ToolId; icon: React.ReactNode; zh: string; en
             ))}
           </ASegmentedGroup>
         </div>
-        <div className="directory-list home-launcher-list expanded">
+        <div className="directory-list home-launcher-list expanded" ref={directoryListRef}>
           {directoryTools.map((tool) => (
-            <button className="directory-item" type="button" key={tool.id} onClick={() => openTool(tool.id)}>
+            <a className="directory-item" key={tool.id} {...toolLink(tool.id)}>
               <strong>{titleFor(tool)}</strong>
               <span className="directory-meta">{t[tool.category]}</span>
               <em>{t[tool.desc]}</em>
-            </button>
+            </a>
           ))}
-          {!directoryTools.length && <div className="empty-state">{t.noToolMatches}</div>}
+          {!directoryTools.length && <div className="empty-state" role="status">{t.noToolMatches}</div>}
         </div>
       </section>
     </div>

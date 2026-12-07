@@ -19,6 +19,8 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
+import { bytesToHex } from "@noble/hashes/utils.js";
+import type { Database, SqlValue } from "sql.js";
 import { fileSignatureForBytes, hexPreview, previewText } from "../../utils/binary";
 import { formatBytes, limitReportText } from "../../utils/files";
 import { detectHashType } from "../../utils/hash";
@@ -30,12 +32,31 @@ import type {
   SqliteContentHit,
   SqliteDataSet,
   SqliteIndexInfo,
+  SqlitePrimaryKey,
+  SqliteRowTarget,
   SqliteObjectInfo,
   SqliteQueryHistoryEntry,
   SqliteQueryTemplate,
   SqliteTableInfo,
   SqliteValue
 } from "../../models";
+
+type SqliteResultReader = {
+  exec: (sql: string, params: undefined, config: { useBigInt: true }) => Array<{ columns: string[]; values: SqliteValue[][] }>;
+};
+
+function normalizeSqliteInteger(value: SqliteValue): SqliteValue {
+  if (typeof value !== "bigint") return value;
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : value;
+}
+
+function readSqliteResults(db: SqliteResultReader, sql: string) {
+  return db.exec(sql, undefined, { useBigInt: true }).map(({ columns, values }) => ({
+    columns,
+    values: values.map((row) => row.map(normalizeSqliteInteger)),
+  }));
+}
 
 export function quoteSqlIdentifier(value: string) {
   return `"${value.replace(/"/g, "\"\"")}"`;
@@ -51,48 +72,90 @@ export function displaySqliteValue(value: SqliteValue) {
   return String(value);
 }
 
-export function editableSqliteValue(value: SqliteValue) {
-  if (value === null) return "";
-  if (value instanceof Uint8Array) return Array.from(value).map((byte) => byte.toString(16).padStart(2, "0")).join("");
-  return String(value);
+export function displaySqliteCell(value: SqliteValue, limit = Infinity) {
+  if (Object.is(value, -0)) return "-0";
+  if (typeof value !== "string") return displaySqliteValue(value);
+  if (value.includes("\0")) return JSON.stringify(value.length > limit ? `${value.slice(0, limit)}…` : value);
+  if (value.length > limit) return `${value.slice(0, limit)}…`;
+  return value === "" || value === "NULL" || (value.startsWith('"') && value.endsWith('"')) ? JSON.stringify(value) : value;
 }
 
-export function coerceSqliteEditValue(original: SqliteValue, value: string): SqliteValue {
-  if (value.toUpperCase() === "NULL") return null;
-  if (typeof original === "number" && value.trim() !== "" && Number.isFinite(Number(value))) return Number(value);
-  if (original instanceof Uint8Array && /^(?:[0-9a-fA-F]{2})*$/.test(value.trim())) {
-    const hex = value.trim();
-    return new Uint8Array(Array.from({ length: hex.length / 2 }, (_, index) => Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16)));
-  }
-  return value;
+export function sqliteCellClipboardText(value: SqliteValue) {
+  if (value instanceof Uint8Array) return bytesToHex(value);
+  return typeof value === "string" ? value : displaySqliteCell(value);
 }
 
-export function coerceSqliteColumnValue(column: SqliteColumnInfo, value: string): SqliteValue {
-  const trimmed = value.trim();
-  if (trimmed.toUpperCase() === "NULL") return null;
-  if (!trimmed && !column.notNull) return null;
-  if (/\b(INT|REAL|NUM|DEC|DOUBLE|FLOAT|BOOL)\b/i.test(column.type) && Number.isFinite(Number(trimmed))) return Number(trimmed);
-  if (/\bBLOB\b/i.test(column.type) && /^(?:[0-9a-fA-F]{2})+$/.test(trimmed)) {
-    return new Uint8Array(Array.from({ length: trimmed.length / 2 }, (_, index) => Number.parseInt(trimmed.slice(index * 2, index * 2 + 2), 16)));
-  }
-  return value;
+function escapeSqliteCsv(text: string, quote = false) {
+  return quote || /[",\n\r]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
+}
+
+export function* sqliteCsvChunks(columns: string[], values: SqliteValue[][]) {
+  yield sqliteCsvHeader(columns);
+  for (const row of values) yield sqliteCsvRow(row);
+}
+
+function sqliteCsvHeader(columns: string[]) {
+  return columns.map((column) => escapeSqliteCsv(column)).join(",");
+}
+
+function sqliteCsvRow(row: SqliteValue[]) {
+  const cells = row.map((value) => {
+    if (value instanceof Uint8Array) return `X'${bytesToHex(value)}'`;
+    if (typeof value === "string") return escapeSqliteCsv(value, value === "" || /^(?:NULL|NaN|[+-]?Infinity|X'[0-9a-f]*')$/i.test(value));
+    return value === null ? "NULL" : Object.is(value, -0) ? "-0" : String(value);
+  });
+  return "\n" + cells.join(",");
 }
 
 export function sqliteRowsToCsv(columns: string[], values: SqliteValue[][]) {
-  const escapeCell = (value: SqliteValue | string) => {
-    const text = typeof value === "string" ? value : displaySqliteValue(value);
-    return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
-  };
-  return [columns.map(escapeCell).join(","), ...values.map((row) => row.map(escapeCell).join(","))].join("\n");
+  return Array.from(sqliteCsvChunks(columns, values)).join("");
 }
 
-export function sqliteRowsToJson(columns: string[], values: SqliteValue[][]) {
-  return JSON.stringify(values.map((row) => Object.fromEntries(columns.map((column, index) => [column, displaySqliteValue(row[index] ?? null)]))), null, 2);
+function sqliteJsonValue(value: SqliteValue) {
+  if (value instanceof Uint8Array) return { type: "blob", hex: bytesToHex(value) };
+  if (typeof value === "bigint") return { type: "integer", decimal: String(value) };
+  if (typeof value === "number" && (!Number.isFinite(value) || Object.is(value, -0))) {
+    return { type: "real", decimal: Object.is(value, -0) ? "-0" : String(value) };
+  }
+  return value;
+}
+
+export function sqliteRowJsonPayload(columns: string[], row: SqliteValue[]) {
+  const values = columns.map((_, column) => sqliteJsonValue(row[column] ?? null));
+  if (new Set(columns).size < columns.length) return { columns, values };
+  return Object.fromEntries(columns.map((column, index) => [column, values[index]]));
+}
+
+export function sqliteColumnLabels(columns: string[], unnamed: string) {
+  const counts = new Map<string, number>();
+  for (const name of columns) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return columns.map((name, index) => {
+    if ((counts.get(name) ?? 0) > 1) return `${name || unnamed} (#${index + 1})`;
+    return name || `${unnamed} ${index + 1}`;
+  });
+}
+
+export function sqliteQueryExport(sql: string, data: SqliteDataSet) {
+  // Keep decimal strings in existing query exports and identify large integer cells by zero-based coordinates.
+  const integerCells: [row: number, column: number][] = [];
+  const rows = data.values.map((row, rowIndex) => row.map((value, columnIndex) => {
+    if (typeof value !== "bigint") return sqliteJsonValue(value);
+    integerCells.push([rowIndex, columnIndex]);
+    return String(value);
+  }));
+  return {
+    sql,
+    columns: data.columns,
+    truncated: Boolean(data.truncated),
+    rows,
+    ...(integerCells.length ? { integerCells } : {}),
+  };
 }
 
 export function sqliteValueKind(value: SqliteValue) {
   if (value === null) return "NULL";
   if (value instanceof Uint8Array) return "BLOB";
+  if (typeof value === "bigint") return "INTEGER";
   if (typeof value === "number") return Number.isInteger(value) ? "INTEGER" : "REAL";
   return "TEXT";
 }
@@ -181,7 +244,7 @@ export function sqliteColumnProfiles(data: SqliteDataSet, columns: SqliteColumnI
       type: columnType.get(column) ?? "--",
       nulls: values.filter((value) => value === null).length,
       distinct: distinct.size,
-      numeric: values.filter((value) => typeof value === "number").length,
+      numeric: values.filter((value) => typeof value === "number" || typeof value === "bigint").length,
       text: values.filter((value) => typeof value === "string").length,
       blob: values.filter((value) => value instanceof Uint8Array).length,
       risk: Array.from(risk),
@@ -226,18 +289,6 @@ export function sqliteSensitiveHits(data: SqliteDataSet) {
   return hits.slice(0, 500);
 }
 
-export function sqliteDefaultCellSelection(data: SqliteDataSet): SqliteCellSelection | null {
-  if (!data.columns.length || !data.values.length) return null;
-  const columnIndex = Math.max(0, data.columns.findIndex((column) => !/^(id|rowid)$/i.test(column)));
-  return {
-    rowIndex: 0,
-    columnIndex,
-    column: data.columns[columnIndex],
-    rowid: data.rowids[0] ?? null,
-    value: data.values[0]?.[columnIndex] ?? null
-  };
-}
-
 export function sqliteEmptyDataSet(message = ""): SqliteDataSet {
   return { columns: [], values: [], rowids: [], editable: false, message, totalRows: null };
 }
@@ -256,6 +307,7 @@ function sqliteRowidAlias(columns: SqliteColumnInfo[]) {
 
 export function getSqliteTables(db: { exec: (sql: string) => Array<{ columns: string[]; values: SqliteValue[][] }> }) {
   const rows = db.exec("SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'view') ORDER BY type, name")[0]?.values ?? [];
+  const withoutRowid = new Set(db.exec("SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND wr = 1")[0]?.values.flat() ?? []);
   return rows.map((row) => {
     const name = String(row[0] ?? "");
     const type = String(row[1] ?? "");
@@ -264,16 +316,16 @@ export function getSqliteTables(db: { exec: (sql: string) => Array<{ columns: st
     let columns = 0;
     try {
       const countValue = db.exec(`SELECT COUNT(*) FROM ${quoteSqlIdentifier(name)}`)[0]?.values?.[0]?.[0];
-      count = typeof countValue === "number" ? countValue : Number(countValue);
+      count = countValue == null ? null : Number(countValue);
     } catch {
       count = null;
     }
     try {
-      columns = db.exec(`PRAGMA table_info(${quoteSqlIdentifier(name)})`)[0]?.values.length ?? 0;
+      columns = getSqliteColumns(db, name).filter((column) => !column.hidden).length;
     } catch {
       columns = 0;
     }
-    return { name, type, sql, rows: Number.isFinite(count) ? count : null, columns };
+    return { name, type, sql, rows: Number.isFinite(count) ? count : null, columns, ...(withoutRowid.has(name) ? { withoutRowid: true } : {}) };
   });
 }
 
@@ -308,13 +360,21 @@ export function getSqliteIndexInfo(db: { exec: (sql: string) => Array<{ columns:
   const rows = db.exec(`PRAGMA index_list(${quoteSqlIdentifier(table)})`)[0]?.values ?? [];
   return rows.map((row) => {
     const name = String(row[1] ?? "");
-    const detailRows = db.exec(`PRAGMA index_info(${quoteSqlIdentifier(name)})`)[0]?.values ?? [];
+    const detailRows = db.exec(`PRAGMA index_xinfo(${quoteSqlIdentifier(name)})`)[0]?.values ?? [];
+    const terms = detailRows.map((term) => ({
+      cid: Number(term[1]),
+      column: term[2] == null ? null : String(term[2]),
+      descending: Number(term[3]) === 1,
+      collation: String(term[4] ?? ""),
+      key: Number(term[5]) === 1,
+    }));
     return {
       name,
       unique: Number(row[2] ?? 0) === 1,
       origin: String(row[3] ?? ""),
       partial: Number(row[4] ?? 0) === 1,
-      columns: detailRows.map((detail) => String(detail[2] ?? "")).filter(Boolean)
+      columns: terms.flatMap((term) => term.key && term.column !== null ? [term.column] : []),
+      terms,
     };
   });
 }
@@ -365,13 +425,16 @@ export function sqliteFindings(fileName: string, objects: SqliteObjectInfo[], ta
 }
 
 export function getSqliteColumns(db: { exec: (sql: string) => Array<{ columns: string[]; values: SqliteValue[][] }> }, table: string): SqliteColumnInfo[] {
-  const values = db.exec(`PRAGMA table_info(${quoteSqlIdentifier(table)})`)[0]?.values ?? [];
+  const values = db.exec(`PRAGMA table_xinfo(${quoteSqlIdentifier(table)})`)[0]?.values ?? [];
   return values.map((row) => ({
     name: String(row[1] ?? ""),
     type: String(row[2] ?? ""),
     notNull: Number(row[3] ?? 0) === 1,
-    defaultValue: displaySqliteValue(row[4] ?? null),
-    primaryKey: Number(row[5] ?? 0) > 0
+    defaultValue: row[4] == null ? null : String(row[4]),
+    primaryKey: Number(row[5] ?? 0) > 0,
+    primaryKeyOrder: Number(row[5] ?? 0),
+    generated: Number(row[6] ?? 0) >= 2,
+    hidden: Number(row[6] ?? 0) === 1
   }));
 }
 
@@ -379,16 +442,34 @@ export function sqliteFilterWhere(columns: SqliteColumnInfo[], filter: string, f
   const value = filter.trim();
   if (!value) return "";
   const like = `%${value.replace(/[\\%_]/g, (match) => `\\${match}`)}%`;
-  const selectedColumns = filterColumn
-    ? columns.filter((column) => column.name === filterColumn)
-    : columns;
+  const selectedColumns = columns.filter((column) => !column.hidden && (!filterColumn || column.name === filterColumn));
   return selectedColumns.length
     ? ` WHERE ${selectedColumns.map((column) => `CAST(${quoteSqlIdentifier(column.name)} AS TEXT) LIKE ${quoteSqlLiteral(like)} ESCAPE '\\'`).join(" OR ")}`
-    : "";
+    : " WHERE 0";
+}
+
+function sqliteTableOrder(columns: SqliteColumnInfo[], sortColumn: string, sortDirection: "asc" | "desc", rowid: string | null) {
+  const sortedColumn = sortColumn ? columns.find((column) => !column.hidden && column.name === sortColumn) : undefined;
+  const direction = sortedColumn && sortDirection === "desc" ? "DESC" : "ASC";
+  const order = sortedColumn ? [quoteSqlIdentifier(sortedColumn.name)] : [];
+  if (rowid) {
+    order.push(rowid);
+  } else {
+    const primaryKey = columns.filter((column) => column.primaryKey && column !== sortedColumn)
+      .sort((first, second) => (first.primaryKeyOrder ?? 0) - (second.primaryKeyOrder ?? 0));
+    order.push(...primaryKey.map((column) => quoteSqlIdentifier(column.name)));
+  }
+  return order.length ? ` ORDER BY ${order.map((expression) => `${expression} ${direction}`).join(", ")}` : "";
+}
+
+function sqliteTableRowid(table: SqliteTableInfo, columns: SqliteColumnInfo[]) {
+  const identifier = table.type === "table" && !table.withoutRowid ? sqliteInternalRowidIdentifier(columns) : null;
+  // Qualification prevents SQLite from interpreting a missing quoted identifier as a string.
+  return identifier ? { identifier, expression: `${quoteSqlIdentifier(table.name)}.${quoteSqlIdentifier(identifier)}` } : null;
 }
 
 export function loadSqliteTableRows(
-  db: { exec: (sql: string) => Array<{ columns: string[]; values: SqliteValue[][] }> },
+  db: SqliteResultReader,
   table: SqliteTableInfo,
   columns: SqliteColumnInfo[],
   limit: number,
@@ -396,96 +477,222 @@ export function loadSqliteTableRows(
   filter: string,
   sortColumn: string,
   sortDirection: "asc" | "desc",
-  filterColumn = ""
+  filterColumn = "",
+  knownTotalRows?: number | null,
 ): SqliteDataSet {
   const tableName = quoteSqlIdentifier(table.name);
   const where = sqliteFilterWhere(columns, filter, filterColumn);
-  const orderBy = sortColumn && columns.some((column) => column.name === sortColumn)
-    ? ` ORDER BY ${quoteSqlIdentifier(sortColumn)} ${sortDirection === "desc" ? "DESC" : "ASC"}`
-    : "";
   const boundedLimit = Math.min(1000, Math.max(10, limit));
   const boundedOffset = Math.max(0, offset);
   const rowidAlias = sqliteRowidAlias(columns);
-  const rowidIdentifier = sqliteInternalRowidIdentifier(columns);
-  let totalRows: number | null = null;
-  try {
-    const countValue = db.exec(`SELECT COUNT(*) FROM ${tableName}${where}`)[0]?.values?.[0]?.[0];
-    totalRows = typeof countValue === "number" ? countValue : Number(countValue);
-    if (!Number.isFinite(totalRows)) totalRows = null;
-  } catch {
-    totalRows = null;
-  }
-  if (table.type === "table" && rowidIdentifier) {
+  const rowid = sqliteTableRowid(table, columns);
+  const visibleNames = columns.filter((column) => !column.hidden).map((column) => column.name);
+  let totalRows = knownTotalRows ?? null;
+  if (knownTotalRows === undefined) {
     try {
-      const result = db.exec(`SELECT ${quoteSqlIdentifier(rowidIdentifier)} AS ${quoteSqlIdentifier(rowidAlias)}, * FROM ${tableName}${where}${orderBy} LIMIT ${boundedLimit} OFFSET ${boundedOffset}`)[0];
-      if (result) {
-        const rowidIndex = result.columns.indexOf(rowidAlias);
-        return {
-          columns: result.columns.filter((_, index) => index !== rowidIndex),
-          values: result.values.map((row) => row.filter((_, index) => index !== rowidIndex)),
-          rowids: result.values.map((row) => {
-            const rowid = row[rowidIndex];
-            return typeof rowid === "number" ? rowid : rowid === null ? null : Number(rowid);
-          }),
-          editable: true,
-          message: totalRows === null ? `${result.values.length} rows` : `${result.values.length}/${totalRows} rows`,
-          totalRows
-        };
-      }
+      const countValue = readSqliteResults(db, `SELECT COUNT(*) FROM ${tableName}${where}`)[0]?.values?.[0]?.[0];
+      const count = countValue == null ? null : Number(countValue);
+      totalRows = Number.isSafeInteger(count) ? count : null;
     } catch {
-      // WITHOUT ROWID tables and some virtual tables fall through to read-only browsing.
+      totalRows = null;
     }
   }
-  const result = db.exec(`SELECT * FROM ${tableName}${where}${orderBy} LIMIT ${boundedLimit} OFFSET ${boundedOffset}`)[0];
+  if (rowid) {
+    try {
+      const orderBy = sqliteTableOrder(columns, sortColumn, sortDirection, rowid.expression);
+      const result = readSqliteResults(db, `SELECT ${rowid.expression} AS ${quoteSqlIdentifier(rowidAlias)}, * FROM ${tableName}${where}${orderBy} LIMIT ${boundedLimit} OFFSET ${boundedOffset}`)[0];
+      const rowidIndex = result?.columns.indexOf(rowidAlias) ?? -1;
+      const visibleColumns = result?.columns.filter((_, index) => index !== rowidIndex) ?? visibleNames;
+      const rows = result?.values ?? [];
+      const editable = (!result || rowidIndex >= 0) && !visibleColumns.some((name) => name.toLowerCase() === rowid.identifier);
+      return {
+        columns: visibleColumns,
+        values: rows.map((row) => row.filter((_, index) => index !== rowidIndex)),
+        rowids: rows.map((row) => {
+          const rowid = row[rowidIndex];
+          if (!editable) return null;
+          if (typeof rowid === "bigint") return String(rowid);
+          return typeof rowid === "number" && Number.isSafeInteger(rowid) ? rowid : null;
+        }),
+        editable,
+        message: totalRows === null ? `${rows.length} rows` : `${rows.length}/${totalRows} rows`,
+        totalRows
+      };
+    } catch {
+      // Some virtual tables do not expose an accessible rowid.
+    }
+  }
+  const orderBy = sqliteTableOrder(columns, sortColumn, sortDirection, null);
+  const keyColumns = table.withoutRowid ? columns.filter((column) => column.primaryKey)
+    .sort((first, second) => (first.primaryKeyOrder ?? 0) - (second.primaryKeyOrder ?? 0)) : [];
+  // Preserve the original SQLite bytes of TEXT keys, even when they cannot round-trip through Unicode.
+  const keyProjection = keyColumns.map(({ name }) => {
+    const column = quoteSqlIdentifier(name);
+    return `, CASE typeof(${column}) WHEN 'text' THEN CAST(${column} AS BLOB) END`;
+  }).join("");
+  const result = readSqliteResults(db, `SELECT *${keyProjection} FROM ${tableName}${where}${orderBy} LIMIT ${boundedLimit} OFFSET ${boundedOffset}`)[0];
+  const valueCount = (result?.columns.length ?? visibleNames.length + keyColumns.length) - keyColumns.length;
+  const names = result?.columns.slice(0, valueCount) ?? visibleNames;
+  const indexes = keyColumns.map(({ name }) => names.indexOf(name));
+  const primaryKeys = keyColumns.length && indexes.every((index) => index >= 0) ? result?.values.map((row) => {
+    const key: SqlitePrimaryKey = [];
+    for (const [index, column] of keyColumns.entries()) {
+      const value = row[indexes[index]];
+      const raw = row[valueCount + index];
+      if (value == null || (typeof value === "string" && !(raw instanceof Uint8Array))) return null;
+      key.push({ column: column.name, value, ...(typeof value === "string" && raw instanceof Uint8Array ? { textBytes: raw } : {}) });
+    }
+    return key;
+  }) ?? [] : undefined;
   return {
-    columns: result?.columns ?? [],
-    values: result?.values ?? [],
+    columns: names,
+    values: result?.values.map((row) => row.slice(0, valueCount)) ?? [],
     rowids: [],
-    editable: false,
+    ...(primaryKeys ? { primaryKeys } : {}),
+    editable: Boolean(primaryKeys),
     message: result ? (totalRows === null ? `${result.values.length} rows` : `${result.values.length}/${totalRows} rows`) : "",
     totalRows
   };
 }
 
-export function runSqliteQuery(db: {
-  exec: (sql: string) => Array<{ columns: string[]; values: SqliteValue[][] }>;
-  prepare?: (sql: string) => { getColumnNames: () => string[]; free: () => void };
-}, sql: string): SqliteDataSet {
-  const trimmed = sql.trim();
-  if (!trimmed) return sqliteEmptyDataSet();
-  const singleStatement = trimmed.replace(/;\s*$/, "");
-  const boundedRead = /^(?:SELECT|WITH)\b/i.test(singleStatement)
-    && !sqliteSqlIsMutating(singleStatement)
-    && !singleStatement.includes(";");
-  const query = boundedRead ? "SELECT * FROM (" + singleStatement + ") LIMIT 2001" : trimmed;
-  const results = db.exec(query);
-  const last = results[results.length - 1];
-  if (last) {
-    const truncated = boundedRead && last.values.length > 2000;
-    const values = truncated ? last.values.slice(0, 2000) : last.values;
-    return {
-      columns: last.columns,
-      values,
-      rowids: [],
-      editable: false,
-      message: String(values.length) + " rows",
-      totalRows: values.length,
-      truncated,
-    };
-  }
-  if (boundedRead && db.prepare) {
-    const statement = db.prepare(query);
-    try {
-      return { ...sqliteEmptyDataSet("0 rows"), columns: statement.getColumnNames(), totalRows: 0 };
-    } finally {
-      statement.free();
-    }
-  }
-  return sqliteEmptyDataSet("Statement executed");
+type SqliteQueryMode = "read" | "write" | "isolated";
+type SqliteQueryPlan = {
+  mode: SqliteQueryMode;
+  statements: Array<{ sql: string; mode: SqliteQueryMode }>;
+};
+
+const sqliteWriteCommands = new Set(["INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER", "REINDEX", "ANALYZE"]);
+const sqliteConnectionCommands = new Set(["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE", "ATTACH", "DETACH", "VACUUM"]);
+const sqliteArgumentInspectionPragmas = new Set([
+  "FOREIGN_KEY_CHECK", "FOREIGN_KEY_LIST", "INDEX_INFO", "INDEX_LIST", "INDEX_XINFO",
+  "INTEGRITY_CHECK", "QUICK_CHECK", "TABLE_INFO", "TABLE_XINFO", "TABLE_LIST"
+]);
+const sqliteInspectionPragmas = new Set([
+  "APPLICATION_ID", "COLLATION_LIST", "COMPILE_OPTIONS", "DATABASE_LIST", "ENCODING", "FOREIGN_KEYS",
+  "FREELIST_COUNT", "FUNCTION_LIST", "JOURNAL_MODE", "MODULE_LIST", "PAGE_COUNT", "PAGE_SIZE",
+  "PRAGMA_LIST", "QUERY_ONLY", "SCHEMA_VERSION", "USER_VERSION"
+]);
+
+function sqliteCommandIndex(tokens: string[]) {
+  if (tokens[0] !== "EXPLAIN") return 0;
+  return tokens[1] === "QUERY" && tokens[2] === "PLAN" ? 3 : 1;
 }
 
-export function sqliteSqlIsMutating(sql: string) {
-  return /\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|VACUUM|PRAGMA|ATTACH|DETACH|REINDEX)\b/i.test(sql);
+function sqliteStatementMode(tokens: string[]): SqliteQueryMode {
+  let command = sqliteCommandIndex(tokens);
+  const explain = command !== 0;
+  if (tokens[command] === "WITH") {
+    command += tokens[command + 1] === "RECURSIVE" ? 2 : 1;
+    while (true) {
+      command += 1; // CTE name
+      if (tokens[command] === "(") command += 2; // Optional column list
+      if (tokens[command++] !== "AS") return "read";
+      if (tokens[command] === "NOT") command += 1;
+      if (tokens[command] === "MATERIALIZED") command += 1;
+      if (tokens[command] !== "(") return "read";
+      command += 2; // CTE body
+      if (tokens[command] !== ",") break;
+      command += 1;
+    }
+  }
+
+  const verb = tokens[command];
+  if (verb === "PRAGMA") {
+    let name = command + 1;
+    if (tokens[name + 1] === ".") name += 2;
+    const pragma = tokens[name]?.replace(/^["'`\[]|["'`\]]$/g, "");
+    if (sqliteArgumentInspectionPragmas.has(pragma) && tokens[name + 1] !== "=") return "read";
+    if (sqliteInspectionPragmas.has(pragma) && tokens.length === name + 1) return "read";
+    // These are database header values which SQLite can roll back with the batch.
+    return !explain && (pragma === "USER_VERSION" || pragma === "APPLICATION_ID") ? "write" : "isolated";
+  }
+  // EXPLAIN only runs bytecode that reports the plan, except for prepare-time PRAGMAs above.
+  if (explain) return "read";
+  if (sqliteConnectionCommands.has(verb)) return "isolated";
+  return sqliteWriteCommands.has(verb) ? "write" : "read";
+}
+
+export function planSqliteQuery(sql: string): SqliteQueryPlan {
+  const statements: SqliteQueryPlan["statements"] = [];
+  let start = 0;
+  let depth = 0;
+  let tokens: string[] = [];
+  const pushStatement = (end: number) => {
+    if (tokens.length) statements.push({ sql: sql.slice(start, end), mode: sqliteStatementMode(tokens) });
+    start = end + 1;
+    tokens = [];
+  };
+  // Match escaped SQL quotes, identifiers, variables and comments before punctuation.
+  const lexemes = /\uFEFF|--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:''|[^'])*(?:'|$)|"(?:""|[^"])*(?:"|$)|`(?:``|[^`])*(?:`|$)|\[[^\]]*(?:\]|$)|\$[\w\u0080-\uffff]+(?:::[\w\u0080-\uffff]+)*(?:\([^\s)]*\))?|[:@][\w\u0080-\uffff]+|[\w$\u0080-\uffff]+|[^\s]/g;
+  for (const match of sql.matchAll(lexemes)) {
+    const value = match[0];
+    if (value === "\uFEFF" || value.startsWith("--") || value.startsWith("/*")) continue;
+    if (value === "(") {
+      if (depth++ === 0) tokens.push(value);
+      continue;
+    }
+    if (value === ")" && depth > 0) {
+      if (--depth === 0) tokens.push(value);
+      continue;
+    }
+    if (depth) continue;
+    if (value === ";") {
+      const command = sqliteCommandIndex(tokens);
+      const modifier = tokens[command + 1];
+      const object = tokens[command + (modifier === "TEMP" || modifier === "TEMPORARY" ? 2 : 1)];
+      const trigger = tokens[command] === "CREATE" && object === "TRIGGER";
+      if (!trigger || (tokens.at(-2) === ";" && tokens.at(-1) === "END")) {
+        pushStatement(match.index);
+        continue;
+      }
+    }
+    tokens.push(value.toUpperCase());
+  }
+  pushStatement(sql.length);
+  const mode = statements.some(statement => statement.mode === "isolated") ? "isolated"
+    : statements.some(statement => statement.mode === "write") ? "write" : "read";
+  return { mode, statements };
+}
+
+export function runSqliteQuery(db: Pick<Database, "prepare" | "run">, query: string | SqliteQueryPlan): SqliteDataSet {
+  const plan = typeof query === "string" ? planSqliteQuery(query) : query;
+  if (!plan.statements.length) return sqliteEmptyDataSet();
+  if (plan.statements.some(({ sql }) => sql.includes("\0"))) throw new Error("SQL contains a NUL character.");
+  const transactional = plan.mode === "write";
+  if (transactional) db.run("SAVEPOINT forensicspp_query_batch");
+  let result = sqliteEmptyDataSet("Statement executed");
+  try {
+    for (const command of plan.statements) {
+      const statement = db.prepare(command.sql);
+      try {
+        const columns = statement.getColumnNames();
+        const values: SqliteValue[][] = [];
+        let truncated = false;
+        while (statement.step()) {
+          if (values.length < 2000) values.push(statement.get(null, { useBigInt: true }).map(normalizeSqliteInteger));
+          else {
+            truncated = true;
+            // Read statements can stop here. Finish stepping through writes with RETURNING.
+            if (command.mode === "read") break;
+          }
+        }
+        if (columns.length) result = { ...sqliteEmptyDataSet(`${values.length} rows`), columns, values, totalRows: values.length, truncated };
+      } finally {
+        statement.free();
+      }
+    }
+    if (transactional) db.run("RELEASE forensicspp_query_batch");
+    return result;
+  } catch (error) {
+    if (transactional) {
+      try {
+        db.run("ROLLBACK TO forensicspp_query_batch; RELEASE forensicspp_query_batch");
+      } catch {
+        // SQLite may have already rolled back the transaction, for example on INSERT OR ROLLBACK.
+      }
+    }
+    throw error;
+  }
 }
 
 export function sqliteQueryHistoryToCsv(rows: SqliteQueryHistoryEntry[]) {
@@ -518,11 +725,13 @@ export function sqliteQueryTemplates(table: SqliteTableInfo | null, columns: Sql
   }
   const tableName = quoteSqlIdentifier(table.name);
   const timeColumn = columns.find((column) => /\b(ts|time|date|created|updated|modified|deleted|last|expires)\b/i.test(column.name))?.name ?? "";
+  const rowid = sqliteTableRowid(table, columns)?.expression;
+  const rowPrefix = rowid ? `${rowid}, ` : "";
   const templates: SqliteQueryTemplate[] = [
     {
       label: "Preview current table",
-      sql: `SELECT rowid, * FROM ${tableName} LIMIT 100;`,
-      detail: "带 rowid 预览当前表，便于定位可编辑记录。",
+      sql: `SELECT ${rowPrefix}* FROM ${tableName} LIMIT 100;`,
+      detail: "预览当前表记录。",
       level: "info"
     },
     {
@@ -541,7 +750,7 @@ export function sqliteQueryTemplates(table: SqliteTableInfo | null, columns: Sql
   if (timeColumn) {
     templates.push({
       label: "Timeline candidates",
-      sql: `SELECT rowid, ${quoteSqlIdentifier(timeColumn)}, * FROM ${tableName} WHERE ${quoteSqlIdentifier(timeColumn)} IS NOT NULL ORDER BY ${quoteSqlIdentifier(timeColumn)} DESC LIMIT 200;`,
+      sql: `SELECT ${rowPrefix}${quoteSqlIdentifier(timeColumn)}, * FROM ${tableName} WHERE ${quoteSqlIdentifier(timeColumn)} IS NOT NULL ORDER BY ${quoteSqlIdentifier(timeColumn)} DESC LIMIT 200;`,
       detail: `按疑似时间字段 ${timeColumn} 排序，辅助时间线分析。`,
       level: "info"
     });
@@ -549,8 +758,36 @@ export function sqliteQueryTemplates(table: SqliteTableInfo | null, columns: Sql
   return templates;
 }
 
+type SqliteTableExportScope = {
+  filter: string;
+  sortColumn: string;
+  sortDirection: "asc" | "desc";
+  filterColumn: string;
+  limit: number;
+};
+
+function sqliteTableExportSelect(
+  db: SqliteResultReader,
+  table: SqliteTableInfo,
+  columns: SqliteColumnInfo[],
+  { filter, sortColumn, sortDirection, filterColumn, limit }: SqliteTableExportScope,
+) {
+  const tableName = quoteSqlIdentifier(table.name);
+  const where = sqliteFilterWhere(columns, filter, filterColumn);
+  let rowid = sqliteTableRowid(table, columns)?.expression ?? null;
+  if (rowid) {
+    try {
+      readSqliteResults(db, `SELECT ${rowid} FROM ${tableName} LIMIT 0`);
+    } catch {
+      rowid = null;
+    }
+  }
+  const orderBy = sqliteTableOrder(columns, sortColumn, sortDirection, rowid);
+  return `SELECT * FROM ${tableName}${where}${orderBy} LIMIT ${limit + 1}`;
+}
+
 export function loadSqliteTableRowsForExport(
-  db: { exec: (sql: string) => Array<{ columns: string[]; values: SqliteValue[][] }> },
+  db: SqliteResultReader,
   table: SqliteTableInfo,
   columns: SqliteColumnInfo[],
   filter: string,
@@ -559,40 +796,151 @@ export function loadSqliteTableRowsForExport(
   maxRows = 50000,
   filterColumn = ""
 ): SqliteDataSet {
-  const tableName = quoteSqlIdentifier(table.name);
-  const where = sqliteFilterWhere(columns, filter, filterColumn);
-  const orderBy = sortColumn && columns.some((column) => column.name === sortColumn)
-    ? ` ORDER BY ${quoteSqlIdentifier(sortColumn)} ${sortDirection === "desc" ? "DESC" : "ASC"}`
-    : "";
-  const result = db.exec(`SELECT * FROM ${tableName}${where}${orderBy} LIMIT ${Math.max(1, maxRows)}`)[0];
+  const limit = Math.max(1, maxRows);
+  const result = readSqliteResults(db, sqliteTableExportSelect(db, table, columns, { filter, sortColumn, sortDirection, filterColumn, limit }))[0];
+  const truncated = (result?.values.length ?? 0) > limit;
+  const values = truncated && result ? result.values.slice(0, limit) : result?.values ?? [];
   return {
-    columns: result?.columns ?? [],
-    values: result?.values ?? [],
+    columns: result?.columns ?? columns.filter((column) => !column.hidden).map((column) => column.name),
+    values,
     rowids: [],
     editable: false,
-    message: result ? `${result.values.length} exported row(s)${table.rows && table.rows > maxRows ? `; capped at ${maxRows}` : ""}` : "",
-    totalRows: result?.values.length ?? 0
+    message: result ? `${values.length} exported row(s)` : "",
+    totalRows: values.length,
+    truncated,
   };
+}
+
+const waitForCsvTurn = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+
+export async function exportSqliteTableCsv(
+  db: SqliteResultReader & Pick<Database, "prepare">,
+  table: SqliteTableInfo,
+  columns: SqliteColumnInfo[],
+  scope: SqliteTableExportScope,
+  signal: AbortSignal,
+  onProgress: (rows: number) => void,
+) {
+  // Show the export controls before preparing or stepping the statement.
+  await waitForCsvTurn();
+  signal.throwIfAborted();
+  const statement = db.prepare(sqliteTableExportSelect(db, table, columns, scope));
+  const release = () => statement.free();
+  // A write or a database replacement can abort between turns. Release the
+  // cursor immediately so the next operation can use or close the database.
+  signal.addEventListener("abort", release, { once: true });
+  try {
+    const parts: Blob[] = [];
+    let chunk = [sqliteCsvHeader(statement.getColumnNames())];
+    let chunkLength = chunk[0].length;
+    let rows = 0;
+    let truncated = false;
+    let turnStarted = performance.now();
+    let turnRows = 0;
+    while (statement.step()) {
+      if (rows === scope.limit) {
+        truncated = true;
+        break;
+      }
+      const row = sqliteCsvRow(statement.get(null, { useBigInt: true }));
+      chunk.push(row);
+      chunkLength += row.length;
+      rows += 1;
+      turnRows += 1;
+      if (chunkLength >= 128 * 1024) {
+        parts.push(new Blob([chunk.join("")]));
+        chunk = [];
+        chunkLength = 0;
+      }
+      if (turnRows >= 1024 || performance.now() - turnStarted >= 8) {
+        onProgress(rows);
+        await waitForCsvTurn();
+        signal.throwIfAborted();
+        turnStarted = performance.now();
+        turnRows = 0;
+      }
+    }
+    if (chunk.length) parts.push(new Blob([chunk.join("")]));
+    return { blob: new Blob(parts, { type: "text/csv;charset=utf-8" }), rows, truncated };
+  } finally {
+    signal.removeEventListener("abort", release);
+    if (!signal.aborted) release();
+  }
+}
+
+export function sqlitePrimaryKeyJson(primaryKey: SqlitePrimaryKey) {
+  return sqliteRowJsonPayload(primaryKey.map(({ column }) => column), primaryKey.map(({ value }) => value));
+}
+
+export function sqliteRowTarget(data: SqliteDataSet, rowIndex: number): SqliteRowTarget | null {
+  const rowid = data.rowids[rowIndex];
+  if (rowid != null) return { rowid };
+  const primaryKey = data.primaryKeys?.[rowIndex];
+  return primaryKey ? { rowid: null, primaryKey } : null;
+}
+
+export function sqliteRowTargetKey(target: SqliteRowTarget) {
+  if (target.rowid != null) return `rowid:${target.rowid}`;
+  return JSON.stringify(target.primaryKey.map(({ column, value, textBytes }) => [
+    column, textBytes ? { textHex: bytesToHex(textBytes) } : sqliteJsonValue(value)
+  ]));
+}
+
+export function sqliteRowWhere(target: SqliteRowTarget, columns: SqliteColumnInfo[]) {
+  if (target.rowid != null) {
+    const rowid = sqliteInternalRowidIdentifier(columns);
+    if (!rowid) return null;
+    return { sql: `${quoteSqlIdentifier(rowid)} = CAST(? AS INTEGER)`, params: [target.rowid] };
+  }
+  if (!target.primaryKey.length) return null;
+  const params: SqlValue[] = [];
+  const expressions = target.primaryKey.map(({ column, value, textBytes }) => {
+    const identifier = quoteSqlIdentifier(column);
+    if (textBytes) {
+      params.push(textBytes);
+      return `typeof(${identifier}) = 'text' AND CAST(${identifier} AS BLOB) = ?`;
+    }
+    if (typeof value === "bigint") {
+      params.push(String(value));
+      return `${identifier} = CAST(? AS INTEGER)`;
+    }
+    params.push(value);
+    return `${identifier} = ?`;
+  });
+  return { sql: expressions.join(" AND "), params };
+}
+
+export function sqliteSelectedRowIndex(data: SqliteDataSet, selectedCell: Pick<SqliteCellSelection, "rowid" | "primaryKey" | "rowIndex">) {
+  const { rowid, primaryKey, rowIndex } = selectedCell;
+  if (rowid != null) return data.rowids.indexOf(rowid);
+  if (primaryKey) {
+    const key = sqliteRowTargetKey({ rowid: null, primaryKey });
+    return data.primaryKeys?.findIndex((candidate) => candidate != null && sqliteRowTargetKey({ rowid: null, primaryKey: candidate }) === key) ?? -1;
+  }
+  return sqliteRowTarget(data, rowIndex) === null ? rowIndex : -1;
 }
 
 export function sqliteSelectedRowJson(data: SqliteDataSet, selectedCell: SqliteCellSelection | null) {
   if (!selectedCell) return "";
-  const row = data.values[selectedCell.rowIndex];
+  const rowIndex = sqliteSelectedRowIndex(data, selectedCell);
+  const row = data.values[rowIndex];
   if (!row) return "";
-  const payload = Object.fromEntries(data.columns.map((column, index) => [column, displaySqliteValue(row[index] ?? null)]));
-  return JSON.stringify({ rowid: selectedCell.rowid, rowIndex: selectedCell.rowIndex + 1, values: payload }, null, 2);
+  const payload = sqliteRowJsonPayload(data.columns, row);
+  return JSON.stringify({ rowid: selectedCell.rowid, ...(selectedCell.primaryKey ? { primaryKey: sqlitePrimaryKeyJson(selectedCell.primaryKey) } : {}), rowIndex: rowIndex + 1, values: payload }, null, 2);
 }
 
 export function sqliteSelectedRowData(data: SqliteDataSet, selectedCell: SqliteCellSelection | null): SqliteDataSet | null {
   if (!selectedCell) return null;
-  const row = data.values[selectedCell.rowIndex];
+  const rowIndex = sqliteSelectedRowIndex(data, selectedCell);
+  const row = data.values[rowIndex];
   if (!row) return null;
   return {
     columns: data.columns,
     values: [row],
     rowids: [selectedCell.rowid],
+    ...(selectedCell.primaryKey ? { primaryKeys: [selectedCell.primaryKey] } : {}),
     editable: false,
-    message: `row ${selectedCell.rowIndex + 1}`,
+    message: `row ${rowIndex + 1}`,
     totalRows: 1
   };
 }
@@ -631,7 +979,7 @@ export function sqliteReportText(info: {
     ...info.objects.slice(0, 160).map((object) => `- ${object.type} ${object.name} table=${object.tblName || "--"} rootpage=${object.rootpage ?? "--"}${object.risk.length ? ` review=${object.risk.join(", ")}` : ""}`),
     "",
     `## Current Table: ${info.selectedTable || "--"}`,
-    ...info.columns.map((column) => `- ${column.name}: ${column.type || "--"} not_null=${column.notNull ? "yes" : "no"} pk=${column.primaryKey ? "yes" : "no"} default=${column.defaultValue}`),
+    ...info.columns.map((column) => `- ${column.name}: ${column.type || "--"} not_null=${column.notNull ? "yes" : "no"} pk=${column.primaryKey ? "yes" : "no"} default=${column.defaultValue ?? "--"}`),
     "",
     "## Column Profile",
     ...(info.profiles.length

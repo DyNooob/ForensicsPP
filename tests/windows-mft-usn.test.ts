@@ -22,6 +22,9 @@
 import { describe, expect, it } from "vitest";
 import { analyzeWindowsArtifact } from "../src/features/windows/analyzer";
 
+const sampleTime = "2026-01-01T00:00:00.000Z";
+const sampleFiletime = (11644473600000n + BigInt(Date.parse(sampleTime))) * 10000n;
+
 function setU64(view: DataView, offset: number, value: bigint) { view.setBigUint64(offset, value, true); }
 
 function syntheticMftRecord(size = 1024) {
@@ -37,7 +40,8 @@ function syntheticMftRecord(size = 1024) {
   const value = attr + 24, name = "test.txt", nameBytes = new TextEncoder().encode(name.split("").join("\u0000") + "\u0000");
   const valueLength = 66 + name.length * 2, attrLength = 112;
   view.setUint32(attr, 0x30, true); view.setUint32(attr + 4, attrLength, true); bytes[attr + 8] = 0; view.setUint32(attr + 16, valueLength, true); view.setUint16(attr + 20, 24, true);
-  setU64(view, value, 5n); bytes[value + 64] = name.length; bytes[value + 65] = 1; bytes.set(nameBytes.subarray(0, name.length * 2), value + 66);
+  setU64(view, value, 5n); setU64(view, value + 8, sampleFiletime);
+  bytes[value + 64] = name.length; bytes[value + 65] = 1; bytes.set(nameBytes.subarray(0, name.length * 2), value + 66);
   view.setUint32(attr + attrLength, 0xffffffff, true);
   return bytes;
 }
@@ -46,6 +50,7 @@ function syntheticUsn() {
   const name = "alpha.txt"; const nameBytes = new TextEncoder().encode(name.split("").join("\u0000") + "\u0000");
   const length = 60 + name.length * 2; const bytes = new Uint8Array(length); const view = new DataView(bytes.buffer);
   view.setUint32(0, length, true); view.setUint16(4, 2, true); setU64(view, 8, 42n); setU64(view, 16, 5n); setU64(view, 24, 99n);
+  setU64(view, 32, sampleFiletime);
   view.setUint32(40, 0x100 | 0x80000000, true); view.setUint32(52, 0x20, true); view.setUint16(56, name.length * 2, true); view.setUint16(58, 60, true); bytes.set(nameBytes.subarray(0, name.length * 2), 60);
   return bytes;
 }
@@ -54,14 +59,19 @@ describe("NTFS Windows artifacts", () => {
   it("parses MFT FILE records after update-sequence fixup", () => {
     const result = analyzeWindowsArtifact(syntheticMftRecord(), "$MFT");
     expect(result.artifactType).toBe("NTFS $MFT");
-    expect(result.records?.[0]).toMatchObject({ kind: "MFT", fields: { Record: "42", Filename: "test.txt", "Parent record": "5" } });
+    expect(result.records?.[0]).toMatchObject({ kind: "MFT", fields: { Record: "42", Filename: "test.txt", "Parent record": "5" },
+      sourceRange: { offset: 0, length: 1024 } });
+    expect(result.timeline[0]).toMatchObject({ iso: sampleTime, recordId: result.records?.[0].id });
   });
 
   it("parses USN v2 records and reason flags", () => {
-    const result = analyzeWindowsArtifact(syntheticUsn(), "$UsnJrnl:$J");
+    const bytes = syntheticUsn();
+    const result = analyzeWindowsArtifact(bytes, "$UsnJrnl:$J");
     expect(result.artifactType).toBe("NTFS $UsnJrnl:$J");
-    expect(result.records?.[0]).toMatchObject({ kind: "USN v2", fields: { Name: "alpha.txt", "File reference": "42", USN: "99" } });
+    expect(result.records?.[0]).toMatchObject({ kind: "USN v2", fields: { Name: "alpha.txt", "File reference": "42", USN: "99" },
+      sourceRange: { offset: 0, length: bytes.length } });
     expect(result.records?.[0].fields.Reason).toContain("FILE_CREATE");
+    expect(result.timeline[0]).toMatchObject({ iso: sampleTime, recordId: result.records?.[0].id });
   });
 
   it("recognizes a single 4 KiB MFT slot and never updates source bytes during fixup", () => {

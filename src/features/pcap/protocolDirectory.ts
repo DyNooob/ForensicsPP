@@ -82,6 +82,8 @@ export function filterPcapProtocols(capture: Pick<PcapInfo, "httpItems" | "dnsIt
       item.packetNo, item.type, item.source, item.destination, item.sni, item.negotiatedVersion,
       item.alpn.join(" "), item.ja3, item.ja3s, item.ja3Hash, item.ja3sHash,
       ...item.certificates.flatMap((certificate) => [certificate.sha256, certificate.subject, certificate.issuer, certificate.serial]),
-    ].join(" ").toLowerCase().includes(query)),
+    ].join(" ").toLowerCase().includes(query) || item.certificates.some(({ subject, issuer }) =>
+      // Accept the original name punctuation as well as the escaped display text.
+      [subject, issuer].some((name) => name?.replace(/\\([\\",+=<>;# ])/g, "$1").toLowerCase().includes(query)))),
   };
 }

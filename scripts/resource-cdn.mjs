@@ -43,14 +43,6 @@ export async function prepareResourceCdn(root) {
     await writeFile(join(root, "assets", name), `${banner}\n// Same-origin module worker bridge.\nimport ${JSON.stringify(`${base}/assets/${payload}`)};\n`);
     bridges.push(`assets/${name}`);
   }
-  // CyberChef is a complete document on the CDN. Only a readiness signal is
-  // sent to its parent; no input, output or evidence crosses this channel.
-  const config = JSON.parse(await readFile(new URL("../src/config/cyberchef.json", import.meta.url), "utf8"));
-  const chefPath = join(root, config.entry);
-  let chef = await readFile(chefPath, "utf8");
-  const signal = `<script>(()=>{let sent=false;const ready=()=>{if(sent||!document.getElementById("input-text"))return;sent=true;observer.disconnect();const target=new URL(document.referrer||location.href).origin;parent.postMessage("forensicspp:cyberchef-ready",target);};const observer=new MutationObserver(ready);observer.observe(document.documentElement,{childList:true,subtree:true});addEventListener("load",ready);ready();})();</script>`;
-  chef = chef.replace("</body>", `${signal}</body>`);
-  await writeFile(chefPath, chef);
   await writeFile(join(root, "resource-cdn.json"), JSON.stringify({ base, bridges }, null, 2));
   console.log(`Full resource CDN: ${base}; ${bridges.length} same-origin worker bridges`);
 }

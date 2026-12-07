@@ -91,7 +91,8 @@ describe("Windows Prefetch", () => {
     expect(result.rows).toContainEqual(["Run count", "14"]);
     expect(result.timeline).toHaveLength(entries);
     expect(result.timeline[0]).toMatchObject({ iso: TIME, epochMs: Date.parse(TIME) });
-    expect(result.records?.[0]).toMatchObject({ fields: { Name: path, Offset: "0x" + namesOffset.toString(16).toUpperCase() } });
+    expect(result.records?.[0]).toMatchObject({ fields: { Name: path, Offset: "0x" + namesOffset.toString(16).toUpperCase() },
+      sourceRange: { offset: namesOffset, length: path.length * 2 } });
     expect(result.coverage?.status).toBe("structural");
   });
 
@@ -106,6 +107,7 @@ describe("Windows Prefetch", () => {
     const result = analyzeWindowsArtifact(fixture, "HELLO.pf");
     expect(result.timeline.map(({ iso }) => iso)).toEqual([TIME, STALE_TIME]);
     expect(result.records?.[0].fields["Expanded offset"]).toBe("0x" + first.namesOffset.toString(16).toUpperCase());
+    expect(result.records?.[0].sourceRange).toBeUndefined();
     expect(result.records?.[0].fields.Offset).toBeUndefined();
     fixture[fixture.length - 1] ^= 1;
     const corrupted = analyzeWindowsArtifact(fixture, "HELLO.pf");

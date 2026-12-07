@@ -346,6 +346,7 @@ async function createFileToolFixtures() {
   const windowsPath = join(dir, "POWERSHELL.EXE-12345678.pf");
   const pcapPath = join(dir, "layout-traffic.pcap");
   const pdfPath = join(dir, "layout-document.pdf");
+  const docxPath = join(dir, "layout-document.docx");
   const browserHistoryPath = join(dir, "History");
   const hivePath = join(dir, "LAYOUT.DAT");
   const diskPath = join(dir, "layout-disk.img");
@@ -475,6 +476,11 @@ async function createFileToolFixtures() {
   });
   await writeFile(pcapPath, makeClassicPcap([requestFrame, responseFrame]));
   await writeFile(pdfPath, createAuditPdf());
+  await writeFile(docxPath, zipSync({
+    "[Content_Types].xml": strToU8('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>'),
+    "word/document.xml": strToU8('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>'),
+    [`word/layout-${"long-unbroken-part".repeat(12)}.xml`]: strToU8("<part/>"),
+  }));
   const browserDb = spawn("sqlite3", [browserHistoryPath], { stdio: ["pipe", "ignore", "pipe"] });
   browserDb.stdin.end(`
     CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, typed_count INTEGER);
@@ -493,7 +499,7 @@ async function createFileToolFixtures() {
     browserDb.on("close", (code) => code === 0 ? resolve() : reject(new Error(message)));
   });
 
-  return { dir, pngPath, qrPath, archivePath, binaryPath, windowsPath, pcapPath, pdfPath, browserHistoryPath,
+  return { dir, pngPath, qrPath, archivePath, binaryPath, windowsPath, pcapPath, pdfPath, docxPath, browserHistoryPath,
     hivePath, diskPath, memoryPath, evtxPath: join(process.cwd(), "tests/fixtures/Application.evtx") };
 }
 
@@ -504,11 +510,16 @@ function wait(ms) {
 async function waitForRuntimeValue(client, expression, timeout = 8000) {
   const started = Date.now();
   while (Date.now() - started < timeout) {
-    const result = await client.send("Runtime.evaluate", {
-      expression,
-      returnByValue: true
-    });
-    if (result.result.value) return true;
+    try {
+      const result = await client.send("Runtime.evaluate", {
+        expression,
+        returnByValue: true
+      });
+      if (result.result.value) return true;
+    } catch (error) {
+      // A document reload briefly leaves the same DevTools target without an execution context.
+      if (!(error instanceof Error) || !/Inspected target navigated or closed|Cannot find (?:default )?execution context|Execution context was destroyed/i.test(error.message)) throw error;
+    }
     await wait(180);
   }
   return false;
@@ -536,14 +547,22 @@ function createCdpClient(webSocketDebuggerUrl) {
   ws.addEventListener("message", (event) => {
     const message = JSON.parse(event.data);
     if (!message.id || !pending.has(message.id)) return;
-    const { resolve, reject } = pending.get(message.id);
+    const { method, resolve, reject, deadline } = pending.get(message.id);
     pending.delete(message.id);
-    if (message.error) reject(new Error(JSON.stringify(message.error)));
+    clearTimeout(deadline);
+    if (message.error) reject(new Error(`${method}: ${message.error.message}`));
     else resolve(message.result);
   });
 
   const opened = new Promise((resolve) => {
     ws.addEventListener("open", resolve, { once: true });
+  });
+  ws.addEventListener("close", () => {
+    for (const { method, reject, deadline } of pending.values()) {
+      clearTimeout(deadline);
+      reject(new Error(`DevTools connection closed during ${method}`));
+    }
+    pending.clear();
   });
 
   return {
@@ -552,8 +571,16 @@ function createCdpClient(webSocketDebuggerUrl) {
     },
     send(method, params = {}) {
       return new Promise((resolve, reject) => {
+        if (ws.readyState !== WebSocket.OPEN) {
+          reject(new Error(`DevTools is disconnected before ${method}`));
+          return;
+        }
         const nextId = ++id;
-        pending.set(nextId, { resolve, reject });
+        const deadline = setTimeout(() => {
+          pending.delete(nextId);
+          reject(new Error(`DevTools timed out during ${method}`));
+        }, 25_000);
+        pending.set(nextId, { method, resolve, reject, deadline });
         ws.send(JSON.stringify({ id: nextId, method, params }));
       });
     },
@@ -824,7 +851,7 @@ async function clickRuntimeButton(client, expression, readyExpression) {
 async function stopChrome(chrome) {
   if (chrome.exitCode !== null || chrome.signalCode) return;
   await new Promise((resolve) => {
-    const timer = setTimeout(resolve, 1500);
+    const timer = setTimeout(() => chrome.kill("SIGKILL"), 1500);
     chrome.once("exit", () => {
       clearTimeout(timer);
       resolve();
@@ -835,26 +862,6 @@ async function stopChrome(chrome) {
 }
 
 async function auditConsentBar(client) {
-  await client.send("Runtime.evaluate", {
-    expression: `new Promise((resolve) => {
-      window.dispatchEvent(new Event("forensicspp:storage-cleared"));
-      const request = indexedDB.open("forensicspp-workspaces", 1);
-      request.onerror = () => resolve(false);
-      request.onsuccess = () => {
-        const database = request.result;
-        if (!database.objectStoreNames.contains("tool-sessions")) {
-          database.close();
-          resolve(false);
-          return;
-        }
-        const transaction = database.transaction("tool-sessions", "readwrite");
-        transaction.objectStore("tool-sessions").delete("app-state:forensicspp:legal.acceptedVersion");
-        transaction.oncomplete = () => { database.close(); resolve(true); };
-        transaction.onerror = () => { database.close(); resolve(false); };
-      };
-    })`,
-    awaitPromise: true
-  });
   await loadToolState(client, "home", { cleanHome: true, legalAccepted: "2026-10-13-v4" });
   await waitForRuntimeValue(
     client,
@@ -1030,7 +1037,7 @@ async function auditReporter(client) {
     returnByValue: true
   });
   await client.send("Runtime.evaluate", {
-    expression: `document.querySelector('.reporter-panel .modal-close-button')?.click();`,
+    expression: `document.querySelector('.reporter-panel .ant-modal-close')?.click();`,
     awaitPromise: true
   });
   await wait(220);
@@ -1070,7 +1077,7 @@ async function auditReporter(client) {
     returnByValue: true
   });
   await client.send("Runtime.evaluate", {
-    expression: `document.querySelector('.reporter-panel .modal-close-button')?.click();`,
+    expression: `document.querySelector('.reporter-panel .ant-modal-close')?.click();`,
     awaitPromise: true
   });
   await wait(220);
@@ -1447,7 +1454,9 @@ async function auditLoadedSqlite(client) {
       expression: `document.querySelector('.sqlite-browse-table tbody tr')?.querySelectorAll('td')?.[4]?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`,
       awaitPromise: true
     });
-    const editModePrompted = await waitForRuntimeValue(client, "document.body.textContent.includes('请先开启编辑模式')", 3000);
+    const readOnlyInspectorOpened = await waitForRuntimeValue(client, "Boolean(document.querySelector('.sqlite-row-inspector .sqlite-inspected-fields'))", 3000);
+    await client.send("Runtime.evaluate", { expression: "document.querySelector('.sqlite-row-inspector .ant-modal-close')?.click()" });
+    const readOnlyInspectorClosed = await waitForRuntimeValue(client, "!document.querySelector('.sqlite-row-inspector .sqlite-inspected-fields')", 3000);
     await client.send("Runtime.evaluate", {
       expression: `document.querySelector('.sqlite-edit-mode .ant-switch')?.click()`,
       awaitPromise: true
@@ -1462,7 +1471,7 @@ async function auditLoadedSqlite(client) {
     await client.send("Runtime.evaluate", {
       expression: `(() => {
         const input = document.querySelector('.sqlite-inline-cell-editor');
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
         if (input && setter) {
           setter.call(input, '已更新名称');
           input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1508,10 +1517,15 @@ async function auditLoadedSqlite(client) {
     });
     await waitForRuntimeValue(client, "Boolean(document.querySelector('.sqlite-inline-cell-editor'))", 5000);
     await client.send("Runtime.evaluate", {
-      expression: `(() => { const input = document.querySelector('.sqlite-inline-cell-editor'); const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set; if (input && setter) { setter.call(input, '二次修改'); input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); } })()`,
+      expression: `(() => { const input = document.querySelector('.sqlite-inline-cell-editor'); const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set; if (input && setter) { setter.call(input, '二次修改'); input.dispatchEvent(new Event('input', { bubbles: true })); } })()`,
       awaitPromise: true
     });
-    await waitForRuntimeValue(client, "document.querySelector('.sqlite-browse-table tbody')?.textContent.includes('二次修改')", 5000);
+    await waitForRuntimeValue(client, "document.querySelector('.sqlite-inline-cell-editor')?.value === '二次修改'", 5000);
+    await client.send("Runtime.evaluate", {
+      expression: `document.querySelector('.sqlite-inline-cell-editor')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`,
+      awaitPromise: true
+    });
+    const secondEditSaved = await waitForRuntimeValue(client, "document.querySelector('.sqlite-browse-table tbody')?.textContent.includes('二次修改')", 5000);
     await wait(900);
     await client.send("Page.reload", { ignoreCache: true });
     await waitForRuntimeValue(client, "document.querySelector('.page-title')?.textContent.includes('SQLite')", 8000);
@@ -1567,7 +1581,10 @@ async function auditLoadedSqlite(client) {
       expression: `[...document.querySelectorAll('.sqlite-simple-sql-panel button')].find((button) => (button.textContent || '').includes('运行 SQL'))?.click()`,
       awaitPromise: true
     });
-    const sqlQueryPassed = await waitForRuntimeValue(client, "document.querySelector('.sqlite-query-table tbody')?.textContent.trim() === '3'", 5000);
+    const sqlQueryPassed = await waitForRuntimeValue(client, `(() => {
+      const cells = document.querySelectorAll('.sqlite-query-table tbody td');
+      return cells.length === 1 && cells[0].textContent.trim() === '3';
+    })()`, 5000);
     await client.send("Runtime.evaluate", {
       expression: `[...document.querySelectorAll('.sqlite-page-tabs button')].find((button) => (button.textContent || '').trim() === '浏览')?.click()`,
       awaitPromise: true
@@ -1598,13 +1615,14 @@ async function auditLoadedSqlite(client) {
           id: "sqlite-loaded",
           ok: Boolean(containerRect && tableRect && scrollRect)
             && ${JSON.stringify(cellSelected)}
-            && ${JSON.stringify(editModePrompted)}
+            && ${JSON.stringify(readOnlyInspectorOpened && readOnlyInspectorClosed)}
             && ${JSON.stringify(cellEditorReady)}
             && ${JSON.stringify(cellEditSaved)}
             && ${JSON.stringify(toolStateRetained)}
             && ${JSON.stringify(sessionRestored)}
             && ${JSON.stringify(changesPageReady)}
             && ${JSON.stringify(exportedBaselineSaved)}
+            && ${JSON.stringify(secondEditSaved)}
             && ${JSON.stringify(secondEditRestored)}
             && ${JSON.stringify(discardPromptReady)}
             && ${JSON.stringify(baselineRestorePassed)}
@@ -1622,13 +1640,15 @@ async function auditLoadedSqlite(client) {
           badWritingCount: badWriting.length,
           pinchedCount: pinched.length,
           cellSelected: ${JSON.stringify(cellSelected)},
-          editModePrompted: ${JSON.stringify(editModePrompted)},
+          readOnlyInspectorOpened: ${JSON.stringify(readOnlyInspectorOpened)},
+          readOnlyInspectorClosed: ${JSON.stringify(readOnlyInspectorClosed)},
           cellEditorReady: ${JSON.stringify(cellEditorReady)},
           cellEditSaved: ${JSON.stringify(cellEditSaved)},
           toolStateRetained: ${JSON.stringify(toolStateRetained)},
           sessionRestored: ${JSON.stringify(sessionRestored)},
           changesPageReady: ${JSON.stringify(changesPageReady)},
           exportedBaselineSaved: ${JSON.stringify(exportedBaselineSaved)},
+          secondEditSaved: ${JSON.stringify(secondEditSaved)},
           secondEditRestored: ${JSON.stringify(secondEditRestored)},
           discardPromptReady: ${JSON.stringify(discardPromptReady)},
           baselineRestorePassed: ${JSON.stringify(baselineRestorePassed)},
@@ -1881,7 +1901,7 @@ const loadedFileToolStates = [
   { tool: "pcap", selector: ".pcap-workbench input[type=file]", readyClass: ".pcap-workbench.has-pcap", path: "pcapPath" },
   { tool: "browserartifacts", selector: ".browser-artifact-workbench input[type=file]", readyClass: ".browser-artifact-results-panel", path: "browserHistoryPath", action: ["开始解析", "Parse data"] },
   { tool: "evtx", selector: ".evtx-workbench input[type=file]", readyClass: ".evtx-results-panel", path: "evtxPath", action: ["解析日志", "Parse logs"] },
-  { tool: "documentforensics", selector: ".document-forensics-workbench input[type=file]", readyClass: ".document-forensics-results", path: "pdfPath", action: ["检查文档", "Inspect document"] }
+  { tool: "documentforensics", selector: ".document-forensics-workbench input[type=file]", readyClass: ".document-forensics-results", path: "docxPath", action: ["检查文档", "Inspect document"] }
 ];
 
 async function auditLoadedFileTools(client, selectedTools = null, retainFixture = false) {
@@ -2035,7 +2055,61 @@ async function auditLoadedFileTools(client, selectedTools = null, retainFixture 
           });
           await wait(200);
           const modeAudit = await client.send("Runtime.evaluate", { expression: visiblePanelAuditExpression(state.tool), returnByValue: true });
-          modes.push({ label: choice.label, clicked: Boolean(clicked.result.value), ...modeAudit.result.value });
+          const mode = { label: choice.label, clicked: Boolean(clicked.result.value), ...modeAudit.result.value };
+          if (width <= 600 && ["image", "binary", "browserartifacts", "evtx", "documentforensics"].includes(state.tool)) {
+            const tables = await client.send("Runtime.evaluate", {
+              expression: `(() => [...document.querySelectorAll(".tool-retained-view:not([hidden]) .table-scroll:has(.data-table)")].filter((scroll) => scroll.clientWidth).map((scroll) => ({
+                width: scroll.clientWidth,
+                tableWidth: scroll.scrollWidth,
+                rows: scroll.querySelectorAll("tbody tr").length,
+              })))()`,
+              returnByValue: true
+            });
+            mode.tables = tables.result.value;
+            mode.responsiveTableFits = mode.tables.every((table) => table.tableWidth <= table.width + 1);
+            const detail = { browserartifacts: ".browser-artifact-detail", evtx: ".evtx-event-detail" }[state.tool];
+            if (detail) {
+              const item = await client.send("Runtime.evaluate", {
+                expression: `(() => {
+                  const sourceSelector = ".browser-artifact-source-link, .evtx-source-link";
+                  const button = document.querySelector(".forensic-record-link[aria-pressed], " + sourceSelector);
+                  button?.focus();
+                  if (!button || document.activeElement !== button) return null;
+                  return button.matches(sourceSelector) ? "source" : "record";
+                })()`,
+                returnByValue: true
+              });
+              if (item.result.value) {
+                const source = item.result.value === "source";
+                const sourceDialog = source && state.tool === "browserartifacts";
+                const sourceTarget = sourceDialog ? ".browser-artifact-source-modal" : ".evtx-filter-row input";
+                const target = source ? sourceTarget : detail;
+                await client.send("Input.dispatchKeyEvent", {
+                  type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r", unmodifiedText: "\r"
+                });
+                await client.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+                mode.keyboardDetail = await waitForRuntimeValue(client,
+                  `Boolean(document.activeElement?.${sourceDialog ? "closest" : "matches"}(${JSON.stringify(target)}))`, 2000);
+                if (mode.keyboardDetail) {
+                  if (sourceDialog) {
+                    await client.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+                    await client.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+                  } else {
+                    await client.send("Runtime.evaluate", {
+                      expression: source ? `document.querySelector(".evtx-results-panel .source-list-return")?.click()`
+                        : `[...document.querySelectorAll(${JSON.stringify(`${detail} button`)})]
+                          .find((button) => /返回选中行|Back to selected row/.test(button.textContent))?.click()`,
+                    });
+                  }
+                  const sourceTrigger = sourceDialog ? ".browser-artifact-source-link" : ".evtx-source-link";
+                  const trigger = source ? sourceTrigger : '.forensic-record-link[aria-pressed="true"]';
+                  mode.keyboardReturn = await waitForRuntimeValue(client,
+                    `Boolean(document.activeElement?.matches(${JSON.stringify(trigger)}))`, 2000);
+                }
+              }
+            }
+          }
+          modes.push(mode);
           if (saveScreenshots && clicked.result.value) await captureViewport(client, `${state.tool}-file-mode-${index}.png`);
         }
       }
@@ -2242,9 +2316,10 @@ async function auditToolModes(client) {
 
 async function main() {
   await assertServerReachable();
-  const userDataDir = join(tmpdir(), `forensicspp-layout-audit-${Date.now()}`);
+  const userDataDir = await mkdtemp(join(tmpdir(), "forensicspp-layout-audit-"));
   const chrome = spawn(chromePath, [
     "--headless=new",
+    "--disable-background-networking",
     `--remote-debugging-port=${port}`,
     "--remote-allow-origins=*",
     `--user-data-dir=${userDataDir}`,
@@ -2278,11 +2353,11 @@ async function main() {
       if (saveScreenshots) await resetScreenshotDir();
       const loadedFileResults = await auditLoadedFileTools(client, requestedTools.length ? tools : null);
       const modeResults = loadedFileResults.flatMap((item) => item.modes || []);
-      const abnormal = loadedFileResults.filter((item) => !item.ready || item.responsiveTableFits === false).concat(modeResults.filter((item) => !item.clicked || item.overflowX !== 0 || item.overlaps?.length || item.visibleH1Count !== 1 || item.clippedSegmentedCount || item.badWritingCellCount || item.unnamedControlCount || item.legacyControlCount));
+      const abnormal = loadedFileResults.filter((item) => !item.ready || item.responsiveTableFits === false).concat(modeResults.filter((item) => !item.clicked || item.responsiveTableFits === false || item.keyboardDetail === false || item.keyboardReturn === false || item.overflowX !== 0 || item.overlaps?.length || item.visibleH1Count !== 1 || item.clippedSegmentedCount || item.badWritingCellCount || item.unnamedControlCount || item.legacyControlCount));
       await writeFile(reportPath, JSON.stringify({ baseUrl, width, height, loadedFileResults, abnormal }, null, 2));
       client.close();
       if (abnormal.length) {
-        console.error(JSON.stringify(abnormal.map(({ tool, label, clicked, ready, overflowX, overlaps, unnamedControls }) => ({ tool, label, clicked, ready, overflowX, overlaps, unnamedControls })), null, 2));
+        console.error(JSON.stringify(abnormal.map(({ tool, label, clicked, ready, overflowX, overlaps, unnamedControls, tables, keyboardDetail, keyboardReturn }) => ({ tool, label, clicked, ready, overflowX, overlaps, unnamedControls, tables, keyboardDetail, keyboardReturn })), null, 2));
         throw new Error(`Loaded-mode layout audit failed: ${abnormal.length} states.`);
       }
       console.log(`Loaded-mode layout audit passed: ${modeResults.length} states across ${loadedFileResults.length} file tools at ${width}x${height}.`);
@@ -2453,6 +2528,11 @@ async function main() {
     const results = [];
     if (saveScreenshots) await resetScreenshotDir();
 
+    // This runs before any tool writes storage in the fresh audit browser profile.
+    if (process.env.AUDIT_VERBOSE === "1") console.log("Special: consent");
+    const consentCheck = await auditConsentBar(client);
+    if (saveScreenshots) await captureViewport(client, "home-consent.png");
+
     for (const tool of tools) {
       if (process.env.AUDIT_VERBOSE === "1") console.log(`Auditing empty state: ${tool}`);
       await client.send("Runtime.evaluate", {
@@ -2485,11 +2565,6 @@ async function main() {
     }
 
     if (process.env.AUDIT_VERBOSE === "1") console.log("Auditing special states");
-    if (process.env.AUDIT_VERBOSE === "1") console.log("Special: consent");
-    const consentCheck = await auditConsentBar(client);
-    if (saveScreenshots) {
-      await captureViewport(client, "home-consent.png");
-    }
     if (process.env.AUDIT_VERBOSE === "1") console.log("Special: password");
     const passwordFilledCheck = await auditPasswordFilled(client);
     if (saveScreenshots) {
@@ -2593,6 +2668,7 @@ async function main() {
     console.log(`Layout audit passed: ${results.length} tools, ${seededResults.length} seeded states, and ${loadedFileResults.length} file-loaded states at ${width}x${height}.`);
   } finally {
     await stopChrome(chrome);
+    await rm(userDataDir, { recursive: true, force: true, maxRetries: 3 });
     if (stderr && process.env.AUDIT_VERBOSE === "1") {
       console.error(stderr);
     }

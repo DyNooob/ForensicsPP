@@ -19,6 +19,10 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
+import { spreadsheetCsvCell } from "../../utils/csv";
+
+export type EvtxRecordLocation = { offset: number; length: number; chunkOffset: number; headerRecordId: string };
+
 export type EvtxEvent = {
   id: string;
   source: string;
@@ -40,11 +44,13 @@ export type EvtxEvent = {
   data: Record<string, string>;
   message: string;
   xml: string;
+  location?: EvtxRecordLocation;
 };
 
 export type EvtxFileAnalysis = {
   source: string;
   size: number;
+  sha256?: string;
   chunkCount: number;
   nextRecordNumber: string;
   dirty: boolean;
@@ -55,6 +61,51 @@ export type EvtxFileAnalysis = {
   truncated: boolean;
   events: EvtxEvent[];
 };
+
+export function parseEvtxRecordNumber(value: string) {
+  const text = value.normalize("NFKC").trim();
+  return /^\d+$/.test(text) ? text.replace(/^0+(?=\d)/, "") : null;
+}
+
+export function findEvtxRecordIndices(events: readonly EvtxEvent[], number: string) {
+  const indices: number[] = [];
+  events.forEach((event, index) => {
+    if (event.recordId === number || (event.recordId.startsWith("0") && parseEvtxRecordNumber(event.recordId) === number)) {
+      indices.push(index);
+    }
+  });
+  return indices;
+}
+
+export function filterEvtxEventIndices(events: readonly EvtxEvent[], {
+  query, eventIds, level, channel, range, sourceEvents,
+}: {
+  query: string;
+  eventIds: string;
+  level: string;
+  channel: string;
+  range?: { start: number; end: number } | null;
+  sourceEvents?: ReadonlySet<EvtxEvent>;
+}) {
+  if (range === null) return [];
+  const text = query.trim().toLowerCase();
+  const wantedEventIds = new Set(eventIds.split(/[\s,]+/).filter(Boolean).map(Number));
+  const indices: number[] = [];
+  events.forEach((event, index) => {
+    if (sourceEvents && !sourceEvents.has(event)) return;
+    if (channel && event.channel !== channel) return;
+    if (wantedEventIds.size && (event.eventId === null || !wantedEventIds.has(event.eventId))) return;
+    if (level !== "all" && String(event.level ?? "") !== level) return;
+    if (range) {
+      const time = Date.parse(event.timestamp);
+      if (!Number.isFinite(time) || time < range.start || time >= range.end) return;
+    }
+    if (text && ![event.timestamp, event.provider, event.channel, event.computer, event.source, event.recordId,
+      event.message, ...Object.entries(event.data).flat()].join(" ").toLowerCase().includes(text)) return;
+    indices.push(index);
+  });
+  return indices;
+}
 
 const MAX_PERSISTED_EVTX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
 
@@ -154,14 +205,14 @@ export function eventFromXml(xml: string, source: string, fallbackRecordId = "",
   };
 }
 
-export function evtxEventsToCsv(events: EvtxEvent[]) {
-  const escape = (value: unknown) => {
-    const text = String(value ?? "");
-    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
-  };
-  const rows: unknown[][] = [
-    ["timestamp", "source", "record_id", "provider", "event_id", "level", "channel", "computer", "user_id", "process_id", "message", "event_data"],
-    ...events.map((event) => [event.timestamp, event.source, event.recordId, event.provider, event.eventId ?? "", event.levelName, event.channel, event.computer, event.userId, event.processId, event.message, JSON.stringify(event.data)])
-  ];
-  return rows.map((row) => row.map(escape).join(",")).join("\n");
+export function evtxEventsToCsv(events: readonly EvtxEvent[], sourceIndex?: (event: EvtxEvent) => number | undefined) {
+  const columns = ["timestamp", "source", "record_id", "provider", "event_id", "level", "channel", "computer", "user_id", "process_id", "message", "event_data"];
+  if (sourceIndex) columns.push("source_index");
+  const rows = events.map((event) => {
+    const row = [event.timestamp, event.source, event.recordId, event.provider, event.eventId ?? "", event.levelName, event.channel,
+      event.computer, event.userId, event.processId, event.message, JSON.stringify(event.data)];
+    if (sourceIndex) row.push(sourceIndex(event) ?? "");
+    return row;
+  });
+  return [columns, ...rows].map((row) => row.map(spreadsheetCsvCell).join(",")).join("\n");
 }

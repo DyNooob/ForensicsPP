@@ -19,10 +19,9 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import type { EvtxEvent } from "./analyzer";
-import { runSigmaRules, type SigmaRule } from "./sigma";
+import { runSigmaRules, type SigmaEvent, type SigmaRule } from "./sigma";
 
-self.onmessage = (event: MessageEvent<{ events: EvtxEvent[]; rules: SigmaRule[] }>) => {
+self.onmessage = (event: MessageEvent<{ events: SigmaEvent[]; rules: SigmaRule[] }>) => {
   try {
     self.postMessage({ type: "result", result: runSigmaRules(event.data.events, event.data.rules) });
   } catch (caught) {

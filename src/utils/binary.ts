@@ -20,6 +20,11 @@
  */
 
 import { strFromU8 } from "fflate";
+import { getBmpLogicalEnd } from "../features/image/bmp";
+import { sniffHeifMime } from "../features/image/heif";
+import { readIsoFileType } from "../features/isobmff/boxes";
+import { hasOggStart } from "../features/ogg/framing";
+import { hasFlacStart } from "../features/flac/framing";
 import type { FileSignatureDef } from "../models";
 
 export const fileSignatures: FileSignatureDef[] = [
@@ -30,7 +35,7 @@ export const fileSignatures: FileSignatureDef[] = [
   { bytes: "57 45 42 50", label: "WEBP image", extensions: ["webp"], offset: 8 },
   { bytes: "57 41 56 45", label: "WAV audio", extensions: ["wav"], offset: 8 },
   { bytes: "41 56 49 20", label: "AVI video", extensions: ["avi"], offset: 8 },
-  { bytes: "66 74 79 70", label: "ISO BMFF / MP4 family", extensions: ["mp4", "mov", "heic", "heif", "m4a"], offset: 4 },
+  { bytes: "66 74 79 70", label: "ISO BMFF / MP4 family", extensions: ["mp4", "mov", "heic", "heif", "avif", "m4a"], offset: 4 },
   { bytes: "42 4D", label: "BMP image", extensions: ["bmp"] },
   { bytes: "49 49 2A 00", label: "TIFF image little-endian", extensions: ["tif", "tiff"] },
   { bytes: "4D 4D 00 2A", label: "TIFF image big-endian", extensions: ["tif", "tiff"] },
@@ -53,15 +58,24 @@ export const fileSignatures: FileSignatureDef[] = [
   { bytes: "0A 0D 0D 0A", label: "PCAPNG capture", extensions: ["pcapng"] },
   { bytes: "D4 C3 B2 A1", label: "PCAP capture little-endian", extensions: ["pcap"] },
   { bytes: "A1 B2 C3 D4", label: "PCAP capture big-endian", extensions: ["pcap"] },
+  { bytes: "4D 3C B2 A1", label: "PCAP nanosecond capture little-endian", extensions: ["pcap"] },
+  { bytes: "A1 B2 3C 4D", label: "PCAP nanosecond capture big-endian", extensions: ["pcap"] },
   { bytes: "49 44 33", label: "MP3 ID3 audio", extensions: ["mp3"] },
   { bytes: "FF FB", label: "MP3 audio frame", extensions: ["mp3"] },
-  { bytes: "4F 67 67 53", label: "Ogg media", extensions: ["ogg", "oga", "ogv"] },
+  { bytes: "4F 67 67 53", label: "Ogg media", extensions: ["ogg", "oga", "ogv", "ogx", "opus", "spx"] },
   { bytes: "66 4C 61 43", label: "FLAC audio", extensions: ["flac"] },
   { bytes: "7B 5C 72 74 66", label: "RTF document", extensions: ["rtf"] },
   { bytes: "25 21 50 53", label: "PostScript", extensions: ["ps", "eps"] }
 ];
 
 const HEX_BYTE = Array.from({ length: 256 }, (_, value) => value.toString(16).padStart(2, "0").toUpperCase());
+
+export function parseByteOffset(value: string, max: number) {
+  const trimmed = value.normalize("NFKC").trim();
+  if (!/^(?:0x[0-9a-f]+|\d+)$/i.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed <= max ? parsed : null;
+}
 
 export function hexPreview(bytes: Uint8Array, count = 16) {
   const sample = bytes.subarray(0, count);
@@ -71,30 +85,34 @@ export function hexPreview(bytes: Uint8Array, count = 16) {
   return result;
 }
 
-function findDenseByteSequence(bytes: Uint8Array, pattern: Uint8Array, start: number, end: number) {
+function findDenseByteSequence(bytes: Uint8Array, pattern: Uint8Array, start: number, end: number, backwards: boolean) {
   // The prefix table keeps verification linear when many candidates share the same bytes.
-  const prefix = new Uint32Array(pattern.length);
-  for (let index = 1, matched = 0; index < pattern.length; index += 1) {
-    while (matched > 0 && pattern[index] !== pattern[matched]) matched = prefix[matched - 1];
-    if (pattern[index] === pattern[matched]) matched += 1;
+  const needle = backwards ? pattern.slice().reverse() : pattern;
+  const prefix = new Uint32Array(needle.length);
+  for (let index = 1, matched = 0; index < needle.length; index += 1) {
+    while (matched > 0 && needle[index] !== needle[matched]) matched = prefix[matched - 1];
+    if (needle[index] === needle[matched]) matched += 1;
     prefix[index] = matched;
   }
-  for (let index = start, matched = 0; index < end; index += 1) {
-    while (matched > 0 && bytes[index] !== pattern[matched]) matched = prefix[matched - 1];
-    if (bytes[index] === pattern[matched]) matched += 1;
-    if (matched === pattern.length) return index - pattern.length + 1;
+  const step = backwards ? -1 : 1;
+  const stop = backwards ? start - 1 : end;
+  for (let index = backwards ? end - 1 : start, matched = 0; index !== stop; index += step) {
+    while (matched > 0 && bytes[index] !== needle[matched]) matched = prefix[matched - 1];
+    if (bytes[index] === needle[matched]) matched += 1;
+    if (matched === needle.length) return backwards ? index : index - needle.length + 1;
   }
   return -1;
 }
 
 /** Search candidate starts in [start, end), allowing a match to extend past end. */
-export function findByteSequence(bytes: Uint8Array, pattern: Uint8Array, start: number, end = bytes.length) {
+export function findByteSequence(bytes: Uint8Array, pattern: Uint8Array, start: number, end = bytes.length, backwards = false) {
   if (!pattern.length) return -1;
   const first = Math.max(0, Math.trunc(start));
   const limit = Math.min(Math.trunc(end), bytes.length - pattern.length + 1);
   if (!(first < limit)) return -1;
   if (pattern.length === 1) {
-    const match = bytes.subarray(first, limit).indexOf(pattern[0]);
+    const sample = bytes.subarray(first, limit);
+    const match = backwards ? sample.lastIndexOf(pattern[0]) : sample.indexOf(pattern[0]);
     return match < 0 ? -1 : first + match;
   }
 
@@ -110,15 +128,23 @@ export function findByteSequence(bytes: Uint8Array, pattern: Uint8Array, start: 
   }
 
   const candidates = bytes.subarray(first + anchor, limit + anchor);
+  const target = pattern[anchor];
+  const firstHit = backwards ? candidates.length - 1 : 0;
+  const step = backwards ? -1 : 1;
+  const findAnchor = backwards
+    ? (from: number) => from < 0 ? -1 : candidates.lastIndexOf(target, from)
+    : (from: number) => candidates.indexOf(target, from);
   let comparisons = 0;
-  for (let hit = candidates.indexOf(pattern[anchor]); hit >= 0; hit = candidates.indexOf(pattern[anchor], hit + 1)) {
+  for (let hit = findAnchor(firstHit); hit >= 0; hit = findAnchor(hit + step)) {
     const offset = first + hit;
     let index = 0;
     while (index < pattern.length && bytes[offset + index] === pattern[index]) index += 1;
     if (index === pattern.length) return offset;
     comparisons += index + 1;
-    if (comparisons > (hit + 32) * 2) {
-      return findDenseByteSequence(bytes, pattern, offset + 1, limit + pattern.length - 1);
+    if (comparisons > (Math.abs(hit - firstHit) + 32) * 2) {
+      const scanStart = backwards ? first : offset + 1;
+      const scanEnd = (backwards ? offset : limit) + pattern.length - 1;
+      return findDenseByteSequence(bytes, pattern, scanStart, scanEnd, backwards);
     }
   }
   return -1;
@@ -172,6 +198,8 @@ export function findEmbeddedFileSignatures(bytes: Uint8Array, startOffset = 32) 
     { label: "GIF", bytes: [0x47, 0x49, 0x46, 0x38] },
     { label: "WEBP", bytes: [0x52, 0x49, 0x46, 0x46] },
     { label: "BMP", bytes: [0x42, 0x4d] },
+    { label: "Ogg", bytes: [0x4f, 0x67, 0x67, 0x53] },
+    { label: "FLAC", bytes: [0x66, 0x4c, 0x61, 0x43] },
     { label: "TIFF", bytes: [0x49, 0x49, 0x2a, 0x00] },
     { label: "TIFF", bytes: [0x4d, 0x4d, 0x00, 0x2a] },
     { label: "ISO BMFF / MP4", bytes: [0x66, 0x74, 0x79, 0x70] }
@@ -189,24 +217,35 @@ export function findEmbeddedFileSignatures(bytes: Uint8Array, startOffset = 32) 
     const candidates = byFirstByte.get(bytes[offset]);
     if (!candidates) continue;
     for (const signature of candidates) {
-      if (found.has(signature.label) || offset + signature.bytes.length > bytes.length) continue;
+      if ((found.has(signature.label) && signature.label !== "ISO BMFF / MP4") || offset + signature.bytes.length > bytes.length) continue;
       if (!signature.bytes.every((byte, index) => bytes[offset + index] === byte)) continue;
+      if (signature.label === "ZIP empty" && (offset + 22 > bytes.length ||
+          bytes.subarray(offset + 4, offset + 20).some(Boolean) ||
+          offset + 22 + view.getUint16(offset + 20, true) > bytes.length)) continue;
       if (signature.label === "WEBP" && readAscii(bytes, offset + 8, 4) !== "WEBP") continue;
       if (signature.label === "EXE/DLL" && !looksLikePortableExecutable(bytes, offset)) continue;
-      if (signature.label === "BMP") {
-        if (offset + 6 > bytes.length) continue;
-        const declaredSize = view.getUint32(offset + 2, true);
-        if (declaredSize < 14 || offset + declaredSize > bytes.length) continue;
-      }
+      if (signature.label === "BMP" && getBmpLogicalEnd(bytes, offset) < 0) continue;
+      if (signature.label === "Ogg" && !hasOggStart(bytes, offset)) continue;
+      if (signature.label === "FLAC" && !hasFlacStart(bytes, offset)) continue;
       if (signature.label === "TIFF") {
         if (offset + 8 > bytes.length) continue;
         const little = bytes[offset] === 0x49;
         const ifdOffset = view.getUint32(offset + 4, little);
         if (ifdOffset < 8 || offset + ifdOffset >= bytes.length) continue;
       }
-      if (signature.label === "ISO BMFF / MP4" && !/[a-z0-9]{4}/i.test(readAscii(bytes, offset + 4, 4))) continue;
-      hits.push({ label: signature.label, offset });
-      found.add(signature.label);
+      if (signature.label === "ISO BMFF / MP4") {
+        const boxOffset = offset - 4;
+        if (boxOffset < startOffset || !readIsoFileType(view, boxOffset)) continue;
+        const mime = sniffHeifMime(bytes, boxOffset);
+        const label = mime ? mime.slice(6).toUpperCase() : signature.label;
+        if (!found.has(label)) {
+          hits.push({ label, offset: boxOffset });
+          found.add(label);
+        }
+      } else {
+        hits.push({ label: signature.label, offset });
+        found.add(signature.label);
+      }
     }
   }
   return hits;

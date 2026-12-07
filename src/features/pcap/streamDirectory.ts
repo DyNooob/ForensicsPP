@@ -22,7 +22,7 @@
 import type { PcapTcpStream } from "../../models";
 import { createPcapIpv6Search } from "./endpoint";
 
-const STREAMS_PER_PAGE = 50;
+export const STREAMS_PER_PAGE = 50;
 
 export function filterTcpStreams(streams: readonly PcapTcpStream[], query: string) {
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);

@@ -19,6 +19,7 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
+import { spreadsheetCsvCell } from "../../utils/csv";
 import { digestSha3_512 } from "../../utils/hash";
 import CryptoJS from "crypto-js";
 import type { PasswordVerifyRow } from "../../models";
@@ -67,13 +68,9 @@ function guessPasswordField(value: string) {
 }
 
 export function passwordRowsToCsv(rows: PasswordVerifyRow[]) {
-  const escape = (value: string | boolean) => {
-    const text = String(value);
-    return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
-  };
   return [
     ["candidate", "hash_type", "matched", "risk", "detail"].join(","),
-    ...rows.map((row) => [row.candidate, row.hashType, row.matched, row.risk.join("; "), row.detail].map(escape).join(","))
+    ...rows.map((row) => [row.candidate, row.hashType, row.matched, row.risk.join("; "), row.detail].map(spreadsheetCsvCell).join(","))
   ].join("\n");
 }
 

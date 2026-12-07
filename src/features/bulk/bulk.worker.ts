@@ -19,21 +19,29 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { scanBulkArtifacts } from "./analyzer";
-import type { BulkScanResult } from "./analyzer";
+import { MAX_BULK_FILES, scanBulkArtifacts, type BulkBatchEntry } from "./analyzer";
 import type { WorkerTaskMessage } from "../../utils/workerTask";
 
-export type BulkWorkerRequest = { file: File };
-export type BulkWorkerProgress = { bytes: number; total: number };
+export type BulkWorkerRequest = { sources: { file: File; path: string }[] };
+export type BulkWorkerProgress = { index: number; bytes: number; total: number };
 
 self.onmessage = async ({ data }: MessageEvent<BulkWorkerRequest>) => {
-  const post = (message: WorkerTaskMessage<BulkScanResult, BulkWorkerProgress>) => self.postMessage(message);
+  const post = (message: WorkerTaskMessage<BulkBatchEntry[], BulkWorkerProgress>) => self.postMessage(message);
   try {
-    const { file } = data;
-    const result = await scanBulkArtifacts(file, file.name, {
-      onProgress: (bytes, total) => post({ type: "progress", progress: { bytes, total } }),
-    });
-    post({ type: "result", result });
+    if (!data.sources.length || data.sources.length > MAX_BULK_FILES) throw new Error("Invalid bulk scan file count.");
+    const entries: BulkBatchEntry[] = [];
+    for (const [index, { file, path }] of data.sources.entries()) {
+      const source = { path, size: file.size };
+      try {
+        const result = await scanBulkArtifacts(file, path, {
+          onProgress: (bytes, total) => post({ type: "progress", progress: { index, bytes, total } }),
+        });
+        entries.push({ ...source, result });
+      } catch (caught) {
+        entries.push({ ...source, error: caught instanceof Error ? caught.message : String(caught) });
+      }
+    }
+    post({ type: "result", result: entries });
   } catch (error) {
     post({ type: "error", error: error instanceof Error ? error.message : String(error) });
   }

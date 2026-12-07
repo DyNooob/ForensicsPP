@@ -20,6 +20,17 @@
  */
 
 import type { PngDimensionRecovery } from "./dimensionRecovery";
+import type { PngTextEntry } from "../../models";
+
+export function pngTextDecodeMessage(error: NonNullable<PngTextEntry["decodeError"]>, english: boolean) {
+  const messages = {
+    header: ["文本块字段缺失或无效。", "Text chunk fields are missing or invalid."],
+    compression: ["文本块使用了不支持的压缩方法。", "The text chunk uses an unsupported compression method."],
+    data: ["文本块无法解码。", "The text chunk could not be decoded."],
+  };
+  return messages[error][english ? 1 : 0];
+}
+
 export function dimensionRecoveryMessage(result: Pick<PngDimensionRecovery, "status" | "reason" | "candidateCount" | "candidates"> | { status: string; reason: string; candidateCount: number; candidates: Array<{ width: number; height: number; crcMatch: boolean }> }, english: boolean) {
   if (result.status === "recovered") {
     const item = result.candidates[0];

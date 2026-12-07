@@ -85,6 +85,38 @@ describe("worker task runner", () => {
     expect(worker.terminate).toHaveBeenCalledOnce();
   });
 
+  it("waits for the local worker factory and uses the usual message path", async () => {
+    const worker = new MockWorker<number>();
+    const task = runWorkerTask({ createWorker: async () => worker as unknown as Worker, request: "local file" });
+    expect(worker.postMessage).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(worker.postMessage).toHaveBeenCalledWith("local file", []);
+    worker.send({ type: "result", result: 42 });
+    await expect(task).resolves.toBe(42);
+    expect(worker.terminate).toHaveBeenCalledOnce();
+  });
+
+  it("aborts worker startup and terminates a late worker without dispatching a request", async () => {
+    const worker = new MockWorker<number>();
+    const controller = new AbortController();
+    let finishStartup!: (worker: Worker) => void;
+    let startupSignal: AbortSignal | undefined;
+    const task = runWorkerTask({
+      createWorker(signal) {
+        startupSignal = signal;
+        return new Promise((resolve) => { finishStartup = resolve; });
+      },
+      request: null, signal: controller.signal,
+    });
+    controller.abort();
+    await expect(task).rejects.toMatchObject({ name: "AbortError" });
+    expect(startupSignal?.aborted).toBe(true);
+    finishStartup(worker as unknown as Worker);
+    await Promise.resolve();
+    expect(worker.terminate).toHaveBeenCalledOnce();
+    expect(worker.postMessage).not.toHaveBeenCalled();
+  });
+
   it("rejects worker errors and ignores late messages", async () => {
     const worker = new MockWorker<number, number>();
     const progress = vi.fn();

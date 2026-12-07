@@ -43,10 +43,10 @@ import {
 import { buildStreamPreview, findStreamMatches } from "../src/features/pcap/streamPreview";
 import { filterTcpStreams, tcpStreamPage } from "../src/features/pcap/streamDirectory";
 import { parseDnsMessage } from "../src/features/pcap/dns";
-import { emptyPacketFilters, filterPcapPackets, locatePcapPacket, sortPcapPackets } from "../src/features/pcap/packetDirectory";
+import { emptyPacketFilters, filterPcapPackets, locatePcapPacket, pcapTimelineRange, sortPcapPackets } from "../src/features/pcap/packetDirectory";
 import { copy } from "../src/i18n";
 import { isPrivateHost, normalizeIpv6Host, readIpv6Address } from "../src/utils/forensics";
-import { parseNetworkEndpoint } from "../src/features/pcap/endpoint";
+import { filterPcapFlowsByEndpoint, parseNetworkEndpoint } from "../src/features/pcap/endpoint";
 import { annotatePcapPacketApplications, pcapPacketProtocolOptions } from "../src/features/pcap/packetProtocols";
 import { decodePacketFrame } from "../src/features/pcap/packetDetail";
 import { restorePcapWorkspace } from "../src/features/pcap/workspace";
@@ -65,6 +65,19 @@ function dnsQuestionFixture() {
 }
 
 describe("pcap protocol directory", () => {
+  it("matches related flows by exact host or socket in either direction", () => {
+    const flows = [
+      { endpointA: "192.0.2.2:62000", endpointB: "192.0.2.1:80" },
+      { endpointA: "192.0.2.1:80", endpointB: "192.0.2.2:61000" },
+      { endpointA: "192.0.2.20:61000", endpointB: "192.0.2.1:80" },
+      { endpointA: "[2001:db8::2]:443", endpointB: "[2001:db8::3]:61000" },
+    ];
+    expect(filterPcapFlowsByEndpoint(flows, "192.0.2.2")).toEqual([flows[0], flows[1]]);
+    expect(filterPcapFlowsByEndpoint(flows, "192.0.2.2:61000")).toEqual([flows[1]]);
+    expect(filterPcapFlowsByEndpoint(flows, "[2001:0DB8:0000:0000:0000:0000:0000:0002]:443")).toEqual([flows[3]]);
+    expect(filterPcapFlowsByEndpoint(flows, null)).toBe(flows);
+  });
+
   it("reaches every record in a bounded page, including the final partial page", () => {
     const rows = Array.from({ length: 2051 }, (_, index) => index + 1);
     const page = pcapProtocolPage(rows, 41);
@@ -289,6 +302,27 @@ describe("PCAP parser", () => {
       packets: 2,
       bytes: packet.captured * 2,
     }]);
+  });
+
+  it("drills into each traffic interval with exact boundary membership", () => {
+    const fixture = dnsPcapFixture();
+    const [packet] = parsePcap(fixture, "dns.pcap", fixture.length, "").packets;
+    const start = Date.UTC(2026, 0, 1);
+    const packets = [4, 0, 3, 3, 1, NaN].map((millis, index) => ({
+      ...packet, no: index + 1, timestamp: Number.isNaN(millis) ? "--" : new Date(start + millis).toISOString(),
+    }));
+    const timeline = buildPcapTimeline(packets);
+    const matches = timeline.map((bucket, index) => filterPcapPackets(packets, {
+      ...emptyPacketFilters, timeRange: pcapTimelineRange(bucket, timeline[index + 1]),
+    }));
+    expect(matches.map(rows => rows.map(row => row.no))).toEqual([[2], [5], [], [3, 4], [1]]);
+    expect(matches.map(rows => rows.length)).toEqual(timeline.map(bucket => bucket.packets));
+
+    const filters = { ...emptyPacketFilters, query: "example.com", timeRange: pcapTimelineRange(timeline[3], timeline[4]) };
+    expect(locatePcapPacket(packets, matches[3], packets[3], filters)?.filters).toBe(filters);
+    expect(locatePcapPacket(packets, matches[3], packets[0], filters)?.filters).toEqual({ ...filters, timeRange: undefined });
+    const single = buildPcapTimeline([packets[0]])[0];
+    expect(pcapTimelineRange(single)).toEqual({ from: start + 4, through: start + 4 });
   });
 
   it("decodes a classic Ethernet IPv4 UDP DNS capture", () => {
@@ -691,6 +725,16 @@ describe("PCAP parser", () => {
     expect(filterPcapPackets(packets, { ...emptyPacketFilters, endpoint: "8.8.8.8:53" })).toEqual([request, response]);
     expect(filterPcapPackets(packets, { ...emptyPacketFilters, endpoint: "8.8.8.8" })).toEqual(packets);
     expect(filterPcapPackets(packets, { ...emptyPacketFilters, endpoint: "8.8.8" })).toEqual([]);
+    const outgoing = { ...emptyPacketFilters, endpoint: "8.8.8.8:53", endpointDirection: "source" as const };
+    expect(filterPcapPackets(packets, outgoing)).toEqual([response]);
+    expect(filterPcapPackets(packets, { ...outgoing, endpointDirection: "destination" })).toEqual([request]);
+    expect(filterPcapPackets(packets, { ...outgoing, endpoint: "8.8.8.8", endpointDirection: "destination" })).toEqual([request, differentPort]);
+    expect(locatePcapPacket(packets, [response], request, outgoing)?.filters).toMatchObject({
+      endpoint: "8.8.8.8:53", endpointDirection: undefined,
+    });
+    expect(locatePcapPacket(packets, [response], differentPort, outgoing)?.filters).toMatchObject({
+      endpoint: null, endpointDirection: undefined,
+    });
   });
 
   it("keeps IPv6 address hextets separate from ports and identifies IPv6 local addresses", () => {

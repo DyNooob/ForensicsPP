@@ -35,9 +35,9 @@ function def(id: string) {
 }
 
 describe("resource profile resolution (beta.6 P1 heavy-tool governance)", () => {
-  it("honors explicit dispose-on-switch for heavy tools", () => {
+  it("retains heavy analysis workspaces across ordinary tool switches", () => {
     const profile = resolveResourceProfile(def("firmware"));
-    expect(profile.policy).toBe("dispose-on-switch");
+    expect(profile.policy).toBe("suspendable");
     expect(profile.heavy).toBe(true);
     expect(profile.supportsEvidence).toBe(true);
     expect(profile.supportsResult).toBe(true);
@@ -58,15 +58,15 @@ describe("resource profile resolution (beta.6 P1 heavy-tool governance)", () => 
   });
 
   it("policyOf mirrors explicit annotations on the registry", () => {
-    expect(policyOf("firmware")).toBe("dispose-on-switch");
-    expect(policyOf("disk")).toBe("dispose-on-switch");
-    expect(policyOf("memory")).toBe("dispose-on-switch");
-    expect(policyOf("bulk")).toBe("dispose-on-switch");
+    expect(policyOf("firmware")).toBe("suspendable");
+    expect(policyOf("disk")).toBe("suspendable");
+    expect(policyOf("memory")).toBe("suspendable");
+    expect(policyOf("bulk")).toBe("suspendable");
     expect(policyOf("sqlite")).toBe("suspendable");
     expect(policyOf("pcap")).toBe("suspendable");
     expect(policyOf("binary")).toBe("suspendable");
     expect(policyOf("json")).toBe("retain");
-    expect(isDisposeOnSwitch("firmware")).toBe(true);
+    expect(isDisposeOnSwitch("firmware")).toBe(false);
     expect(isHeavyTool("pcap")).toBe(true);
     expect(isHeavyTool("json")).toBe(false);
   });

@@ -16,12 +16,14 @@ Fixtures exercise the production parsers and import contracts. Never add real ca
 
 ## APK signature samples
 
-Both APKs contain a synthetic Android manifest and were signed with temporary local RSA keys. Only the signed samples and their public certificates are included.
+The APKs contain a synthetic Android manifest and were signed with temporary local RSA keys. The samples include the public signing certificates.
 
 | File | Construction / expectation | SHA-256 |
 | --- | --- | --- |
 | `apk-signing-v1.apk` | JDK `jarsigner` V1-only fixture verified by `jarsigner -verify`. | `21e9ac0ab4e1c9559b3fe9419683fd1164484d4c8aee524312e1f6d82a51aa51` |
 | `apk-signing-v2.apk` | Signed with the local APK signing tool. The certificate subject is `CN=Fixture APK signer`. | `dce31c2b6c75e8ed2cc0c4e2a81fc0156e688cd884e9c884e294c665b5dd6936` |
+| `apk-signing-sdk-v4.apk` | Re-signed from `apk-signing-v2.apk` with Android `apksig` 8.12.0 and the temporary `CN=Local V4 Test Fixture` certificate. Android `ApkVerifier` independently passed both V2 and V4. | `11823962071da3bc7b0908023a7bb1e8d1401cf3e97c24493e2e5fe9b99e0930` |
+| `apk-signing-sdk-v4.apk.idsig` | Matching complete v2-format V4 companion from the same SDK run. The embedded Merkle tree is 4,096 bytes. | `2fe013e8043139d9c8fd03061e856b87a516aaaac25026c019ecdbacd03b9f2d` |
 
 ## Android binary manifest
 

@@ -20,9 +20,14 @@
  */
 
 import { canonicalUuid, parseUuidFields, readUuidTime, uuidTimeIso, UUID_TEXT_PATTERN } from "./fields";
+import { spreadsheetCsvCell } from "../../utils/csv";
 
 export const MAX_UUID_INPUT_CHARS = 2 * 1024 * 1024;
 export const MAX_UUID_VALUES = 10_000;
+export const UUID_INPUT_MODES = ["auto", "list", "extract", "rfc-bytes", "guid-bytes"] as const;
+export type UuidInputMode = typeof UUID_INPUT_MODES[number];
+type UuidEncoding = "text" | "rfc-bytes" | "guid-bytes";
+type UuidSource = { start: number; end: number; line: number; column: number; encoding: UuidEncoding };
 const versions = [
   "Reserved (0)", "v1 time/node", "v2 DCE security", "v3 MD5 namespace", "v4 random",
   "v5 SHA-1 namespace", "v6 reordered time", "v7 Unix epoch time", "v8 custom"
@@ -46,10 +51,25 @@ export type UuidAnalysis = {
   clockSequence?: number;
   randA?: string;
   randB?: string;
+  source?: UuidSource;
+  occurrences?: number;
 };
 
-export function analyzeUuid(input: string): UuidAnalysis {
-  const fields = parseUuidFields(input);
+function swapGuidFields(octets: string[]) {
+  return [...octets.slice(0, 4).reverse(), ...octets.slice(4, 6).reverse(),
+    ...octets.slice(6, 8).reverse(), ...octets.slice(8)];
+}
+
+function parseByteInput(input: string, encoding: Exclude<UuidEncoding, "text">) {
+  const text = input.trim();
+  const octets = /^[a-f0-9]{32}$/i.test(text) ? text.match(/../g)
+    : /^[a-f0-9]{2}(?:(?:\s+|\s*[:-]\s*)[a-f0-9]{2}){15}$/i.test(text) ? text.match(/[a-f0-9]{2}/gi) : null;
+  if (!octets) return null;
+  return parseUuidFields((encoding === "guid-bytes" ? swapGuidFields(octets) : octets).join(""));
+}
+
+export function analyzeUuid(input: string, encoding: UuidEncoding = "text"): UuidAnalysis {
+  const fields = encoding === "text" ? parseUuidFields(input) : parseByteInput(input, encoding);
   if (!fields) {
     return {
       input, valid: false, normalized: "--", bytes: "--", guidBytes: "--",
@@ -64,8 +84,7 @@ export function analyzeUuid(input: string): UuidAnalysis {
     ? versions[versionCode] ?? `Reserved (${versionCode.toString(16).toUpperCase()})` : "--";
   const octets = hex.toUpperCase().match(/../g)!;
   const bytes = octets.join(" ");
-  const guidBytes = [...octets.slice(0, 4).reverse(), ...octets.slice(4, 6).reverse(),
-    ...octets.slice(6, 8).reverse(), ...octets.slice(8)].join(" ");
+  const guidBytes = swapGuidFields(octets).join(" ");
   const time = readUuidTime(fields);
   const timestamp = time ? uuidTimeIso(time.epochMs, time.remainder100ns) : "--";
   const result: UuidAnalysis = { input, valid: true, normalized, bytes, guidBytes, version, variant, timestamp, node: "--" };
@@ -102,26 +121,51 @@ export function randomUuid(version: 4 | 7) {
 
 export type UuidBatchResult =
   | { error: "input-limit" | "row-limit"; items?: never }
-  | { items: UuidAnalysis[]; error?: never };
+  | { items: UuidAnalysis[]; duplicateGroups: number; error?: never };
 
-export function analyzeUuidBatch(input: string): UuidBatchResult {
+export function analyzeUuidBatch(input: string, mode: UuidInputMode = "auto"): UuidBatchResult {
   if (input.length > MAX_UUID_INPUT_CHARS) return { error: "input-limit" };
-  const values: string[] = [];
-  for (const match of input.matchAll(/[^\r\n,;]+/g)) {
-    const text = match[0].trim();
-    if (!text) continue;
-    let hasToken = false;
-    for (const token of text.matchAll(UUID_TEXT_PATTERN)) {
-      hasToken = true;
-      if (values.length === MAX_UUID_VALUES) return { error: "row-limit" };
-      values.push(token[0]);
+  const items: UuidAnalysis[] = [];
+  const counts = new Map<string, number>();
+  const encoding = mode === "guid-bytes" || mode === "rfc-bytes" ? mode : "text";
+  const scan = mode === "auto" || mode === "extract";
+  let lineNumber = 0;
+  let lineStart = 0;
+  const addItem = (item: UuidAnalysis, column: number) => {
+    if (items.length === MAX_UUID_VALUES) return false;
+    const start = lineStart + column;
+    item.source = { start, end: start + item.input.length, line: lineNumber, column: column + 1, encoding };
+    items.push(item);
+    if (item.valid) counts.set(item.normalized, (counts.get(item.normalized) ?? 0) + 1);
+    return true;
+  };
+  for (const boundary of input.matchAll(/\r\n|[\r\n]|$/g)) {
+    lineNumber += 1;
+    const line = input.slice(lineStart, boundary.index);
+    for (const entry of line.matchAll(/[^,;]+/g)) {
+      const text = entry[0].trim();
+      if (!text) continue;
+      const column = entry.index + entry[0].indexOf(text);
+      let found = false;
+      if (scan) {
+        for (const token of text.matchAll(UUID_TEXT_PATTERN)) {
+          const item = analyzeUuid(token[0]);
+          if (mode === "extract" && !item.valid) continue;
+          found = true;
+          if (!addItem(item, column + token.index)) return { error: "row-limit" };
+        }
+      }
+      if (!found && mode !== "extract" && !addItem(analyzeUuid(text, encoding), column)) return { error: "row-limit" };
     }
-    if (!hasToken) {
-      if (values.length === MAX_UUID_VALUES) return { error: "row-limit" };
-      values.push(text);
-    }
+    lineStart = boundary.index + boundary[0].length;
   }
-  return { items: values.map(analyzeUuid) };
+  let duplicateGroups = 0;
+  for (const count of counts.values()) if (count > 1) duplicateGroups += 1;
+  for (const item of items) {
+    const count = item.valid ? counts.get(item.normalized) : undefined;
+    if (count && count > 1) item.occurrences = count;
+  }
+  return { items, duplicateGroups };
 }
 
 export type IndexedUuid = { item: UuidAnalysis; index: number };
@@ -139,12 +183,24 @@ export function uuidAnalysesToCsv(items: IndexedUuid[]) {
     const text = String(value);
     return /[",\n\r]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
   };
-  const inputCell = (input: string) => /^\s*[=+@-]/.test(input) ? "'" + input : input;
+  const columns = ["input", "valid", "normalized", "version", "variant", "timestamp", "node", "bytes", "guid_bytes",
+    "position", "timestamp_value", "timestamp_unit", "node_flag"];
+  const includeSource = items.some(({ item }) => item.source);
+  const includeFields = items.some(({ item }) => item.clockSequence != null || item.randA != null);
+  const includeDuplicates = items.some(({ item }) => item.occurrences);
+  if (includeFields) columns.push("clock_sequence", "rand_a", "rand_b");
+  if (includeSource) columns.push("source_encoding", "line", "column", "start_utf16", "end_utf16");
+  if (includeDuplicates) columns.push("occurrences_in_input");
   return [
-    "input,valid,normalized,version,variant,timestamp,node,bytes,guid_bytes,position,timestamp_value,timestamp_unit,node_flag",
-    ...items.map(({ item, index }) => [
-      inputCell(item.input), String(item.valid), item.normalized, item.version, item.variant, item.timestamp, item.node,
-      item.bytes, item.guidBytes, index + 1, item.timestampValue ?? "", item.timestampUnit ?? "", item.nodeKind ?? ""
-    ].map(escape).join(","))
+    columns.join(","),
+    ...items.map(({ item, index }) => {
+      const cells = [String(item.valid), item.normalized, item.version, item.variant, item.timestamp, item.node,
+        item.bytes, item.guidBytes, index + 1, item.timestampValue ?? "", item.timestampUnit ?? "", item.nodeKind ?? ""];
+      if (includeFields) cells.push(item.clockSequence ?? "", item.randA ?? "", item.randB ?? "");
+      if (includeSource) cells.push(item.source?.encoding ?? "", item.source?.line ?? "", item.source?.column ?? "",
+        item.source?.start ?? "", item.source?.end ?? "");
+      if (includeDuplicates) cells.push(item.valid ? item.occurrences ?? 1 : "");
+      return [spreadsheetCsvCell(item.input), ...cells.map(escape)].join(",");
+    }),
   ].join("\n");
 }

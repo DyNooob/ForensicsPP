@@ -39,7 +39,7 @@ type DateHit = { iso: string; path: string };
 
 function walkDates(value: PlistValue, path: string, out: DateHit[]) {
   if (value instanceof Date) {
-    out.push({ iso: value.toISOString(), path });
+    if (Number.isFinite(value.getTime())) out.push({ iso: value.toISOString(), path });
     return;
   }
   if (Array.isArray(value)) {

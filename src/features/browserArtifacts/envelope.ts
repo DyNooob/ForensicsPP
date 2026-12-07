@@ -27,6 +27,7 @@ import type { BrowserArtifactAnalysis } from "./analyzer";
 export type BrowserArtifactEnvelopeMeta = {
   startedAt?: string;
   completedAt?: string;
+  sourceEvidence?: readonly CaseEvidenceFile[];
 };
 
 const TIMELINE_CAP = 5000;
@@ -42,7 +43,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   extensions: "Extensions"
 };
 
-function toCaseTimeline(record: BrowserArtifactAnalysis["records"][number]): CaseTimelineEvent {
+function toCaseTimeline(record: BrowserArtifactAnalysis["records"][number], sourceId?: string): CaseTimelineEvent {
   return {
     iso: record.time,
     local: record.time,
@@ -50,6 +51,7 @@ function toCaseTimeline(record: BrowserArtifactAnalysis["records"][number]): Cas
     format: "",
     line: 0,
     source: record.source,
+    ...(sourceId && { sourceId }),
     context: `${record.primary}${record.secondary ? ` · ${record.secondary}` : ""}`
   };
 }
@@ -80,10 +82,19 @@ function extractIndicators(records: BrowserArtifactAnalysis["records"]): Analysi
 export function buildBrowserArtifactEnvelope(analysis: BrowserArtifactAnalysis, meta: BrowserArtifactEnvelopeMeta = {}): AnalysisEnvelope {
   const startedAt = meta.startedAt ?? new Date().toISOString();
   const completedAt = meta.completedAt ?? new Date().toISOString();
+  const evidenceIds = new Map<string, string>();
+  const sources: CaseEvidenceFile[] = analysis.files.map((file, index) => {
+    const evidence = meta.sourceEvidence?.[index];
+    if (evidence && file.path === evidence.name && file.size === evidence.size) {
+      if (file.sourceId && evidence.id) evidenceIds.set(file.sourceId, evidence.id);
+      return evidence;
+    }
+    return { name: file.path, size: file.size, type: "application/octet-stream", lastModified: "" };
+  });
   const timeline = analysis.records
     .filter((record) => record.time)
     .slice(0, TIMELINE_CAP)
-    .map(toCaseTimeline);
+    .map(record => toCaseTimeline(record, record.sourceId ? evidenceIds.get(record.sourceId) : undefined));
   const indicators = extractIndicators(analysis.records);
   const parsedFiles = analysis.files.filter((file) => file.status === "parsed");
   const truncated = analysis.files.filter((file) => file.truncated);
@@ -144,13 +155,6 @@ export function buildBrowserArtifactEnvelope(analysis: BrowserArtifactAnalysis, 
   if (analysis.snapshotLimited || truncated.length) {
     limitations.push({ code: "BROWSER_SNAPSHOT_TRIMMED", detail: "Restored workspace keeps a bounded record snapshot; the full record set remains in the original database." });
   }
-
-  const sources: CaseEvidenceFile[] = analysis.files.map((file) => ({
-    name: file.path,
-    size: file.size,
-    type: "application/octet-stream",
-    lastModified: ""
-  }));
 
   const timeRange = analysis.firstTime && analysis.lastTime ? `${analysis.firstTime} → ${analysis.lastTime}` : "--";
   return {

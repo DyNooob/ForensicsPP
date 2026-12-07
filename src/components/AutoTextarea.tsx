@@ -24,6 +24,7 @@ import React from "react";
 export type AutoTextareaProps = React.TextareaHTMLAttributes<HTMLTextAreaElement> & {
   minRows?: number;
   maxRows?: number;
+  onRun?: () => void;
 };
 
 export function revealTextareaSelection(element: HTMLTextAreaElement, start: number, end: number) {
@@ -58,7 +59,7 @@ export function revealTextareaSelection(element: HTMLTextAreaElement, start: num
 /** A single native textarea: content grows, large documents stay scrollable,
  * and user resizing establishes a preferred height for subsequent edits. */
 export const AutoTextarea = React.forwardRef<HTMLTextAreaElement, AutoTextareaProps>(function AutoTextarea(
-  { minRows, maxRows = 24, className, style, onInput, ...props }, forwardedRef
+  { minRows, maxRows = 24, className, style, onInput, onKeyDown, onRun, ...props }, forwardedRef
 ) {
   const elementRef = React.useRef<HTMLTextAreaElement>(null);
   const manualHeight = React.useRef(0);
@@ -112,6 +113,15 @@ export const AutoTextarea = React.forwardRef<HTMLTextAreaElement, AutoTextareaPr
     };
   }, [fit]);
 
+  const shortcuts = props["aria-keyshortcuts"];
   return <textarea {...props} ref={elementRef} className={className} style={style} data-auto-size="true"
+    aria-keyshortcuts={onRun ? ["Control+Enter Meta+Enter", shortcuts].filter(Boolean).join(" ") : shortcuts}
+    onKeyDown={event => {
+      onKeyDown?.(event);
+      if (!onRun || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229
+        || event.key !== "Enter" || event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey)) return;
+      event.preventDefault();
+      if (!event.repeat) onRun();
+    }}
     onInput={(event) => { onInput?.(event); fit(); }} />;
 });

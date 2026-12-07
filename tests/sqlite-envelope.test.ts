@@ -21,7 +21,8 @@
 
 import { describe, expect, it } from "vitest";
 import { buildSqliteEnvelope } from "../src/features/sqlite/envelope";
-import type { SqliteForensicAnalysis, SqliteRecoveredRecord } from "../src/features/sqlite/forensic";
+import type { SqliteForensicAnalysis } from "../src/features/sqlite/forensic";
+import type { SqliteRecoveredRecord } from "../src/features/sqlite/recovery";
 import { currentAnalysisResult, analysisResultHistory, clearAnalysisResults, publishAnalysisResult } from "../src/features/analysis/resultStore";
 
 function makeAnalysis(overrides: Partial<SqliteForensicAnalysis> = {}): SqliteForensicAnalysis {
@@ -54,6 +55,8 @@ function makeRecovered(count: number): SqliteRecoveredRecord[] {
     pageNumber: index + 1,
     offset: index * 16,
     payloadOffset: index * 16 + 2,
+    fileOffset: index * 16,
+    payloadFileOffset: index * 16 + 2,
     source: "main" as const,
     area: "freelist" as const,
     walFrame: null,
@@ -62,7 +65,11 @@ function makeRecovered(count: number): SqliteRecoveredRecord[] {
     payloadSize: 64,
     columnCount: 3,
     values: [],
-    confidence: "medium" as const
+    confidence: "medium" as const,
+    tableCandidates: [],
+    overflowPages: [],
+    overflowBytes: 0,
+    notes: []
   }));
 }
 
@@ -80,11 +87,12 @@ describe("buildSqliteEnvelope", () => {
     expect(envelope.data.recoveredRecordCount).toBe(0);
   });
 
-  it("surfaces deleted-record recovery as a finding and artifacts", () => {
+  it("surfaces record candidates as a finding and artifacts", () => {
     const analysis = makeAnalysis({ recoveredRecords: makeRecovered(7) });
     const envelope = buildSqliteEnvelope(analysis, { name: "recovered.db", size: 8192 });
     const recovery = envelope.findings.find((finding) => finding.category === "sqlite-recovery");
     expect(recovery).toBeDefined();
+    expect(recovery?.title).toBe("Recovered record candidates");
     expect(recovery?.level).toBe("warn");
     expect(envelope.artifacts).toHaveLength(7);
     expect(envelope.artifacts[0].kind).toBe("recovered-record");
@@ -102,6 +110,20 @@ describe("buildSqliteEnvelope", () => {
 
     const withError = buildSqliteEnvelope(makeAnalysis({ walError: "checksum mismatch" }), { name: "bad.db", size: 512 });
     expect(withError.findings.some((finding) => finding.title === "WAL error" && finding.level === "error")).toBe(true);
+    expect(withError.summary.text).toContain("WAL attached, replay unavailable");
+  });
+
+  it("exports the original WAL filename and physical offset with recovery artifacts", () => {
+    const [main, wal] = makeRecovered(2);
+    Object.assign(wal, { source: "wal", walFrame: 3, fileOffset: 9500, payloadFileOffset: 9502 });
+    const report = buildSqliteEnvelope(makeAnalysis({ recoveredRecords: [main, wal] }), {
+      name: "test.db", size: 4096, wal: true, walName: "test.db.wal", walSize: 12000
+    });
+    expect(report.source.map(({ name, size }) => ({ name, size }))).toEqual([
+      { name: "test.db", size: 4096 }, { name: "test.db.wal", size: 12000 }
+    ]);
+    expect(report.artifacts[0]).toMatchObject({ path: "test.db", offset: 0, size: 66 });
+    expect(report.artifacts[1]).toMatchObject({ path: "test.db.wal", offset: 9500, size: 66, label: expect.stringContaining("WAL frame 3") });
   });
 
   it("caps recovered-record artifacts at 500", () => {

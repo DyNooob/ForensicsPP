@@ -21,20 +21,43 @@
 
 import { minifySqlText, parseSqlDump } from "./analyzer";
 import type { SqlParseResult } from "../../models";
+import { decodeTextWithBom } from "../../utils/textEncoding";
 
 export type SqlWorkerRequest =
   | { mode: "parse"; text: string; name: string; size: number }
+  | { mode: "parse-file"; file: File; encoding: string }
   | { mode: "minify"; text: string }
   | { mode: "format"; text: string; dialect: string };
 
-export type SqlWorkerResult = SqlParseResult | { text: string };
+export type SqlImportResult = { result: SqlParseResult; editorPreview: string; truncatedPreview: boolean };
+export type SqlWorkerResult = SqlImportResult | { text: string };
+
+const EDITOR_PREVIEW_LIMIT = 20_000;
 
 self.onmessage = async (event: MessageEvent<SqlWorkerRequest>) => {
   try {
     const request = event.data;
     let result: SqlWorkerResult;
-    if (request.mode === "parse") {
-      result = parseSqlDump(request.text, request.name, request.size);
+    if (request.mode === "parse" || request.mode === "parse-file") {
+      let text: string;
+      let name: string;
+      let size: number;
+      if (request.mode === "parse") {
+        ({ text, name, size } = request);
+      } else {
+        ({ name, size } = request.file);
+        const bytes = new Uint8Array(await request.file.arrayBuffer());
+        try {
+          text = request.encoding === "auto" ? decodeTextWithBom(bytes, false, true) : new TextDecoder(request.encoding, { fatal: true }).decode(bytes);
+        } catch {
+          throw new Error("SQL_ENCODING");
+        }
+      }
+      result = {
+        result: parseSqlDump(text, name, size),
+        editorPreview: request.mode === "parse-file" ? text.slice(0, EDITOR_PREVIEW_LIMIT) : "",
+        truncatedPreview: request.mode === "parse-file" && text.length > EDITOR_PREVIEW_LIMIT,
+      };
     } else if (request.mode === "minify") {
       result = { text: minifySqlText(request.text) };
     } else {

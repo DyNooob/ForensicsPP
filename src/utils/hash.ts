@@ -19,7 +19,6 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import CryptoJS from "crypto-js";
 import { md5, sha1 } from "@noble/hashes/legacy.js";
 import { sha256, sha512 } from "@noble/hashes/sha2.js";
 import { sha3_512, keccak_512 } from "@noble/hashes/sha3.js";
@@ -30,18 +29,6 @@ import { sha256Bytes, sha256BytesAsync } from "./sha256";
 // Node-only random generator, which throws in production Web Workers.
 import sm3 from "sm-crypto/src/sm3/index.js";
 import type { HashBundle } from "../models";
-
-export function bytesToWordArray(bytes: Uint8Array) {
-  const words: number[] = [];
-  for (let index = 0; index < bytes.length; index += 1) {
-    words[index >>> 2] |= bytes[index] << (24 - (index % 4) * 8);
-  }
-  return CryptoJS.lib.WordArray.create(words, bytes.length);
-}
-
-export async function fileHashes(file: File) {
-  return hashSelectedFile(file, ["md5", "sha1", "sha256", "sha512"]);
-}
 
 const streamDigests = { md5, sha1, sha256, sha512, sha3: sha3_512, keccak512: keccak_512 };
 type StreamAlgorithm = keyof typeof streamDigests;

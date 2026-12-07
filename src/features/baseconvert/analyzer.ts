@@ -32,11 +32,15 @@ export const MAX_BASE_CONVERT_INPUT_CHARS = 1_000_000;
 export const MAX_BASE_CONVERT_ROWS = 10_000;
 
 type Width = typeof BASE_CONVERT_WIDTHS[number];
-export type BaseConvertOptions = { mode: "auto" | number; fallbackBase: number; width: 0 | Width };
+export type BaseInputMode = "auto" | "hex-bytes" | "binary-bytes" | number;
+export type BaseInputByteOrder = "big" | "little";
+type RepresentationOptions = { byteOrder?: BaseInputByteOrder; signedBytes?: boolean; outputRadix?: number };
+export type BaseConvertOptions = { mode: BaseInputMode; fallbackBase: number; width: 0 | Width } & RepresentationOptions;
 type InputMethod = "prefix" | "hex-bytes" | "binary-bytes" | "fallback" | "manual";
+type ByteMethod = "hex-bytes" | "binary-bytes";
 
 export type BaseConvertRow =
-  | { input: string; error: "empty" | "invalid" | "digits"; radix: number }
+  | { input: string; error: "empty" | "invalid" | "digits" | "byte-length"; radix: number }
   | {
       input: string;
       radix: number;
@@ -53,10 +57,12 @@ export type BaseConvertRow =
       signed32: string;
       signed64: string;
       representation: "bytes" | "magnitude" | "twos-complement";
-      width?: Width;
+      width?: number;
       widthError?: true;
       signedWidth?: string;
       unsignedWidth?: string;
+      inputBytes?: { order: BaseInputByteOrder; bits: number; signed: boolean; hex: string; ascii: string };
+      customOutput?: { radix: number; value: string };
       error?: never;
     };
 
@@ -66,6 +72,14 @@ export function isInputRadix(value: unknown): value is number {
 
 export function isBaseConvertWidth(value: unknown): value is 0 | Width {
   return value === 0 || BASE_CONVERT_WIDTHS.some((width) => value === width);
+}
+
+export function isBaseInputMode(value: unknown): value is BaseInputMode {
+  return value === "auto" || value === "hex-bytes" || value === "binary-bytes" || isInputRadix(value);
+}
+
+function isByteMethod(method: InputMethod): method is ByteMethod {
+  return method === "hex-bytes" || method === "binary-bytes";
 }
 
 function cleanGroups(text: string) {
@@ -100,10 +114,20 @@ function resolveInput(text: string, mode: BaseConvertOptions["mode"], fallbackBa
 } {
   const prefix = /^0([box])/i.exec(text);
   const prefixRadix = prefix ? prefixes[prefix[1].toLowerCase() as keyof typeof prefixes] : undefined;
+  if (mode === "hex-bytes" || mode === "binary-bytes") {
+    const radix = mode === "hex-bytes" ? 16 : 2;
+    const body = prefixRadix === radix ? text.slice(2).trimStart() : text;
+    const clean = radix === 16 && hexPairs.test(body) ? body.replace(/[\s:-]/g, "") : cleanGroups(body);
+    return { clean, radix, method: mode };
+  }
   if (mode !== "auto") {
     if (prefixRadix === mode) return { clean: cleanGroups(text.slice(2)), radix: mode, method: "prefix" };
     const clean = mode === 16 && hexPairs.test(text) ? text.replace(/[\s:-]/g, "") : cleanGroups(text);
     return { clean, radix: mode, method: "manual" };
+  }
+  if (binaryOctets.test(text)) return { clean: text.replace(/\s+/g, ""), radix: 2, method: "binary-bytes" };
+  if (hexPairs.test(text) && (fallbackBase === 16 || /[a-f:-]/i.test(text))) {
+    return { clean: text.replace(/[\s:-]/g, ""), radix: 16, method: "hex-bytes" };
   }
   if (prefixRadix) {
     const clean = cleanGroups(text.slice(2));
@@ -113,35 +137,54 @@ function resolveInput(text: string, mode: BaseConvertOptions["mode"], fallbackBa
     const literal = cleanGroups(text);
     if (!clean || !literal || !hasOnlyDigits(literal, fallbackBase)) return { clean, radix: prefixRadix, method: "prefix" };
   }
-  if (binaryOctets.test(text)) return { clean: text.replace(/\s+/g, ""), radix: 2, method: "binary-bytes" };
-  if (hexPairs.test(text) && (fallbackBase === 16 || /[a-f:-]/i.test(text))) {
-    return { clean: text.replace(/[\s:-]/g, ""), radix: 16, method: "hex-bytes" };
-  }
   return { clean: cleanGroups(text), radix: fallbackBase, method: "fallback" };
 }
 
-export function analyzeValue(input: string, fallbackBase: number, mode: BaseConvertOptions["mode"] = "auto", width: BaseConvertOptions["width"] = 0): BaseConvertRow {
+const asciiPreview = (bytes: number[]) => bytes.map((byte) => byte >= 32 && byte <= 126 ? String.fromCharCode(byte) : ".").join("");
+
+export function analyzeValue(input: string, fallbackBase: number, mode: BaseInputMode = "auto", width: BaseConvertOptions["width"] = 0,
+  options: RepresentationOptions = {}): BaseConvertRow {
   const text = input.trim();
   const unsignedText = text.replace(/^[+-]/, "");
   const fallback = isInputRadix(fallbackBase) ? fallbackBase : 16;
-  const source = resolveInput(unsignedText, isInputRadix(mode) ? mode : "auto", fallback);
+  const source = resolveInput(unsignedText, isBaseInputMode(mode) ? mode : "auto", fallback);
   const { clean, radix, method } = source;
   if (!unsignedText) return { input, radix, error: "empty" };
   if (!clean) return { input, radix, error: "invalid" };
   if (clean.length > MAX_BASE_CONVERT_DIGITS) return { input, radix, error: "digits" };
   if (!hasOnlyDigits(clean, radix)) return { input, radix, error: "invalid" };
 
-  const magnitude = readInteger(clean, radix);
-  const negative = text.startsWith("-") && magnitude !== 0n;
-  const integer = negative ? -magnitude : magnitude;
+  const byteInput = isByteMethod(method);
+  const digitsPerByte = radix === 2 ? 8 : 2;
+  if (byteInput && clean.length % digitsPerByte !== 0) return { input, radix, error: "byte-length" };
+  const order = options.byteOrder === "little" ? "little" : "big";
+  const sourceBytes: number[] = [];
+  let numericDigits = clean;
+  if (byteInput) {
+    const groups = [];
+    for (let offset = 0; offset < clean.length; offset += digitsPerByte) {
+      const group = clean.slice(offset, offset + digitsPerByte);
+      groups.push(group);
+      sourceBytes.push(Number.parseInt(group, radix));
+    }
+    if (order === "little") numericDigits = groups.reverse().join("");
+  }
+
+  const unsigned = readInteger(numericDigits, radix);
+  const inputBits = sourceBytes.length * 8;
+  const signedBytes = byteInput && options.signedBytes === true && !/^[+-]/.test(text);
+  const integer = signedBytes ? BigInt.asIntN(inputBits, unsigned) : text.startsWith("-") ? -unsigned : unsigned;
+  const negative = integer < 0n;
+  const magnitude = negative ? -integer : integer;
   const sign = negative ? "-" : "";
   const hex = magnitude.toString(16).toUpperCase();
   const byteCount = radix === 16 ? Math.ceil(clean.length / 2) : radix === 2 ? Math.ceil(clean.length / 8) : 0;
+  const outputBits = width || (signedBytes ? inputBits : 0);
   const widthError = !!width && !(negative ? BigInt.asIntN(width, integer) === integer : BigInt.asUintN(width, integer) === integer);
-  const bitPattern = width && !widthError ? BigInt.asUintN(width, integer) : null;
+  const bitPattern = outputBits && !widthError ? BigInt.asUintN(outputBits, integer) : null;
   const byteString = widthError ? "" : bitPattern == null
     ? hex.padStart(Math.max(byteCount, Math.ceil(hex.length / 2)) * 2, "0")
-    : bitPattern.toString(16).padStart(width / 4, "0");
+    : bitPattern.toString(16).padStart(outputBits / 4, "0");
   const pairs = byteString.match(/../g) ?? [];
   const bytes = pairs.map((pair) => Number.parseInt(pair, 16));
   const be = bytes.map((byte) => byteHex[byte]);
@@ -153,32 +196,41 @@ export function analyzeValue(input: string, fallbackBase: number, mode: BaseConv
     octal: sign + "0o" + magnitude.toString(8),
     bytesBE: be.join(" "),
     bytesLE: be.reverse().join(" "),
-    ascii: bytes.map((byte) => byte >= 32 && byte <= 126 ? String.fromCharCode(byte) : ".").join(""),
+    ascii: asciiPreview(bytes),
     signed8: BigInt.asIntN(8, integer).toString(),
     signed16: BigInt.asIntN(16, integer).toString(),
     signed32: BigInt.asIntN(32, integer).toString(),
     signed64: BigInt.asIntN(64, integer).toString(),
-    representation: width ? "twos-complement" : negative ? "magnitude" : "bytes",
-    ...(width ? { width } : {}),
+    representation: outputBits ? "twos-complement" : negative ? "magnitude" : "bytes",
+    ...(outputBits ? { width: outputBits } : {}),
     ...(widthError ? { widthError: true } : {}),
-    ...(width && bitPattern != null ? { signedWidth: BigInt.asIntN(width, bitPattern).toString(), unsignedWidth: bitPattern.toString() } : {})
+    ...(outputBits && bitPattern != null ? { signedWidth: BigInt.asIntN(outputBits, bitPattern).toString(), unsignedWidth: bitPattern.toString() } : {}),
+    ...(byteInput ? { inputBytes: { order, bits: inputBits, signed: signedBytes,
+      hex: sourceBytes.map((byte) => byteHex[byte]).join(" "), ascii: asciiPreview(sourceBytes) } } : {}),
+    ...(isInputRadix(options.outputRadix) ? { customOutput: { radix: options.outputRadix,
+      value: integer.toString(options.outputRadix).toUpperCase() } } : {}),
   };
 }
 
 export type BaseConvertBatchResult =
   | { error: "input-limit" | "row-limit"; rows?: never }
-  | { rows: BaseConvertRow[]; converted: number; widthWarnings: number; error?: never };
+  | { rows: BaseConvertRow[]; inputRanges: BaseInputRange[]; converted: number; widthWarnings: number; error?: never };
+
+export type BaseInputRange = { start: number; end: number };
 
 export function convertBaseBatch(input: string, options: BaseConvertOptions): BaseConvertBatchResult {
   if (input.length > MAX_BASE_CONVERT_INPUT_CHARS) return { error: "input-limit" };
   const values: string[] = [];
+  const inputRanges: BaseInputRange[] = [];
   for (const match of input.matchAll(/[^\r\n,]+/g)) {
     const value = match[0].trim();
     if (!value) continue;
     if (values.length === MAX_BASE_CONVERT_ROWS) return { error: "row-limit" };
     values.push(value);
+    const start = match.index + match[0].indexOf(value);
+    inputRanges.push({ start, end: start + value.length });
   }
-  const rows = values.map((value) => analyzeValue(value, options.fallbackBase, options.mode, options.width));
+  const rows = values.map((value) => analyzeValue(value, options.fallbackBase, options.mode, options.width, options));
   let converted = 0;
   let widthWarnings = 0;
   for (const row of rows) {
@@ -186,7 +238,7 @@ export function convertBaseBatch(input: string, options: BaseConvertOptions): Ba
     converted += 1;
     if (row.widthError) widthWarnings += 1;
   }
-  return { rows, converted, widthWarnings };
+  return { rows, inputRanges, converted, widthWarnings };
 }
 
 export type IndexedBaseRow = { index: number; row: BaseConvertRow };
@@ -201,6 +253,10 @@ export function baseRowsToCsv(items: IndexedBaseRow[]) {
     "input", "detected_base", "decimal", "hex", "binary", "octal", "bytes_be", "bytes_le", "ascii", "signed8", "signed16",
     "signed32", "error", "signed64", "width_bits", "byte_representation", "signed_at_width", "unsigned_at_width", "width_error", "row"
   ];
+  const includeInputBytes = items.some(({ row }) => !row.error && row.inputBytes);
+  const includeCustomOutput = items.some(({ row }) => !row.error && row.customOutput);
+  if (includeInputBytes) header.push("input_byte_order", "input_bits", "signed_input_bytes", "input_bytes", "input_ascii");
+  if (includeCustomOutput) header.push("output_radix", "custom_output");
   return [
     header.join(","),
     ...items.map(({ row, index }) => {
@@ -209,6 +265,14 @@ export function baseRowsToCsv(items: IndexedBaseRow[]) {
         : [spreadsheetText(row.input), row.radix, row.decimal, row.hex, row.binary, row.octal, row.bytesBE, row.bytesLE,
             spreadsheetText(row.ascii), row.signed8, row.signed16, row.signed32, "", row.signed64, row.width ?? "",
             row.representation, row.signedWidth ?? "", row.unsignedWidth ?? "", row.widthError ? "out-of-range" : "", index + 1];
+      if (includeInputBytes) {
+        const bytes = row.error ? undefined : row.inputBytes;
+        fields.push(bytes?.order ?? "", bytes?.bits ?? "", bytes ? String(bytes.signed) : "", bytes?.hex ?? "", spreadsheetText(bytes?.ascii ?? ""));
+      }
+      if (includeCustomOutput) {
+        const output = row.error ? undefined : row.customOutput;
+        fields.push(output?.radix ?? "", spreadsheetText(output?.value ?? ""));
+      }
       return fields.map(escape).join(",");
     })
   ].join("\n");

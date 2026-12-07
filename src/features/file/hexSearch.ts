@@ -24,35 +24,47 @@ import { findByteSequence } from "../../utils/binary";
 
 export const HEX_SEARCH_BLOCK_BYTES = 2 * 1024 * 1024;
 export type HexMatch = { offset: number; wrapped: boolean };
+export type HexSearchDirection = "next" | "previous";
 
-function searchRanges(size: number, patternLength: number, start: number) {
+function searchRanges(size: number, patternLength: number, start: number, backwards: boolean) {
   const end = Math.max(0, size - patternLength + 1);
-  const cursor = Math.min(Math.max(0, start), end);
+  const cursor = Math.min(Math.max(0, backwards ? start + 1 : start), end);
+  if (backwards) return [
+    { start: 0, end: cursor, wrapped: false },
+    { start: cursor, end, wrapped: true }
+  ];
   return [
     { start: cursor, end, wrapped: false },
     { start: 0, end: cursor, wrapped: true }
   ];
 }
 
-export function findHexMatchInBytes(bytes: Uint8Array, pattern: Uint8Array, start: number): HexMatch | null {
-  if (!pattern.length) return null;
-  for (const range of searchRanges(bytes.length, pattern.length, start)) {
-    const offset = findByteSequence(bytes, pattern, range.start, range.end);
+export function findHexMatchInBytes(bytes: Uint8Array, pattern: Uint8Array, start: number, direction: HexSearchDirection = "next"): HexMatch | null {
+  if (!pattern.length || !Number.isSafeInteger(start)) return null;
+  const backwards = direction === "previous";
+  for (const range of searchRanges(bytes.length, pattern.length, start, backwards)) {
+    const offset = findByteSequence(bytes, pattern, range.start, range.end, backwards);
     if (offset >= 0) return { offset, wrapped: range.wrapped };
   }
   return null;
 }
 
-export async function findHexMatchInEvidence(reader: Pick<EvidenceReader, "size" | "read">, pattern: Uint8Array, start: number): Promise<HexMatch | null> {
+export async function findHexMatchInEvidence(reader: Pick<EvidenceReader, "size" | "read">, pattern: Uint8Array, start: number,
+  direction: HexSearchDirection = "next"): Promise<HexMatch | null> {
   if (!pattern.length || !Number.isSafeInteger(start)) return null;
-  for (const range of searchRanges(reader.size, pattern.length, start)) {
-    for (let position = range.start; position < range.end; position += HEX_SEARCH_BLOCK_BYTES) {
-      const candidates = Math.min(HEX_SEARCH_BLOCK_BYTES, range.end - position);
+  const backwards = direction === "previous";
+  for (const range of searchRanges(reader.size, pattern.length, start, backwards)) {
+    let cursor = backwards ? range.end : range.start;
+    while (backwards ? cursor > range.start : cursor < range.end) {
+      const first = backwards ? Math.max(range.start, cursor - HEX_SEARCH_BLOCK_BYTES) : cursor;
+      const end = backwards ? cursor : Math.min(range.end, cursor + HEX_SEARCH_BLOCK_BYTES);
+      const candidates = end - first;
       const length = candidates + pattern.length - 1;
-      const bytes = await reader.read(position, length);
+      const bytes = await reader.read(first, length);
       if (bytes.length !== length) throw new Error("Hex search did not receive the requested source bytes.");
-      const relativeOffset = findByteSequence(bytes, pattern, 0, candidates);
-      if (relativeOffset >= 0) return { offset: position + relativeOffset, wrapped: range.wrapped };
+      const relativeOffset = findByteSequence(bytes, pattern, 0, candidates, backwards);
+      if (relativeOffset >= 0) return { offset: first + relativeOffset, wrapped: range.wrapped };
+      cursor = backwards ? first : end;
     }
   }
   return null;

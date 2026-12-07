@@ -82,12 +82,24 @@ describe("buildDocumentForensicsEnvelope", () => {
   it("maps embedded extracts to artifacts", () => {
     const envelope = buildDocumentForensicsEnvelope(makeAnalysis({
       extracts: [
-        { id: "e1", name: "oleObject1.bin", size: 512, kind: "Embedded object", bytes: new Uint8Array(8) },
+        { id: "e1", name: "oleObject1.bin", size: 512, kind: "Embedded object", bytes: new Uint8Array(8), location: "word/embeddings/oleObject1.bin" },
         { id: "e2", name: "vbaProject.bin", size: 1024, kind: "VBA project", bytes: new Uint8Array(8) }
       ]
     }));
     expect(envelope.artifacts.filter((artifact) => artifact.kind === "document-extract")).toHaveLength(2);
+    expect(envelope.artifacts[0].path).toBe("word/embeddings/oleObject1.bin");
     expect(envelope.data.extractCount).toBe(2);
+  });
+
+  it("preserves case-sensitive URL paths and relationship provenance", () => {
+    const envelope = buildDocumentForensicsEnvelope(makeAnalysis({
+      findings: ["https://Example.com/Path?", "https://example.com/path?"].map(detail =>
+        makeFinding({ category: "external", detail, location: "word/_rels/document.xml.rels" })),
+    }));
+    expect(envelope.indicators.filter(item => item.type === "url")).toEqual([
+      { type: "url", value: "https://Example.com/Path?", normalized: "https://example.com/Path?", source: "document-relationships", context: "word/_rels/document.xml.rels" },
+      { type: "url", value: "https://example.com/path?", normalized: "https://example.com/path?", source: "document-relationships", context: "word/_rels/document.xml.rels" },
+    ]);
   });
 });
 

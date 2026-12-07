@@ -34,3 +34,7 @@ export async function sha256BytesAsync(bytes: Uint8Array) {
     : bytes.slice().buffer;
   return bytesToHex(new Uint8Array(await subtle.digest("SHA-256", source)));
 }
+
+export function sha256Text(text: string) {
+  return sha256BytesAsync(new TextEncoder().encode(text));
+}

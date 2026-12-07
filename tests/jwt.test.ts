@@ -27,6 +27,8 @@ import {
   extractJwtTokens,
   inspectJwtToken,
   jwtCryptoAlgorithm,
+  jwtTimeClaims,
+  scanJwtTokens,
   signJwtAsymmetric,
   signJwtHS256,
   signJwtHmac,
@@ -46,6 +48,44 @@ function pemFromDer(der: Uint8Array, label: string) {
 }
 
 describe("JWT analyzer", () => {
+  it("preserves token boundaries, empty signature segments and encrypted compact tokens", () => {
+    const header = base64UrlEncode('{"alg":"none","typ":"JWT"}');
+    const claims = base64UrlEncode('{"sub":"alice"}');
+    const unsigned = `${header}.${claims}.`;
+    const protectedHeader = base64UrlEncode('{"alg":"dir","enc":"A128GCM"}');
+    const encrypted = `${protectedHeader}..aXY.Y2lwaGVy.dGFn`;
+    expect(extractJwtTokens(`token=${unsigned}\nJWT: ${encrypted}\n${unsigned}`)).toEqual([unsigned, encrypted]);
+    expect(extractJwtTokens(`${header}.${claims}.YQ.extra.segment`)).toEqual([]);
+    expect(scanJwtTokens(encrypted).entries[0]).toMatchObject({ kind: "encrypted", alg: "dir" });
+    expect(inspectJwtToken(encrypted, "")).toMatchObject({ signatureState: "encrypted", payloadObject: null, rawPayload: "" });
+    expect(extractJwtTokens(`${header}.${base64UrlEncode('[]')}.`)).toEqual([]);
+  });
+
+  it("keeps original JSON and large integers exactly through formatting and marks duplicate names", () => {
+    const claims = '{"sub":"first", "sub":"later", "id":9007199254740993}';
+    const token = `${base64UrlEncode('{"alg":"none"}')}.${base64UrlEncode(claims)}.`;
+    const parsed = inspectJwtToken(token, "");
+    expect(parsed.rawPayload).toBe(claims);
+    expect(parsed.payloadText).toContain('"id": 9007199254740993');
+    expect(new Map(parsed.claimRows).get("id")).toBe("9007199254740993");
+    expect(parsed.payloadText.match(/"sub"/g)).toHaveLength(2);
+    expect(parsed.findings.some(({ title }) => title === "Duplicate JSON names")).toBe(true);
+  });
+
+  it("scans long dotted log noise without splitting it into partial tokens", () => {
+    const token = `${base64UrlEncode('{"alg":"HS256"}')}.${base64UrlEncode('{"sub":"after-noise"}')}.YQ`;
+    expect(extractJwtTokens("a.".repeat(1_000_000) + "\n" + token)).toEqual([token]);
+  });
+
+  it("treats exp as an exclusive boundary and distinguishes missing and invalid dates", () => {
+    const now = 1_760_000_000_000;
+    const claims = { exp: now / 1000, nbf: now / 1000, iat: "1760000000" };
+    expect(jwtTimeClaims(claims, now).map(field => field.status)).toEqual(["invalid", "started", "expired"]);
+    expect(jwtTimeClaims({ exp: 1e16 }, now).map(field => field.status)).toEqual(["missing", "missing", "invalid"]);
+    const token = `${base64UrlEncode('{"alg":"none"}')}.${base64UrlEncode(JSON.stringify(claims))}.`;
+    expect(new Map(inspectJwtToken(token, "", now).rows).get("exp status")).toBe("expired 0s ago");
+  });
+
   it("signJwtHS256 builds header.payload.signature with the correct HMAC", () => {
     const header = JSON.stringify({ alg: "HS256", typ: "JWT" });
     const payload = JSON.stringify({ sub: "1" });

@@ -19,56 +19,114 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { AnalysisNotice, FindingCard, ErrorNotice } from "../components/AnalysisNotice";
+import { AnalysisNotice, FindingCard, ErrorNotice, FileOpenFeedback } from "../components/AnalysisNotice";
 import { copyText } from "../utils/clipboard";
 import { localizeAnalysisText, sortFindings } from "../core/analysisPresentation";
-import { pngChunkSeverity } from "../features/png/parser";
 import { dimensionRecoveryMessage } from "../features/png/presentation";
+import { PNG_CHUNK_LIMIT } from "../features/png/parser";
 import React from "react";
 import { PasteButton } from "../components/ClipboardImport";
 import { AutoTextarea } from "../components/AutoTextarea";
 import { Modal } from "antd";
-import { ImageViewer } from "../components/image/ImageViewer";
+import { ImageViewer, type ImageViewState } from "../components/image/ImageViewer";
 import { ImageMetadata, ImageMetadataHighlights } from "../components/image/ImageMetadata";
 import { ImageReviewSummary } from "../components/image/ImageReviewSummary";
+import { ImageHiddenDirectory } from "../components/image/ImageHiddenDirectory";
+import { GifFrameDirectory } from "../components/image/GifFrameDirectory";
+import { JpegMarkerDirectory } from "../components/image/JpegMarkerDirectory";
+import { WebpDirectory } from "../components/image/WebpDirectory";
+import { HeifBoxDirectory } from "../components/image/HeifBoxDirectory";
+import { BmpDirectory } from "../components/image/BmpDirectory";
+import { TiffDirectory } from "../components/image/TiffDirectory";
+import { TiffExtentSummary, TiffTailDialog } from "../components/image/TiffFileExtent";
+import { TiffPagePicker, TiffPreviewPane, tiffPageLabel, tiffPreviewMessage } from "../components/image/TiffPreviewPane";
+import { useTiffPageRaster } from "../components/image/useTiffPageRaster";
+import { PngChunkDirectory } from "../components/image/PngChunkDirectory";
 import { subscribeToolHandoff, takeToolHandoff } from "../core/toolHandoff";
-import { AButton, ALinearProgress, ASegmentedButton, ASegmentedGroup, InfoTable, PanelTitle } from "../components/ui";
+import { AButton, ALinearProgress, ASegmentedButton, ASegmentedGroup, InfoTable, PanelTitle, ResponsiveDataTable } from "../components/ui";
 import { copy } from "../i18n";
-import type { ImageInfo } from "../models";
+import type { ImageInfo, ImagePixelScope, ImageRepairCopy, ImageTiffDirectoryRef, ImageTiffPageSource } from "../models";
 import { buildImageEnvelope } from "../features/image/envelope";
 import { scanQrRobust } from "../features/qr/scan";
-import { useStaleRunGuard } from "../core/runtime";
+import { qrOriginalLocation } from "../features/qr/analyzer";
+import type { QrScanStrategy } from "../features/qr/qr.worker";
+import { useToolRuntime } from "../core/runtime";
+import { useWorkspaceSessionData } from "../core/runtime/workspaceActivity";
 import { clearAnalysisResult, publishAnalysisResult } from "../features/analysis/resultStore";
-import { downloadBlob, downloadJsonFile, formatBytes } from "../utils/files";
+import { downloadBlob, downloadJsonFile, downloadTextFile, formatBytes } from "../utils/files";
 import { useToolWorkspace } from "../utils/useToolWorkspace";
 import { runWorkerTask } from "../utils/workerTask";
-import type { ImageAnalysisResult, ImageBasicsWorkerResult, ImageRepairWorkerResult, ImageWorkerRequest } from "../features/image/image.worker";
+import { takeToolDropFiles } from "../utils/droppedFiles";
+import type { ImageAnalysisResult, ImageBasicsWorkerResult, ImageRepairWorkerResult, ImageWorkerRequest, TiffHiddenPixelResult, TiffPreviewResult } from "../features/image/image.worker";
 
 type ImageService = (...args: any[]) => any;
-type ImageRepairCandidate = { label: string; note: string; bytes: Uint8Array; mime: string };
+type ImageRepairCandidate = Pick<ImageRepairCopy, "method" | "label" | "notes" | "bytes" | "mime">;
+type ImageLightboxState = { src: string; label: string; filename?: string | null; open?: boolean; view?: ImageViewState };
 type ImageWorkspace = { name: string; type: string; lastModified: number; bytes: Uint8Array };
+type TiffPageScan = { result: TiffHiddenPixelResult; pixelScope: ImagePixelScope };
+type TiffHiddenFile = NonNullable<ImageBasicsWorkerResult["analysis"]["tiffHidden"]> & {
+  pages: Map<number, TiffPageScan>;
+};
+type ImageSource = { file: File; bytes: Uint8Array; image: HTMLImageElement | null; exif: Record<string, unknown>; format: string; tiffHidden?: TiffHiddenFile };
 type QrPoint = [string, string];
 type ImageQrResult = {
+  found: boolean;
+  tiffPage?: ImageTiffPageSource;
   payload: string;
+  payloadBytes: number[];
   payloadType: string;
   decodedBytes: number;
   scanWidth: number;
   scanHeight: number;
-  scanStrategy: string;
+  scanStrategy: QrScanStrategy | null;
   payloadRows: QrPoint[];
   cornerRows: QrPoint[];
   geometryRows: QrPoint[];
 };
 const MAX_IMAGE_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_PERSISTED_IMAGE_BYTES = 8 * 1024 * 1024;
+const RECENT_TIFF_SCANS = 3;
 
-function scaledQrLocation(location: Record<string, unknown>, scaleX: number, scaleY: number) {
-  return Object.fromEntries(Object.entries(location).map(([key, value]) => {
-    if (!value || typeof value !== "object") return [key, value];
-    const point = value as { x?: number; y?: number };
-    if (typeof point.x !== "number" || typeof point.y !== "number") return [key, value];
-    return [key, { ...point, x: point.x * scaleX, y: point.y * scaleY }];
-  }));
+const runImageWorker = <T,>(request: ImageWorkerRequest, transfer: Transferable[], signal: AbortSignal) => runWorkerTask<ImageWorkerRequest, T>({
+  createWorker: () => new Worker(new URL("../features/image/image.worker.ts", import.meta.url), { type: "module" }),
+  request,
+  transfer,
+  signal,
+  timeoutMs: 120_000
+});
+const readTiffPage = (source: File, offset: number, signal: AbortSignal) =>
+  runImageWorker<TiffPreviewResult>({ action: "tiff-preview", source, offset }, [], signal);
+
+function imageStem(name: string) {
+  return name.replace(/\.[^.]+$/, "") || "image";
+}
+
+function applyTiffHiddenScan(image: ImageInfo, tiffDirectory: ImageTiffDirectoryRef, result: TiffHiddenPixelResult, pixelScope?: ImagePixelScope): ImageInfo {
+  return {
+    ...image,
+    hiddenScan: { tiffDirectory, pixelScope },
+    hiddenFindings: result.findings,
+    hiddenRows: result.hiddenRows,
+    lsbCandidates: result.lsbCandidates,
+    hiddenPayloads: [...image.hiddenPayloads.filter(payload => payload.offsetBasis === "file"), ...result.hiddenPayloads]
+  };
+}
+
+function rememberTiffPageScan(pages: Map<number, TiffPageScan>, offset: number, scan: TiffPageScan) {
+  pages.delete(offset);
+  pages.set(offset, scan);
+  if (pages.size > RECENT_TIFF_SCANS) {
+    const oldest = pages.keys().next();
+    if (!oldest.done) pages.delete(oldest.value);
+  }
+}
+
+function pixelScopeText(scope: ImagePixelScope, t: (typeof copy)["zh"]) {
+  return t.imageNativePixelScope
+    .replace("{tileWidth}", String(scope.width))
+    .replace("{tileHeight}", String(scope.height))
+    .replace("{imageWidth}", String(scope.sourceWidth))
+    .replace("{imageHeight}", String(scope.sourceHeight));
 }
 
 function formatExifValue(value: unknown) {
@@ -97,42 +155,16 @@ function formatExifValue(value: unknown) {
   }
 }
 
-function dataUrlToBytes(dataUrl: string): { bytes: Uint8Array; mime: string } | null {
-  const comma = dataUrl.indexOf(",");
-  if (comma < 0) return null;
-  const meta = dataUrl.slice(0, comma);
-  const isBase64 = /;base64/i.test(meta);
-  const mimeMatch = /data:([^;,]*)/.exec(meta);
-  const mime = mimeMatch?.[1] || "image/png";
-  const raw = dataUrl.slice(comma + 1);
-  let bytes: Uint8Array;
-  if (isBase64) {
-    const binary = atob(raw);
-    bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-  } else {
-    bytes = new TextEncoder().encode(decodeURIComponent(raw));
-  }
-  return { bytes, mime };
-}
-
 function sanitizeChannelLabel(label: string) {
   const slug = label.replace(/[^\w.-]+/g, "-").replace(/^-+|-+$/g, "") || "channel";
   return slug;
 }
 
-function downloadChannelImage(name: string, label: string, dataUrl: string) {
-  const parsed = dataUrlToBytes(dataUrl);
-  if (!parsed) return;
-  const base = (name || "image").replace(/\.[^.]+$/, "");
-  downloadBlob(`${base}-${sanitizeChannelLabel(label)}.png`, new Blob([parsed.bytes.slice()], { type: parsed.mime }));
-}
-
 export type ImageToolServices = {
   buildAutoRevealPreviews: ImageService;
   bytesToDataUrl: ImageService;
-  createChannelPreviews: ImageService;
-  createImageAnalysisPixels: ImageService;
+  createChannelPreviews: typeof import("../features/image/analyzer").createChannelPreviews;
+  createImageAnalysisPixels: typeof import("../features/image/analyzer").createImageAnalysisPixels;
   detectImageFormat: ImageService;
   emptyImageChannels: ImageService;
   guessImageDimensions: ImageService;
@@ -154,13 +186,23 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
     buildAutoRevealPreviews, bytesToDataUrl, createChannelPreviews, createImageAnalysisPixels,
     detectImageFormat, emptyImageChannels, guessImageDimensions,
     imageExtensionForMime, imageMimeForFormat, imagePlaceholderDataUrl,
-    loadBrowserImage, revokeImagePreviewUrl, revokeImageObjectUrls
+    loadBrowserImage, revokeImagePreviewUrl, revokeImagePreviewUrls, revokeImageObjectUrls
   } = services;
   const isEnglish = t.waiting === "Waiting";
   const [imageInfo, setImageInfo] = React.useState<ImageInfo | null>(null);
+  const [tiffPageOffset, setTiffPageOffset] = React.useState<number | null>(null);
+  const [tiffDirectoryOffset, setTiffDirectoryOffset] = React.useState<number | null>(null);
+  const [showTiffTail, setShowTiffTail] = React.useState(false);
+  const [tiffPrimaryIssue, setTiffPrimaryIssue] = React.useState<Exclude<TiffPreviewResult, { png: Blob }> | undefined>();
   const [previewVersion, setPreviewVersion] = React.useState<"original" | "recovered">("original");
-  const [loading, setLoading] = React.useState(false);
+  const sourceRuntime = useToolRuntime("image", active, { background: true });
+  const loading = sourceRuntime.status === "running";
+  const cancelled = sourceRuntime.status === "cancelled";
+  const openError = sourceRuntime.error?.error ?? "";
+  const [openingFile, setOpeningFile] = React.useState("");
+  const [attempt, setAttempt] = React.useState<{ file: File; persist: boolean } | null>(null);
   const [advancedTask, setAdvancedTask] = React.useState<"hidden" | "channels" | "repair" | "">("");
+  const hiddenScanning = advancedTask === "hidden";
   const advancedTaskRef = React.useRef<typeof advancedTask>("");
   const updateAdvancedTask = (task: typeof advancedTask) => {
     advancedTaskRef.current = task;
@@ -177,8 +219,10 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
   });
   const [imageFormatLayer, setImageFormatLayer] = React.useState<"container" | "exif" | "PNG" | "GIF" | "JPEG" | "WEBP" | "BMP" | "TIFF" | "HEIF/AVIF">("container");
   const [qrResult, setQrResult] = React.useState<ImageQrResult | null>(null);
-  const [qrScanning, setQrScanning] = React.useState(false);
-  const [lightbox, setLightbox] = React.useState<{ src: string; label: string; open?: boolean } | null>(null);
+  const qrRuntime = useToolRuntime("image", active, { background: true });
+  const qrScanning = qrRuntime.status === "running";
+  const [lightbox, setLightbox] = React.useState<ImageLightboxState | null>(null);
+  const overviewViews = React.useRef(new Map<string, ImageViewState>());
   const [restoredSource, setRestoredSource] = React.useState<ImageWorkspace | null>(null);
   React.useEffect(() => {
     if (!active || typeof window === "undefined") return;
@@ -190,16 +234,33 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
 
   const inputRef = React.useRef<HTMLInputElement | null>(null);
   const analysisIdRef = React.useRef(0);
-  const abortRef = React.useRef<AbortController | null>(null);
-  const guard = useStaleRunGuard(active);
+  const advancedAbortRef = React.useRef<AbortController | null>(null);
   const channelTimerRef = React.useRef<number | null>(null);
   const autoHiddenAnalysisRef = React.useRef<number | null>(null);
   const restoreStartedRef = React.useRef(false);
-  const sourceRef = React.useRef<{ file: File; bytes: Uint8Array; image: HTMLImageElement | null; exif: Record<string, unknown>; format: string } | null>(null);
+  const sourceRef = React.useRef<ImageSource | null>(null);
+  const tiffLayer = imageInfo?.formatLayers.find(layer => layer.format === "TIFF");
+  const tiffExtent = tiffLayer?.tiff.referencedExtent;
+  const tiffTail = tiffExtent?.status === "resolved" && tiffExtent.trailingBytes > 0 ? tiffExtent : null;
+  const tiffPages = React.useMemo(() => tiffLayer?.tiff.directories.filter(directory => directory.offset === tiffLayer.tiff.ifd0Offset || directory.raster) ?? [], [tiffLayer]);
+  const tiffPageIndex = Math.max(0, tiffPages.findIndex(directory => directory.offset === tiffPageOffset));
+  const activeTiffDirectory = tiffPages[tiffPageIndex];
+  const tiffDirectory: ImageTiffDirectoryRef | undefined = activeTiffDirectory && { page: tiffPageIndex + 1, offset: activeTiffDirectory.offset };
+  const secondaryTiffOffset = tiffPageIndex > 0 ? tiffDirectory?.offset ?? null : null;
+  const tiffRaster = useTiffPageRaster(sourceRef.current?.file, secondaryTiffOffset, readTiffPage, loadBrowserImage);
+  const pageLoading = secondaryTiffOffset !== null && !tiffRaster;
+  const pixelImage = secondaryTiffOffset === null ? sourceRef.current?.image ?? null : tiffRaster && "image" in tiffRaster ? tiffRaster.image : null;
+  const tiffPageSource: ImageTiffPageSource | undefined = tiffDirectory && pixelImage ? {
+    ...tiffDirectory, width: pixelImage.naturalWidth, height: pixelImage.naturalHeight,
+    rendering: secondaryTiffOffset !== null || imageInfo?.tiffPixelPreview ? "rgba8" : "browser"
+  } : undefined;
   const originalUrlRef = React.useRef("");
+  const tiffPrimaryUrlRef = React.useRef("");
   const releaseOriginalUrl = React.useCallback(() => {
     if (originalUrlRef.current) URL.revokeObjectURL(originalUrlRef.current);
+    if (tiffPrimaryUrlRef.current) URL.revokeObjectURL(tiffPrimaryUrlRef.current);
     originalUrlRef.current = "";
+    tiffPrimaryUrlRef.current = "";
   }, []);
   const workspace = useToolWorkspace<ImageWorkspace>({
     id: "image",
@@ -208,9 +269,12 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
     onRestore: setRestoredSource
   });
 
+  useWorkspaceSessionData(Boolean(attempt || (imageInfo && (workspace.state !== "saved"
+    || imageInfo.size > MAX_PERSISTED_IMAGE_BYTES || previewVersion === "recovered" || tiffPageOffset !== null))));
+
   React.useEffect(() => () => {
     analysisIdRef.current += 1;
-    abortRef.current?.abort();
+    advancedAbortRef.current?.abort();
     if (channelTimerRef.current !== null) window.clearTimeout(channelTimerRef.current);
     revokeImageObjectUrls();
     releaseOriginalUrl();
@@ -220,24 +284,52 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
     if (active) return;
     setLightbox(null);
     analysisIdRef.current += 1;
-    abortRef.current?.abort();
-    abortRef.current = null;
+    advancedAbortRef.current?.abort();
+    advancedAbortRef.current = null;
     if (channelTimerRef.current !== null) {
       window.clearTimeout(channelTimerRef.current);
       channelTimerRef.current = null;
     }
-    setLoading(false);
     updateAdvancedTask("");
     setIsImageDropActive(false);
   }, [active]);
 
-  const runImageWorker = <T,>(request: ImageWorkerRequest, transfer: Transferable[], signal: AbortSignal) => runWorkerTask<ImageWorkerRequest, T>({
-    createWorker: () => new Worker(new URL("../features/image/image.worker.ts", import.meta.url), { type: "module" }),
-    request,
-    transfer,
-    signal,
-    timeoutMs: 120_000
-  });
+  const selectTiffPage = (offset: number) => {
+    const index = tiffPages.findIndex(directory => directory.offset === offset);
+    if (!imageInfo || index < 0 || offset === tiffDirectory?.offset) return;
+    analysisIdRef.current += 1;
+    advancedAbortRef.current?.abort();
+    advancedAbortRef.current = null;
+    if (channelTimerRef.current !== null) window.clearTimeout(channelTimerRef.current);
+    channelTimerRef.current = null;
+    updateAdvancedTask("");
+    setError("");
+    setLightbox(null);
+    qrRuntime.reset();
+    setQrResult(null);
+    revokeImagePreviewUrls(imageInfo.channelDataUrls);
+    const resetPage: ImageInfo = {
+      ...imageInfo,
+      hiddenScan: undefined,
+      hiddenFindings: [],
+      hiddenRows: [],
+      lsbCandidates: [],
+      hiddenPayloads: imageInfo.hiddenPayloads.filter(payload => payload.offsetBasis === "file"),
+      channelScope: undefined,
+      channelDataUrls: emptyImageChannels(""),
+      autoRevealPreviews: []
+    };
+    const source = sourceRef.current;
+    const pages = source?.tiffHidden?.pages;
+    const cached = pages?.get(offset);
+    if (source && pages && cached) {
+      rememberTiffPageScan(pages, offset, cached);
+      const next = applyTiffHiddenScan(resetPage, { page: index + 1, offset }, cached.result, cached.pixelScope);
+      setImageInfo(next);
+      publishAnalysisResult("image", buildImageEnvelope(next), [source.file]);
+    } else setImageInfo(resetPage);
+    setTiffPageOffset(offset);
+  };
 
   const handleImage = async (file: File | undefined, persist = true) => {
     if (!file || !active) return;
@@ -245,151 +337,171 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
     if (persist) {
       restoreStartedRef.current = true;
       setRestoredSource(null);
-      workspace.clear();
     }
-    if (persist) setStorageNotice("");
+    sourceRuntime.cancel();
     analysisIdRef.current += 1;
-    abortRef.current?.abort();
-    abortRef.current = null;
+    advancedAbortRef.current?.abort();
+    advancedAbortRef.current = null;
     if (channelTimerRef.current !== null) {
       window.clearTimeout(channelTimerRef.current);
       channelTimerRef.current = null;
     }
-    services.revokeImageObjectUrls();
-    releaseOriginalUrl();
-    sourceRef.current = null;
-    setImageInfo(null);
-    clearAnalysisResult("image");
     updateAdvancedTask("");
-    setQrResult(null);
-    setQrScanning(false);
-    setImagePage("overview");
-    setImageFormatLayer("container");
-    setLoading(false);
-    autoHiddenAnalysisRef.current = null;
-    if (file.size > MAX_IMAGE_FILE_BYTES) {
-      setError(isEnglish ? "This image exceeds the 64 MiB browser analysis limit." : "图片超过 64 MiB，无法在浏览器中直接分析。");
-      return;
-    }
-    const analysisId = analysisIdRef.current + 1;
-    analysisIdRef.current = analysisId;
-    const requestId = guard.next();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setLoading(true);
+    setOpeningFile(file.name);
     setError("");
+    const oversized = file.size > MAX_IMAGE_FILE_BYTES;
+    setAttempt(oversized ? null : { file, persist });
     try {
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      if (!active || controller.signal.aborted || analysisId !== analysisIdRef.current) return;
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      if (!active || controller.signal.aborted || analysisId !== analysisIdRef.current) return;
-      const detectedFormat = detectImageFormat(bytes, file.type);
-      const guessedDimensions = guessImageDimensions(bytes, detectedFormat);
-      const oversizedHeader = guessedDimensions.width * guessedDimensions.height > 50_000_000 || guessedDimensions.width > 65535 || guessedDimensions.height > 65535;
-      const sourceMime = /^image\//i.test(file.type) ? file.type : imageMimeForFormat(detectedFormat, file.type || "application/octet-stream");
-      const rawDataUrl = oversizedHeader ? "" : URL.createObjectURL(file.type === sourceMime ? file : file.slice(0, file.size, sourceMime));
-      originalUrlRef.current = rawDataUrl;
-      if (!active || controller.signal.aborted || analysisId !== analysisIdRef.current) return;
-      let image: HTMLImageElement | null = null;
-      let displayDataUrl = rawDataUrl;
-      let heicPreview = false;
-      let heicError = "";
-      if (!oversizedHeader) { try { image = await loadBrowserImage(rawDataUrl); } catch { image = null; } }
-      if (!image && !oversizedHeader && detectedFormat === "HEIF/AVIF") {
+      await sourceRuntime.run(async ({ signal, requestId }) => {
+        if (oversized) throw new Error(isEnglish
+          ? "This image exceeds the 64 MiB browser analysis limit."
+          : "图片超过 64 MiB，无法在浏览器中直接分析。");
+        let rawDataUrl = "";
+        let displayDataUrl = "";
+        let committed = false;
         try {
-          const png = await runWorkerTask<{ file: Blob }, ArrayBuffer>({
-            createWorker: () => new Worker(new URL("../features/image/heic.worker.ts", import.meta.url), { type: "module" }),
-            request: { file }, signal: controller.signal, timeoutMs: 120_000
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          signal.throwIfAborted();
+          const detectedFormat = detectImageFormat(bytes, file.type);
+          const guessedDimensions = guessImageDimensions(bytes, detectedFormat);
+          const oversizedHeader = guessedDimensions.width * guessedDimensions.height > 50_000_000 || guessedDimensions.width > 65535 || guessedDimensions.height > 65535;
+          const isTiff = detectedFormat === "TIFF";
+          const sourceMime = !isTiff && detectedFormat !== "HEIF/AVIF" && /^image\//i.test(file.type)
+            ? file.type : imageMimeForFormat(detectedFormat, file.type || "application/octet-stream", bytes);
+          rawDataUrl = oversizedHeader ? "" : URL.createObjectURL(file.type === sourceMime ? file : file.slice(0, file.size, sourceMime));
+          signal.throwIfAborted();
+          let image: HTMLImageElement | null = null;
+          displayDataUrl = rawDataUrl;
+          let heicPreview = false;
+          let heicError = "";
+          if (!isTiff && !oversizedHeader) image = await loadBrowserImage(rawDataUrl).catch(() => null);
+          if (!image && !oversizedHeader && detectedFormat === "HEIF/AVIF") {
+            try {
+              const png = await runWorkerTask<{ file: Blob }, ArrayBuffer>({
+                createWorker: () => new Worker(new URL("../features/image/heic.worker.ts", import.meta.url), { type: "module" }),
+                request: { file }, signal, timeoutMs: 120_000
+              });
+              signal.throwIfAborted();
+              displayDataUrl = await bytesToDataUrl(new Uint8Array(png), "image/png");
+              signal.throwIfAborted();
+              image = await loadBrowserImage(displayDataUrl);
+              heicPreview = true;
+            } catch (caught) {
+              signal.throwIfAborted();
+              heicError = caught instanceof Error ? caught.message : String(caught);
+            }
+          }
+          signal.throwIfAborted();
+          const workerBytes = bytes.slice();
+          const { analysis, exif, tiffPreview } = await runImageWorker<ImageBasicsWorkerResult>({
+            action: "basics", bytes: workerBytes.buffer, fileType: file.type
+          }, [workerBytes.buffer], signal);
+          signal.throwIfAborted();
+          let tiffPixelPreview: ImageInfo["tiffPixelPreview"];
+          let tiffIssue: Exclude<TiffPreviewResult, { png: Blob }> | undefined;
+          if (tiffPreview && analysis.formatLayer?.format === "TIFF") {
+            if ("png" in tiffPreview) {
+              displayDataUrl = URL.createObjectURL(tiffPreview.png);
+              image = await loadBrowserImage(displayDataUrl).catch(() => null);
+              const offset = analysis.formatLayer.tiff.ifd0Offset;
+              if (image && offset !== null) tiffPixelPreview = { offset, bits: tiffPreview.bits,
+                orientation: tiffPreview.orientation, compression: tiffPreview.compression };
+              else {
+                URL.revokeObjectURL(displayDataUrl);
+                displayDataUrl = rawDataUrl;
+                tiffIssue = { issue: "corrupt" };
+              }
+            } else if (tiffPreview.issue === "layout" || tiffPreview.issue === "compression") {
+              if (!oversizedHeader) image = await loadBrowserImage(rawDataUrl).catch(() => null);
+              if (!image) tiffIssue = tiffPreview;
+            } else tiffIssue = tiffPreview;
+          }
+          signal.throwIfAborted();
+          if (image && image.naturalWidth * image.naturalHeight > 50_000_000) {
+            throw new Error(isEnglish ? "Decoded image dimensions exceed the 50 megapixel analysis limit." : "解码后的图片尺寸超过 5000 万像素分析上限。");
+          }
+          const decoded = Boolean(image);
+          const dimensions = image ? { width: image.naturalWidth, height: image.naturalHeight } : guessedDimensions;
+          const placeholderDataUrl = imagePlaceholderDataUrl(
+            isEnglish ? "Image pixels could not be decoded" : "图片像素暂时无法解码",
+            isEnglish ? "Open Repair to recover dimensions and container." : "原始数据已保留，请进入修复页检查宽高与容器。",
+            "warn"
+          );
+          const effectiveDisplayDataUrl = image ? displayDataUrl : placeholderDataUrl;
+          const nextImageInfo: ImageInfo = {
+            name: file.name,
+            size: file.size,
+            type: `${file.type || "unknown"} / ${detectedFormat}`,
+            decoded,
+            width: dimensions.width,
+            height: dimensions.height,
+            dataUrl: effectiveDisplayDataUrl,
+            tiffPixelPreview,
+            repairStatus: tiffPixelPreview ? (isEnglish ? "First TIFF image decoded locally." : "已在本地解码 TIFF 首页。") : tiffIssue ? tiffPreviewMessage(tiffIssue, isEnglish) : heicPreview ? (isEnglish ? "HEIC/HEIF decoded locally for preview; metadata comes from the original file." : "已在本地解码 HEIC/HEIF 预览；元数据读取自原文件。") : heicError ? `${isEnglish ? "HEIC/HEIF preview unavailable; original metadata is still analyzed" : "HEIC/HEIF 预览解码未成功，仍分析原文件元数据"} (${heicError})` : decoded ? (isEnglish ? "Image opened successfully." : "图片可正常打开。") : (isEnglish ? "Open Repair to try recovery." : "可进入修复页尝试恢复。"),
+            recoveryRows: [],
+            exif,
+            containerFindings: analysis.findings,
+            hiddenFindings: [],
+            structureRows: analysis.rows,
+            hiddenRows: analysis.hiddenRows,
+            trailerBytes: analysis.trailerBytes,
+            trailerPreview: analysis.trailerPreview,
+            trailerText: analysis.trailerText,
+            lsbCandidates: analysis.lsbCandidates,
+            hiddenPayloads: analysis.tiffHidden
+              ? analysis.tiffHidden.file.hiddenPayloads.map(payload => ({ ...payload, bytes: bytes.subarray(payload.offset, payload.offset + payload.size) }))
+              : analysis.hiddenPayloads,
+            pngTextEntries: analysis.pngTextEntries,
+            pngChunks: analysis.pngChunks,
+            autoRevealPreviews: [],
+            formatLayers: analysis.formatLayer ? [analysis.formatLayer] : [],
+            channelDataUrls: emptyImageChannels(placeholderDataUrl)
+          };
+          sourceRuntime.commit(requestId, () => {
+            revokeImageObjectUrls(effectiveDisplayDataUrl);
+            releaseOriginalUrl();
+            originalUrlRef.current = rawDataUrl;
+            tiffPrimaryUrlRef.current = tiffPixelPreview ? displayDataUrl : "";
+            sourceRef.current = {
+              file, bytes, image, exif, format: detectedFormat,
+              tiffHidden: analysis.tiffHidden ? { ...analysis.tiffHidden, pages: new Map() } : undefined
+            };
+            autoHiddenAnalysisRef.current = null;
+            qrRuntime.reset();
+            setQrResult(null);
+            setStorageNotice("");
+            overviewViews.current.clear();
+            setPreviewVersion("original");
+            setTiffPrimaryIssue(tiffIssue);
+            setTiffPageOffset(null);
+            setTiffDirectoryOffset(null);
+            setShowTiffTail(false);
+            setImagePage(page => page === "qr" ? "qr" : "overview");
+            setImageFormatLayer("container");
+            setImageInfo(nextImageInfo);
+            setAttempt(null);
+            committed = true;
+            publishAnalysisResult("image", buildImageEnvelope(nextImageInfo), [file]);
+            if (persist) {
+              if (file.size <= MAX_PERSISTED_IMAGE_BYTES) {
+                workspace.save({ name: file.name, type: file.type, lastModified: file.lastModified, bytes });
+              } else {
+                workspace.clear();
+                setStorageNotice(isEnglish
+                  ? "This image is available for the current session only; images over 8 MiB are not restored automatically."
+                  : "当前图片仅在本次打开期间保留；超过 8 MiB 的图片不会自动恢复。");
+              }
+            }
           });
-          if (controller.signal.aborted || analysisId !== analysisIdRef.current) return;
-          displayDataUrl = await bytesToDataUrl(new Uint8Array(png), "image/png");
-          if (controller.signal.aborted || analysisId !== analysisIdRef.current) { revokeImagePreviewUrl(displayDataUrl); return; }
-          image = await loadBrowserImage(displayDataUrl);
-          heicPreview = true;
-        } catch (caught) {
-          if (controller.signal.aborted) return;
-          heicError = caught instanceof Error ? caught.message : String(caught);
+        } finally {
+          if (!committed) {
+            if (rawDataUrl) URL.revokeObjectURL(rawDataUrl);
+            if (displayDataUrl !== rawDataUrl) revokeImagePreviewUrl(displayDataUrl);
+          }
         }
-      }
-      if (!active || controller.signal.aborted || analysisId !== analysisIdRef.current) return;
-      if (image && image.naturalWidth * image.naturalHeight > 50_000_000) {
-        throw new Error(isEnglish ? "Decoded image dimensions exceed the 50 megapixel analysis limit." : "解码后的图片尺寸超过 5000 万像素分析上限。");
-      }
-      if (analysisId !== analysisIdRef.current) return;
-      const decoded = Boolean(image);
-      const dimensions = image ? { width: image.naturalWidth, height: image.naturalHeight } : guessImageDimensions(bytes, detectedFormat);
-      const placeholderDataUrl = imagePlaceholderDataUrl(
-        isEnglish ? "Image pixels could not be decoded" : "图片像素暂时无法解码",
-        isEnglish ? "Open Repair to recover dimensions and container." : "原始数据已保留，请进入修复页检查宽高与容器。",
-        "warn"
-      );
-      const effectiveDisplayDataUrl = image ? displayDataUrl : placeholderDataUrl;
-      const workerBytes = bytes.slice();
-      const workerResult = await runImageWorker<ImageBasicsWorkerResult>({
-        action: "basics",
-        bytes: workerBytes.buffer,
-        fileType: file.type
-      }, [workerBytes.buffer], controller.signal);
-      if (!active || controller.signal.aborted || analysisId !== analysisIdRef.current) return;
-      const { analysis, exif } = workerResult;
-      sourceRef.current = { file, bytes, image, exif, format: detectedFormat };
-      if (analysisId !== analysisIdRef.current) return;
-      const nextImageInfo: ImageInfo = {
-        name: file.name,
-        size: file.size,
-        type: `${file.type || "unknown"} / ${detectedFormat}`,
-        decoded,
-        width: dimensions.width,
-        height: dimensions.height,
-        dataUrl: effectiveDisplayDataUrl,
-        repairedDataUrl: "",
-        repairedContainerBytes: null,
-        repairStatus: heicPreview ? (isEnglish ? "HEIC/HEIF decoded locally for preview; metadata comes from the original file." : "已在本地解码 HEIC/HEIF 预览；元数据读取自原文件。") : heicError ? `${isEnglish ? "HEIC/HEIF preview unavailable; original metadata is still analyzed" : "HEIC/HEIF 预览解码未成功，仍分析原文件元数据"} (${heicError})` : decoded ? (isEnglish ? "Image opened successfully." : "图片可正常打开。") : (isEnglish ? "Open Repair to try recovery." : "可进入修复页尝试恢复。"),
-        recoveryRows: [],
-        exif,
-        containerFindings: analysis.findings,
-        hiddenFindings: [],
-        structureRows: analysis.rows,
-        hiddenRows: analysis.hiddenRows,
-        trailerBytes: analysis.trailerBytes,
-        trailerPreview: analysis.trailerPreview,
-        trailerText: analysis.trailerText,
-        lsbCandidates: analysis.lsbCandidates,
-        hiddenPayloads: analysis.hiddenPayloads,
-        repairDownloads: [],
-        pngTextEntries: analysis.pngTextEntries,
-        pngChunks: analysis.pngChunks,
-        repairPreviewItems: [],
-        autoRevealPreviews: [],
-        formatLayers: analysis.formatLayer ? [analysis.formatLayer] : [],
-        channelDataUrls: emptyImageChannels(placeholderDataUrl)
-      };
-      guard.commit(requestId, () => {
-        setImageInfo(nextImageInfo);
-        publishAnalysisResult("image", buildImageEnvelope(nextImageInfo), [file]);
-      });
-      if (persist) {
-        if (file.size <= MAX_PERSISTED_IMAGE_BYTES) {
-          workspace.save({ name: file.name, type: file.type, lastModified: file.lastModified, bytes });
-        } else {
-          setStorageNotice(isEnglish
-            ? "This image is available for the current session only; images over 8 MiB are not restored automatically."
-            : "当前图片仅在本次打开期间保留；超过 8 MiB 的图片不会自动恢复。");
-        }
-      }
-      setPreviewVersion("original");
-      setImagePage("overview");
-    } catch (caught) {
-      if (analysisId !== analysisIdRef.current) return;
-      if (caught instanceof DOMException && caught.name === "AbortError") return;
-      services.revokeImageObjectUrls();
-      releaseOriginalUrl();
-      sourceRef.current = null;
-      setImageInfo(null);
-      setError(caught instanceof Error ? caught.message : String(caught));
-    } finally {
-      if (abortRef.current === controller) abortRef.current = null;
-      if (analysisId === analysisIdRef.current) setLoading(false);
+      }, { recovery: oversized ? "reset" : "retry" });
+    } catch {
+      // The source runtime publishes failures and cancellations to the workspace.
     }
   };
   const handleImageRef = React.useRef(handleImage);
@@ -414,66 +526,87 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
   }, [active, restoredSource]);
   const runHiddenAnalysis = async () => {
     const source = sourceRef.current;
-    if (!active || !source || !imageInfo || advancedTaskRef.current) return;
+    if (!active || loading || pageLoading || !source || !imageInfo || advancedTaskRef.current) return;
     const analysisId = analysisIdRef.current;
-    abortRef.current?.abort();
+    advancedAbortRef.current?.abort();
     const controller = new AbortController();
-    abortRef.current = controller;
+    advancedAbortRef.current = controller;
+    autoHiddenAnalysisRef.current = analysisId;
     updateAdvancedTask("hidden");
     setError("");
     try {
-      const workerBytes = source.bytes.slice();
-      let analysis: ImageAnalysisResult;
-      if (source.image) {
-        const pixels = createImageAnalysisPixels(source.image) as { data: Uint8ClampedArray; width: number; height: number };
-        analysis = await runImageWorker<ImageAnalysisResult>({
-          action: "hidden-pixels",
-          bytes: workerBytes.buffer,
-          fileType: source.file.type,
-          metadataFields: Object.keys(source.exif).length,
-          pixels: pixels.data.buffer as ArrayBuffer,
-          width: pixels.width,
-          height: pixels.height
-        }, [workerBytes.buffer, pixels.data.buffer as ArrayBuffer], controller.signal);
+      const pixels = pixelImage ? createImageAnalysisPixels(pixelImage) : null;
+      const pixelBuffer = pixels?.data.buffer as ArrayBuffer | undefined;
+      const pixelScope: ImagePixelScope | undefined = pixels && pixelImage ? {
+        width: pixels.width, height: pixels.height, sourceWidth: pixelImage.naturalWidth, sourceHeight: pixelImage.naturalHeight,
+        ...(tiffPageSource ? { tiffPage: tiffPageSource } : {})
+      } : undefined;
+      const canCommit = () => !controller.signal.aborted && analysisId === analysisIdRef.current && sourceRef.current === source;
+      let next: ImageInfo;
+      if (source.tiffHidden && tiffDirectory) {
+        const { file, noPixels, pages } = source.tiffHidden;
+        const result: TiffHiddenPixelResult = pixels && pixelBuffer
+          ? await runImageWorker<TiffHiddenPixelResult>({
+            action: "tiff-hidden-pixels", file, pixels: pixelBuffer, width: pixels.width, height: pixels.height
+          }, [pixelBuffer], controller.signal)
+          : { ...noPixels, lsbCandidates: [], hiddenPayloads: [] };
+        if (!canCommit()) return;
+        if (pixelScope) rememberTiffPageScan(pages, tiffDirectory.offset, { result, pixelScope });
+        next = applyTiffHiddenScan(imageInfo, tiffDirectory, result, pixelScope);
       } else {
-        analysis = await runImageWorker<ImageAnalysisResult>({
-          action: "hidden-undecoded",
-          bytes: workerBytes.buffer,
-          fileType: source.file.type,
-          metadataFields: Object.keys(source.exif).length,
-          recoveryRows: [["Original container", "failed"]]
-        }, [workerBytes.buffer], controller.signal);
+        const workerBytes = source.bytes.slice();
+        const fileType = source.file.type;
+        const metadataFields = Object.keys(source.exif).length;
+        const analysis = pixels && pixelBuffer
+          ? await runImageWorker<ImageAnalysisResult>({
+            action: "hidden-pixels", bytes: workerBytes.buffer, fileType, metadataFields,
+            pixels: pixelBuffer, width: pixels.width, height: pixels.height
+          }, [workerBytes.buffer, pixelBuffer], controller.signal)
+          : await runImageWorker<ImageAnalysisResult>({
+            action: "hidden-undecoded", bytes: workerBytes.buffer, fileType, metadataFields,
+            recoveryRows: [["Original container", "failed"]]
+          }, [workerBytes.buffer], controller.signal);
+        if (!canCommit()) return;
+        next = {
+          ...imageInfo,
+          hiddenScan: { pixelScope, ...(tiffDirectory ? { tiffDirectory } : {}) },
+          hiddenFindings: analysis.findings,
+          hiddenRows: analysis.hiddenRows,
+          trailerBytes: analysis.trailerBytes,
+          trailerPreview: analysis.trailerPreview,
+          trailerText: analysis.trailerText,
+          lsbCandidates: analysis.lsbCandidates,
+          hiddenPayloads: analysis.hiddenPayloads,
+          pngTextEntries: analysis.pngTextEntries,
+          pngChunks: analysis.pngChunks
+        };
       }
-      if (!active || controller.signal.aborted || analysisId !== analysisIdRef.current) return;
-      setImageInfo((current) => {
-        if (!current) return current;
-        const next = { ...current, hiddenFindings: analysis.findings, hiddenRows: analysis.hiddenRows, trailerBytes: analysis.trailerBytes, trailerPreview: analysis.trailerPreview, trailerText: analysis.trailerText, lsbCandidates: analysis.lsbCandidates, hiddenPayloads: analysis.hiddenPayloads, pngTextEntries: analysis.pngTextEntries, pngChunks: analysis.pngChunks };
-        publishAnalysisResult("image", buildImageEnvelope(next), [source.file]);
-        return next;
-      });
+      setImageInfo(next);
+      publishAnalysisResult("image", buildImageEnvelope(next), [source.file]);
     } catch (caught) {
-      if (!(caught instanceof DOMException && caught.name === "AbortError")) setError(caught instanceof Error ? caught.message : String(caught));
+      if (analysisId === analysisIdRef.current && !controller.signal.aborted) {
+        setError(caught instanceof Error ? caught.message : String(caught));
+      }
     } finally {
-      if (abortRef.current === controller) abortRef.current = null;
+      if (advancedAbortRef.current === controller) advancedAbortRef.current = null;
       if (analysisId === analysisIdRef.current) updateAdvancedTask("");
     }
   };
   React.useEffect(() => {
-    if (!active || !imageInfo || loading || advancedTask || !sourceRef.current) return;
+    if (!active || !imageInfo || imageInfo.hiddenScan || loading || pageLoading || openError || advancedTask || !sourceRef.current) return;
     if (autoHiddenAnalysisRef.current === analysisIdRef.current) return;
     const scheduledId = analysisIdRef.current;
     const timer = window.setTimeout(() => {
       if (advancedTaskRef.current || scheduledId !== analysisIdRef.current) return;
-      autoHiddenAnalysisRef.current = scheduledId;
       void runHiddenAnalysis();
     }, 120);
     return () => window.clearTimeout(timer);
-    // Run once for each newly loaded image; subsequent page changes must not repeat the scan.
+    // Run once for the active pixel source after file intake or a TIFF page change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, imageInfo?.name, loading, advancedTask]);
+  }, [active, imageInfo?.name, imageInfo?.hiddenScan, loading, pageLoading, tiffDirectory?.offset, openError, advancedTask]);
   const runChannelAnalysis = () => {
     const source = sourceRef.current;
-    if (!active || !source?.image || !imageInfo || advancedTaskRef.current) return;
+    if (!active || loading || !source || !pixelImage || !imageInfo || advancedTaskRef.current) return;
     const analysisId = analysisIdRef.current;
     updateAdvancedTask("channels");
     setError("");
@@ -483,15 +616,20 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
       void (async () => {
         try {
           if (!active || analysisId !== analysisIdRef.current) return;
-          const channels = await createChannelPreviews(source.image!, () => analysisId !== analysisIdRef.current);
-          if (!active || !channels || analysisId !== analysisIdRef.current) return;
-          setImageInfo((current) => {
-            if (!current) return current;
-            services.revokeImagePreviewUrls(current.channelDataUrls);
-            return { ...current, channelDataUrls: channels, autoRevealPreviews: buildAutoRevealPreviews(channels, false) };
-          });
+          const result = await createChannelPreviews(pixelImage, () => analysisId !== analysisIdRef.current);
+          if (!result) return;
+          const { channels, pixelScope } = result;
+          if (!active || analysisId !== analysisIdRef.current) {
+            revokeImagePreviewUrls(channels);
+            return;
+          }
+          revokeImagePreviewUrls(imageInfo.channelDataUrls);
+          const next = { ...imageInfo, channelScope: { ...pixelScope, ...(tiffPageSource ? { tiffPage: tiffPageSource } : {}) },
+            channelDataUrls: channels, autoRevealPreviews: buildAutoRevealPreviews(channels, false) };
+          setImageInfo(next);
+          if (tiffPageSource) publishAnalysisResult("image", buildImageEnvelope(next), [source.file]);
         } catch (caught) {
-          setError(caught instanceof Error ? caught.message : String(caught));
+          if (analysisId === analysisIdRef.current) setError(caught instanceof Error ? caught.message : String(caught));
         } finally {
           if (analysisId === analysisIdRef.current) updateAdvancedTask("");
         }
@@ -500,12 +638,14 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
   };
   const runRepairAnalysis = async () => {
     const source = sourceRef.current;
-    if (!active || !source || !imageInfo || advancedTaskRef.current) return;
+    if (!active || loading || !source || !imageInfo || advancedTaskRef.current) return;
     const analysisId = analysisIdRef.current;
-    abortRef.current?.abort();
+    const startedAt = new Date().toISOString();
+    advancedAbortRef.current?.abort();
     const controller = new AbortController();
-    abortRef.current = controller;
+    advancedAbortRef.current = controller;
     updateAdvancedTask("repair");
+    setLightbox(null);
     setError("");
     const previewUrls: string[] = [];
     let committed = false;
@@ -513,27 +653,35 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
       const workerBytes = source.bytes.slice();
       const repair = await runImageWorker<ImageRepairWorkerResult>({ action: "repair", bytes: workerBytes.buffer, format: source.format }, [workerBytes.buffer], controller.signal);
       const dimensionResult = repair.dimensions;
-      const dimensionCandidates: ImageRepairCandidate[] = (dimensionResult?.candidates ?? []).map(candidate => ({
-        label: isEnglish ? `PNG dimensions ${candidate.width} × ${candidate.height}` : `PNG 宽高恢复 ${candidate.width} × ${candidate.height}`,
-        note: candidate.crcMatch ? (isEnglish ? "Original IHDR CRC and full filtered scanlines match. Only dimensions and IHDR CRC are written; other bytes are preserved." : "原 IHDR CRC 与完整扫描行同时匹配；仅写入宽高与 IHDR CRC，其余字节保留。") : (isEnglish ? "Scanline candidate only; original CRC does not confirm it. Compare the preview before choosing." : "仅根据扫描行推导的候选，原 CRC 无法确认。请比较预览后选择，不代表已确定原始尺寸。"),
-        bytes: candidate.bytes, mime: "image/png"
+      const candidates: ImageRepairCandidate[] = dimensionResult.candidates.map((candidate) => ({
+        method: "png-dimensions",
+        label: `PNG dimensions ${candidate.width} × ${candidate.height}`,
+        notes: [candidate.crcMatch
+          ? "Original IHDR CRC and full filtered scanlines match. Only dimensions and IHDR CRC are written; other bytes are preserved."
+          : "Scanline candidate only; original CRC does not confirm it. Compare the preview before choosing."],
+        bytes: candidate.bytes,
+        mime: "image/png"
       }));
-      const candidates: ImageRepairCandidate[] = [...dimensionCandidates, ...repair.candidates.map(candidate => ({ ...candidate, label: localizeAnalysisText(candidate.label, isEnglish), note: localizeAnalysisText(candidate.note, isEnglish) }))];
+      for (const { note, ...candidate } of repair.candidates) candidates.push({ ...candidate, notes: [note], method: "container-adjustment" });
       const rebuiltPng = repair.rebuiltPng;
-      if (rebuiltPng) candidates.push({ label: localizeAnalysisText("Rebuilt PNG critical chunks", isEnglish), note: rebuiltPng.notes.map(note => localizeAnalysisText(note, isEnglish)).join(" "), bytes: rebuiltPng.bytes, mime: "image/png" });
-      const previews: ImageInfo["repairPreviewItems"] = [];
-      const rows: Array<[string, string]> = dimensionResult?.status !== "not-png" && dimensionResult ? [
+      if (rebuiltPng) candidates.push({ method: "png-rebuild", label: "Rebuilt PNG critical chunks", notes: rebuiltPng.notes, bytes: rebuiltPng.bytes, mime: "image/png" });
+      const repairCopies: ImageRepairCopy[] = [];
+      const rows: Array<[string, string]> = dimensionResult.status !== "not-png" ? [
         [isEnglish ? "Declared dimensions" : "文件头声明尺寸", `${dimensionResult.declaredWidth} × ${dimensionResult.declaredHeight}`],
         [isEnglish ? "Dimension recovery" : "宽高恢复结论", dimensionRecoveryMessage(dimensionResult, isEnglish)],
         [isEnglish ? "Inflated scanline bytes" : "解压扫描行字节", formatBytes(dimensionResult.inflatedBytes)],
         [isEnglish ? "Search width range" : "宽度搜索范围", dimensionResult.searchedWidth ? `1–${dimensionResult.searchedWidth}` : "—"],
         [isEnglish ? "Candidate count" : "尺寸候选数", `${dimensionResult.candidateCount}${dimensionResult.candidateCount > dimensionResult.candidates.length ? (isEnglish ? ` (first ${dimensionResult.candidates.length} shown)` : `（展示前 ${dimensionResult.candidates.length} 个）`) : ""}`]
       ] : [];
-      for (const candidate of candidates) {
+      for (const [index, candidate] of candidates.entries()) {
         if (!active || controller.signal.aborted || analysisId !== analysisIdRef.current) return;
-        const guessed = guessImageDimensions(candidate.bytes, candidate.mime === "image/png" ? "PNG" : source.format);
+        const extension = imageExtensionForMime(candidate.mime);
+        const copy: ImageRepairCopy = { ...candidate, extension, filename: `${imageStem(imageInfo.name)}-recovered-${index + 1}.${extension}` };
+        repairCopies.push(copy);
+        const guessed = guessImageDimensions(candidate.bytes, detectImageFormat(candidate.bytes, candidate.mime));
+        const label = localizeAnalysisText(candidate.label, isEnglish);
         if (guessed.width * guessed.height > 50_000_000 || guessed.width > 65535 || guessed.height > 65535) {
-          rows.push([candidate.label, isEnglish ? "Preview skipped: declared dimensions exceed limits" : "声明尺寸超限，跳过像素预览；容器候选仍可下载核对"]);
+          rows.push([label, isEnglish ? "Preview skipped: declared dimensions exceed limits" : "声明尺寸超限，跳过像素预览；容器候选仍可下载核对"]);
           continue;
         }
         const src = await bytesToDataUrl(candidate.bytes, candidate.mime);
@@ -541,101 +689,94 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
         try {
           const decoded = await loadBrowserImage(src);
           if (decoded.naturalWidth * decoded.naturalHeight > 50_000_000) throw new Error("pixel-limit");
-          previews.push({ label: candidate.label, src, detail: `${decoded.naturalWidth} × ${decoded.naturalHeight} · ${candidate.note}` });
-          rows.push([candidate.label, isEnglish ? "Decoded" : "预览解码通过"]);
+          copy.preview = { src, width: decoded.naturalWidth, height: decoded.naturalHeight };
+          rows.push([label, isEnglish ? "Decoded" : "预览解码通过"]);
         }
-        catch { rows.push([candidate.label, isEnglish ? "Decode failed" : "预览解码失败（保留候选供核对）"]); }
+        catch { rows.push([label, isEnglish ? "Decode failed" : "预览解码失败（保留候选供核对）"]); }
       }
       if (!active || controller.signal.aborted || analysisId !== analysisIdRef.current) return;
-      const retained = new Set(previews.map((item) => item.src));
+      const retained = new Set(repairCopies.flatMap((copy) => copy.preview ? [copy.preview.src] : []));
       previewUrls.filter((url) => !retained.has(url)).forEach(revokeImagePreviewUrl);
-      setImageInfo((current) => {
-        if (!current) return current;
-        if (current.repairedDataUrl) revokeImagePreviewUrl(current.repairedDataUrl);
-        current.repairPreviewItems.forEach((item) => revokeImagePreviewUrl(item.src));
-        return {
-          ...current,
-        repairedDataUrl: previews[0]?.src || "",
-        repairedContainerBytes: dimensionResult?.status === "recovered" && previews.some(item => item.label === dimensionCandidates[0]?.label) ? dimensionCandidates[0].bytes : rebuiltPng?.bytes ?? null,
-        dimensionRecovery: dimensionResult?.status === "not-png" ? undefined : dimensionResult ? { ...dimensionResult, candidates: dimensionResult.candidates.map(({ bytes: _bytes, ...item }) => item) } : undefined,
-        repairStatus: previews.length
-          ? (isEnglish ? "A displayable repair result is available." : "已找到可显示的修复结果。")
-          : source.image
-            ? (isEnglish ? "The image already opens; no repair result was generated." : "图片当前可正常打开，未生成修复结果。")
-            : (isEnglish ? "No displayable repair result was found." : "没有找到可显示的修复结果。"),
+      const next: ImageInfo = {
+        ...imageInfo,
+        dimensionRecovery: dimensionResult.status === "not-png" ? undefined : {
+          ...dimensionResult,
+          candidates: dimensionResult.candidates.map(({ bytes: _bytes, ...metadata }) => metadata)
+        },
+        repairStatus: retained.size
+          ? (isEnglish ? "A repair copy opened for preview." : "有修复副本可预览。")
+          : repairCopies.length
+            ? (isEnglish ? "Repair copies are available for download and review." : "修复副本可下载核对。")
+            : (isEnglish ? "No repair copies were created." : "未生成修复副本。"),
         recoveryRows: rows,
-        repairPreviewItems: previews,
-        repairDownloads: candidates.map((candidate) => ({ label: candidate.label, note: candidate.note, size: candidate.bytes.length, extension: imageExtensionForMime(candidate.mime), mime: candidate.mime, bytes: candidate.bytes }))
-        };
-      });
-      if (previews.length) setPreviewVersion("recovered");
+        repairCopies
+      };
+      for (const copy of imageInfo.repairCopies ?? []) if (copy.preview) revokeImagePreviewUrl(copy.preview.src);
+      setImageInfo(next);
+      setPreviewVersion(retained.size ? "recovered" : "original");
       committed = true;
+      publishAnalysisResult("image", buildImageEnvelope(next, { startedAt }), [source.file]);
     } catch (caught) {
-      if (!(caught instanceof DOMException && caught.name === "AbortError")) setError(caught instanceof Error ? caught.message : String(caught));
+      if (analysisId === analysisIdRef.current && !controller.signal.aborted) setError(caught instanceof Error ? caught.message : String(caught));
     } finally {
       if (!committed) previewUrls.forEach(revokeImagePreviewUrl);
-      if (abortRef.current === controller) abortRef.current = null;
+      if (advancedAbortRef.current === controller) advancedAbortRef.current = null;
       if (analysisId === analysisIdRef.current) updateAdvancedTask("");
     }
   };
   const handleImageDrop = (event: React.DragEvent<HTMLDivElement>) => {
-    event.preventDefault();
     setIsImageDropActive(false);
-    void handleImage(event.dataTransfer.files?.[0]);
+    const file = takeToolDropFiles(event)?.[0];
+    if (file) void handleImage(file);
   };
   const runQrAnalysis = async () => {
     const source = sourceRef.current;
-    if (!active || !source?.image || qrScanning) return;
-    const analysisId = analysisIdRef.current;
-    setQrScanning(true);
-    setError("");
+    if (!active || loading || !source || !pixelImage || qrScanning) return;
+    const image = pixelImage;
     try {
-      const image = source.image;
-      const result = await scanQrRobust(image);
-      if (!active || analysisId !== analysisIdRef.current) return;
-      const code = result?.code ?? null;
-      const scanWidth = result?.scanWidth ?? image.naturalWidth;
-      const scanHeight = result?.scanHeight ?? image.naturalHeight;
-      const scanStrategy = result?.strategy ?? "original";
-      const payload = code?.data ?? "";
-      const payloadType = services.classifyQrPayload(payload);
-      const rawLocation = (code as unknown as { location?: Record<string, unknown> } | null)?.location ?? {};
-      const location = scaledQrLocation(rawLocation, image.naturalWidth / scanWidth, image.naturalHeight / scanHeight);
-      const cornerRows = [
-        services.qrPointRow("Top-left", location.topLeftCorner),
-        services.qrPointRow("Top-right", location.topRightCorner),
-        services.qrPointRow("Bottom-left", location.bottomLeftCorner),
-        services.qrPointRow("Bottom-right", location.bottomRightCorner)
-      ].filter(Boolean) as QrPoint[];
-      const decodedBytes = Array.isArray((code as unknown as { binaryData?: number[] } | null)?.binaryData)
-        ? (code as unknown as { binaryData: number[] }).binaryData.length
-        : new Blob([payload]).size;
-      setQrResult({
-        payload,
-        payloadType,
-        decodedBytes,
-        scanWidth,
-        scanHeight,
-        scanStrategy,
-        payloadRows: services.parseQrPayloadDetails(payload, payloadType),
-        cornerRows,
-        geometryRows: services.qrGeometryRows(location, image.naturalWidth, image.naturalHeight)
+      await qrRuntime.run(async ({ signal, requestId }) => {
+        const result = await scanQrRobust(image, signal);
+        if (sourceRef.current !== source) return;
+        const payload = result?.code.data ?? "";
+        const payloadBytes = result?.code.binaryData ?? [];
+        const payloadType = payload ? services.classifyQrPayload(payload) : payloadBytes.length ? "Binary" : "Empty";
+        const location = result ? qrOriginalLocation(result.code.location, result.scanWidth, result.scanHeight,
+          image.naturalWidth, image.naturalHeight, result.strategy === "mirror") : {};
+        qrRuntime.commit(requestId, () => setQrResult({
+          found: result !== null,
+          ...(tiffPageSource ? { tiffPage: tiffPageSource } : {}),
+          payload,
+          payloadBytes,
+          payloadType,
+          decodedBytes: payloadBytes.length,
+          scanWidth: result?.scanWidth ?? 0,
+          scanHeight: result?.scanHeight ?? 0,
+          scanStrategy: result?.strategy ?? null,
+          payloadRows: payload ? services.parseQrPayloadDetails(payload, payloadType) : [],
+          cornerRows: [
+            services.qrPointRow("Top-left", location.topLeftCorner),
+            services.qrPointRow("Top-right", location.topRightCorner),
+            services.qrPointRow("Bottom-left", location.bottomLeftCorner),
+            services.qrPointRow("Bottom-right", location.bottomRightCorner),
+          ].filter(Boolean) as QrPoint[],
+          geometryRows: result ? services.qrGeometryRows(location, image.naturalWidth, image.naturalHeight) : [],
+        }));
       });
-    } catch (caught) {
-      if (analysisId === analysisIdRef.current) setError(caught instanceof Error ? caught.message : String(caught));
-    } finally {
-      if (analysisId === analysisIdRef.current) setQrScanning(false);
+    } catch {
+      // The runtime reports failure or cancellation, preserving a previous scan of this image.
     }
   };
   const clearImage = () => {
     setLightbox(null);
+    overviewViews.current.clear();
     restoreStartedRef.current = true;
-    guard.next();
+    sourceRuntime.reset();
+    setAttempt(null);
     setRestoredSource(null);
     workspace.clear();
     analysisIdRef.current += 1;
-    abortRef.current?.abort();
-    abortRef.current = null;
+    advancedAbortRef.current?.abort();
+    advancedAbortRef.current = null;
     if (channelTimerRef.current !== null) {
       window.clearTimeout(channelTimerRef.current);
       channelTimerRef.current = null;
@@ -644,15 +785,19 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
     releaseOriginalUrl();
     sourceRef.current = null;
     setImageInfo(null);
+    setTiffPrimaryIssue(undefined);
+    setTiffPageOffset(null);
+    setTiffDirectoryOffset(null);
+    setShowTiffTail(false);
     clearAnalysisResult("image");
     setStorageNotice("");
     setError("");
-    setLoading(false);
+    setOpeningFile("");
     updateAdvancedTask("");
+    qrRuntime.reset();
     setQrResult(null);
-    setQrScanning(false);
     setIsImageDropActive(false);
-    setImagePage("overview");
+    setImagePage(page => page === "qr" ? "qr" : "overview");
     setImageFormatLayer("container");
     if (inputRef.current) inputRef.current.value = "";
   };
@@ -662,37 +807,58 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
     copy.set(imageInfo.trailerBytes);
     downloadBlob(`${imageInfo.name}-trailer.bin`, new Blob([copy.buffer], { type: "application/octet-stream" }));
   };
-  const downloadContainerRepair = () => {
-    if (!imageInfo?.repairedContainerBytes) return;
-    const copy = new Uint8Array(imageInfo.repairedContainerBytes.byteLength);
-    copy.set(imageInfo.repairedContainerBytes);
-    downloadBlob(`${imageInfo.name.replace(/\.[^.]+$/, "") || "image"}-container-repair.png`, new Blob([copy.buffer], { type: "image/png" }));
-  };
-  const downloadRepairCandidate = (candidate: ImageInfo["repairDownloads"][number], index: number) => {
-    const copy = new Uint8Array(candidate.bytes.byteLength);
-    copy.set(candidate.bytes);
-    const base = imageInfo?.name.replace(/\.[^.]+$/, "") || "image";
-    downloadBlob(`${base}-repair-${index + 1}.${candidate.extension}`, new Blob([copy.buffer], { type: candidate.mime }));
+  const downloadRepairCopy = (candidate: ImageRepairCopy) => {
+    downloadBlob(candidate.filename, new Blob([candidate.bytes.slice().buffer as ArrayBuffer], { type: candidate.mime }));
   };
   const downloadHiddenPayload = (payload: ImageInfo["hiddenPayloads"][number], index: number) => {
     const copy = new Uint8Array(payload.bytes.byteLength);
     copy.set(payload.bytes);
     const base = imageInfo?.name.replace(/\.[^.]+$/, "") || "image";
-    downloadBlob(`${base}-payload-${index + 1}-${payload.offset}.${payload.extension}`, new Blob([copy.buffer], { type: payload.mime }));
+    const location = payload.offsetBasis === "lsb-stream" ? `lsb-${payload.offset}` : `file-${payload.offset}`;
+    const page = payload.offsetBasis === "lsb-stream" && imageInfo?.hiddenScan?.pixelScope?.tiffPage;
+    downloadBlob(`${base}${page ? `-page-${page.page}` : ""}-payload-${index + 1}-${location}.${payload.extension}`, new Blob([copy.buffer], { type: payload.mime }));
   };
   const copyHiddenText = () => {
     if (!imageInfo) return;
+    const page = imageInfo.hiddenScan?.pixelScope?.tiffPage;
     const content = [
+      page && imageInfo.lsbCandidates.length ? tiffPageLabel(page, isEnglish) : "",
       ...imageInfo.lsbCandidates.map((candidate) => `[${candidate.mode}]\n${candidate.text}`),
-      ...imageInfo.pngTextEntries.map((entry) => `[PNG ${entry.chunk} ${entry.keyword} @ ${entry.offset}]\n${entry.text}`),
+      ...imageInfo.pngTextEntries.filter(entry => !entry.decodeError).map((entry) => `[PNG ${entry.chunk} ${entry.keyword} @ ${entry.offset}]\n${entry.text}`),
       imageInfo.trailerText ? `[Trailer]\n${imageInfo.trailerText}` : ""
     ].filter(Boolean).join("\n\n");
     void copyText(content || "");
   };
+  const hasHiddenText = Boolean(imageInfo?.lsbCandidates.length || imageInfo?.pngTextEntries.some(entry => !entry.decodeError && entry.text) || imageInfo?.trailerText);
+  const hasHiddenResults = Boolean(tiffTail || imageInfo?.hiddenPayloads.length || imageInfo?.pngTextEntries.length || imageInfo?.lsbCandidates.length || imageInfo?.trailerBytes.length);
   const pngBadCrc = imageInfo?.pngChunks.filter((chunk) => !chunk.ok) ?? [];
+  const repairCopies = imageInfo?.repairCopies ?? [];
+  const previewCopy = repairCopies.find((candidate) => candidate.preview);
+  const rebuiltCopy = repairCopies.find((candidate) => candidate.method === "png-rebuild");
+  const comparedCopy = previewVersion === "recovered" ? previewCopy : undefined;
+  const comparisonUrl = comparedCopy?.preview?.src ?? imageInfo?.dataUrl ?? "";
+  const comparisonLabel = comparedCopy?.filename ?? imageInfo?.name ?? "";
+  const originalPreviewName = imageInfo?.decoded
+    ? (imageInfo.dataUrl === originalUrlRef.current ? imageInfo.name : `${imageStem(imageInfo.name)}-preview.png`)
+    : null;
+  const tiffSelectionIssue = secondaryTiffOffset === null ? tiffPrimaryIssue : tiffRaster && "issue" in tiffRaster ? tiffRaster : undefined;
+  const tiffAnalysisPicker = tiffDirectory && <div className="tiff-analysis-page" aria-busy={pageLoading}>
+    <TiffPagePicker pages={tiffPages} index={tiffPageIndex} onChange={selectTiffPage} english={isEnglish} showDimensions={false} />
+    <p className="tool-storage-note" role="status" data-tiff-page-offset={tiffDirectory.offset}>
+      {tiffPageLabel(tiffDirectory, isEnglish)}
+      {tiffPageSource && ` · ${tiffPageSource.width} × ${tiffPageSource.height}`}
+      {pageLoading && (isEnglish ? " · Decoding pixels…" : " · 正在解码像素…")}
+      {tiffSelectionIssue && ` · ${tiffPreviewMessage(tiffSelectionIssue, isEnglish)}`}
+    </p>
+  </div>;
+  const channelTiffPage = imageInfo?.channelScope?.tiffPage;
+  const openChannel = (src: string, label: string) => setLightbox({ src, label,
+    ...(channelTiffPage && imageInfo ? { filename: `${imageStem(imageInfo.name)}-page-${channelTiffPage.page}-${sanitizeChannelLabel(label)}.png` } : {}) });
+  const qrFilename = `${imageStem(imageInfo?.name ?? "image")}${qrResult?.tiffPage ? `-page-${qrResult.tiffPage.page}` : ""}-qr`;
   const pngRiskChunks = imageInfo?.pngChunks.filter((chunk) => chunk.risk.length) ?? [];
   const pngIdatBytes = imageInfo?.pngChunks.filter((chunk) => chunk.type === "IDAT").reduce((sum, chunk) => sum + chunk.length, 0) ?? 0;
   const pngHasIend = imageInfo?.pngChunks.some((chunk) => chunk.type === "IEND") ?? false;
+  const pngReachedLimit = !pngHasIend && imageInfo?.pngChunks.length === PNG_CHUNK_LIMIT;
   const channelItems: Array<[string, string]> = imageInfo ? [
     [t.red, imageInfo.channelDataUrls.red],
     [t.green, imageInfo.channelDataUrls.green],
@@ -715,19 +881,22 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
         onDrop={handleImageDrop}
       >
         <PanelTitle title={t.uploadImage} />
-        {imageInfo && <div className="image-source-file"><strong>{imageInfo.name}</strong><span>{formatBytes(imageInfo.size)} · {imageInfo.width} × {imageInfo.height}</span></div>}
+        {imageInfo && <div className="tool-source-file image-source-file"><strong>{imageInfo.name}</strong><span>{formatBytes(imageInfo.size)} · {imageInfo.width} × {imageInfo.height}</span></div>}
         <input ref={inputRef} type="file" aria-hidden="true" tabIndex={-1} accept="image/*,.png,.jpg,.jpeg,.gif,.webp,.bmp,.tif,.tiff,.heic,.heif,.bin" onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; void handleImage(file); }} />
         <div className={`desktop-drop-zone ${isImageDropActive ? "active" : ""}`} role="button" tabIndex={0} onClick={() => inputRef.current?.click()} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); inputRef.current?.click(); } }}>
           <strong>{imageInfo?.name || t.dropFileTitle}</strong>
           <span>{imageInfo ? `${imageInfo.type} · ${formatBytes(imageInfo.size)}` : (isEnglish ? "PNG, JPEG, GIF, WebP, BMP, TIFF, HEIC, or image-like data" : "支持 PNG、JPEG、GIF、WebP、BMP、TIFF、HEIC 和疑似图片数据")}</span>
         </div>
         <div className="action-row">
-          <AButton variant="filled" onClick={() => inputRef.current?.click()}>{t.selectFile}</AButton>
+          <AButton variant="filled" data-file-open-picker onClick={() => inputRef.current?.click()}>{t.selectFile}</AButton>
           <PasteButton english={isEnglish} />
-          <AButton variant="text" disabled={!imageInfo && !error && !loading} onClick={clearImage}>{t.clear}</AButton>
+          <AButton variant="text" disabled={!imageInfo && !error && !openError && !loading && !cancelled} onClick={clearImage}>{t.clear}</AButton>
         </div>
         {storageNotice && <div className="tool-storage-note" role="status">{storageNotice}</div>}
         {(loading || advancedTask) && <ALinearProgress />}
+        <FileOpenFeedback fileName={openingFile} currentName={imageInfo?.name} loading={loading} cancelled={cancelled} error={openError}
+          onCancel={sourceRuntime.cancel} onRetry={attempt && (cancelled || sourceRuntime.error?.recovery === "retry")
+            ? () => void handleImage(attempt.file, attempt.persist) : undefined} t={t} />
         {error && <ErrorNotice message={error} />}
       </div>
 
@@ -742,11 +911,19 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
         </ASegmentedGroup>
 
         {imagePage === "overview" && <div className="tool-panel wide-panel image-simple-overview-panel">
-          <ImageReviewSummary image={imageInfo} english={isEnglish} onNavigate={setImagePage} />
+          <ImageReviewSummary image={imageInfo} english={isEnglish} onNavigate={setImagePage}
+            pixelStatus={tiffDirectory ? pageLoading ? "pending" : pixelImage ? "decoded" : "unavailable" : undefined} />
           <div className="image-simple-overview">
             <div className="image-simple-preview">
-              {imageInfo.repairedDataUrl && <ASegmentedGroup value={previewVersion} selects="single" aria-label={isEnglish ? "Compare original and recovery" : "原图与修复副本对照"}><ASegmentedButton value="original" onClick={() => setPreviewVersion("original")}>{isEnglish ? "Original" : "原始图片"}</ASegmentedButton><ASegmentedButton value="recovered" onClick={() => setPreviewVersion("recovered")}>{isEnglish ? "Recovered copy" : "修复副本"}</ASegmentedButton></ASegmentedGroup>}
-              <ImageViewer src={previewVersion === "recovered" && imageInfo.repairedDataUrl ? imageInfo.repairedDataUrl : imageInfo.dataUrl} label={imageInfo.name} english={isEnglish} onExpand={() => setLightbox({ src: previewVersion === "recovered" && imageInfo.repairedDataUrl ? imageInfo.repairedDataUrl : imageInfo.dataUrl, label: imageInfo.name })} />
+              {previewCopy && <ASegmentedGroup value={previewVersion} selects="single" aria-label={isEnglish ? "Compare original and recovery" : "原图与修复副本对照"}><ASegmentedButton value="original" onClick={() => setPreviewVersion("original")}>{isEnglish ? "Original" : "原始图片"}</ASegmentedButton><ASegmentedButton value="recovered" onClick={() => setPreviewVersion("recovered")}>{isEnglish ? "Recovered copy" : "修复副本"}</ASegmentedButton></ASegmentedGroup>}
+              {tiffLayer && sourceRef.current && !comparedCopy ? <TiffPreviewPane pages={tiffPages} index={tiffPageIndex} file={sourceRef.current.file}
+                first={{ src: imageInfo.dataUrl, decoded: imageInfo.decoded, filename: originalPreviewName, issue: tiffPrimaryIssue }}
+                raster={tiffRaster} onChange={selectTiffPage} english={isEnglish} views={overviewViews.current}
+                onInspect={offset => { setTiffDirectoryOffset(offset); setImageFormatLayer("TIFF"); setImagePage("structure"); }}
+                onExpand={(src, label, filename, view) => setLightbox({ src, label, filename, view })} />
+                : <ImageViewer key={comparisonUrl} src={comparisonUrl} label={comparisonLabel} english={isEnglish}
+                initialView={overviewViews.current.get(comparisonUrl)} onViewChange={view => overviewViews.current.set(comparisonUrl, view)}
+                onExpand={view => setLightbox({ src: comparisonUrl, label: comparisonLabel, filename: comparedCopy?.filename ?? originalPreviewName, view })} />}
             </div>
             <div className="image-simple-facts">
               <PanelTitle title={t.imageOverview} />
@@ -754,12 +931,15 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
                 [isEnglish ? "Name" : "名称", imageInfo.name],
                 [t.fileType, imageInfo.type],
                 [t.fileSize, formatBytes(imageInfo.size)],
-                [imageInfo.decoded ? t.dimensions : (isEnglish ? "Declared dimensions (unverified)" : "声明尺寸（未验证）"), imageInfo.width && imageInfo.height ? `${imageInfo.width} × ${imageInfo.height}` : "--"],
+                [imageInfo.decoded ? (tiffLayer ? (isEnglish ? "First image dimensions" : "首页图像尺寸") : t.dimensions)
+                  : (isEnglish ? "Declared dimensions (unverified)" : "声明尺寸（未验证）"), imageInfo.width && imageInfo.height ? `${imageInfo.width} × ${imageInfo.height}` : "--"],
                 [isEnglish ? "Display" : "显示状态", imageInfo.decoded ? (isEnglish ? "Opened" : "可打开") : (isEnglish ? "Not decoded" : "无法解码")],
                 [t.repairStatus, imageInfo.repairStatus],
                 [t.exif, String(Object.keys(imageInfo.exif).length)],
                 [isEnglish ? "Extracted items" : "提取项", String(imageInfo.hiddenPayloads.length)],
-                [isEnglish ? "Trailer" : "尾部数据", formatBytes(imageInfo.trailerBytes.length)]
+                tiffExtent
+                  ? [isEnglish ? "TIFF tail candidate" : "TIFF 末端候选", tiffExtent.status === "resolved" ? formatBytes(tiffExtent.trailingBytes) : "–"]
+                  : [isEnglish ? "Trailer" : "尾部数据", formatBytes(imageInfo.trailerBytes.length)]
               ]} />
               <div className="action-row">
                 {imageInfo.decoded && imageInfo.type.includes("HEIF/AVIF") && <AButton variant="outlined" onClick={async () => {
@@ -773,8 +953,8 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
                     if (blob) downloadBlob(`${imageInfo.name.replace(/\.[^.]+$/, "")}-preview.png`, blob);
                   } finally { canvas.width = 1; canvas.height = 1; }
                 }}>{isEnglish ? "Export PNG preview" : "导出 PNG 预览"}</AButton>}
-                {imageInfo.decoded && imageInfo.repairedDataUrl && <AButton variant="outlined" href={imageInfo.repairedDataUrl} download={`${imageInfo.name.replace(/\.[^.]+$/, "") || "image"}-normalized.png`}>{t.downloadRepaired}</AButton>}
-                <AButton variant="outlined" disabled={!imageInfo.hiddenPayloads.length} onClick={() => setImagePage("hidden")}>{isEnglish ? "View extracted" : "查看提取项"}</AButton>
+                {previewCopy && <AButton variant="outlined" onClick={() => downloadRepairCopy(previewCopy)}>{t.downloadRepaired}</AButton>}
+                <AButton variant="outlined" disabled={!hasHiddenResults} onClick={() => setImagePage("hidden")}>{isEnglish ? "Review hidden data" : "查看隐藏内容"}</AButton>
               </div>
             </div>
           </div>
@@ -809,10 +989,14 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
 
           {imageInfo.formatLayers.filter((layer) => layer.format === imageFormatLayer).map((layer) => (
             <React.Fragment key={layer.format}>
-              <InfoTable rows={layer.rows.map(([key,value]) => [key, localizeAnalysisText(value, isEnglish)] as [string,string])} />
-              {layer.findings.length > 0 && <>
-                <PanelTitle title={isEnglish ? "Format findings" : "格式检查记录"} />
-                <div className="finding-list">{sortFindings(layer.findings).map((finding, index) => <FindingCard finding={finding} english={isEnglish} key={`fl-${index}`} />)}</div>
+              {layer.format === "TIFF" && <>
+                <TiffExtentSummary extent={layer.tiff.referencedExtent} english={isEnglish} onInspect={() => setShowTiffTail(true)} />
+                {sourceRef.current && <TiffDirectory tiff={layer.tiff} source={sourceRef.current} english={isEnglish} t={t} initialOffset={tiffDirectoryOffset}
+                  onPreview={offset => { selectTiffPage(offset); setPreviewVersion("original"); setImagePage("overview"); }} />}
+                {layer.findings.length > 0 && <details className="tiff-format-findings" open={layer.tiff.directories.length ? undefined : true}>
+                  <summary>{isEnglish ? "Format findings" : "格式检查记录"} ({layer.findings.length})</summary>
+                  <div className="finding-list">{sortFindings(layer.findings).map((finding, index) => <FindingCard finding={finding} english={isEnglish} key={index} />)}</div>
+                </details>}
               </>}
 
               {layer.format === "PNG" && imageInfo.pngChunks.length > 0 && <>
@@ -821,14 +1005,22 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
                   ["Chunks", String(imageInfo.pngChunks.length)],
                   ["IDAT", formatBytes(pngIdatBytes)],
                   ["CRC", pngBadCrc.length ? (isEnglish ? `${pngBadCrc.length} mismatch` : `${pngBadCrc.length} 个块校验失败`) : (isEnglish ? "Passed" : "校验通过")],
-                  ["IEND", pngHasIend ? (isEnglish ? "Present" : "存在") : (isEnglish ? "Missing" : "缺失")],
+                  ["IEND", pngHasIend ? (isEnglish ? "Present" : "存在") : (isEnglish ? "Not parsed" : "未解析到")],
                   [isEnglish ? "Text chunks" : "文本块", String(imageInfo.pngTextEntries.length)],
                   [isEnglish ? "Risk / private chunks" : "风险 / 私有块", String(pngRiskChunks.length)],
                   [isEnglish ? "Trailer" : "尾部数据", formatBytes(imageInfo.trailerBytes.length)]
                 ]} />
-                {pngRiskChunks.length > 0 && <div className="finding-list">{pngRiskChunks.slice(0, 32).map((chunk) => <FindingCard key={`png-risk-${chunk.offset}-${chunk.type}`} english={isEnglish} finding={{ level: pngChunkSeverity(chunk), title: `${chunk.type} @ 0x${chunk.offset.toString(16).toUpperCase()}`, detail: chunk.risk.map(risk => localizeAnalysisText(risk, isEnglish)).join("；") }} />)}</div>}
-                <div className="table-scroll image-chunk-scroll"><table className="data-table"><thead><tr><th>#</th><th>Chunk</th><th>{isEnglish ? "Offset" : "偏移"}</th><th>{isEnglish ? "Length" : "长度"}</th><th>CRC</th><th>{isEnglish ? "Flags" : "属性"}</th></tr></thead><tbody>{imageInfo.pngChunks.map((chunk, index) => <tr className={chunk.ok ? "" : "analysis-row-danger"} key={`${chunk.offset}-${chunk.type}`}><td>{index + 1}</td><td>{chunk.type}</td><td>0x{chunk.offset.toString(16).toUpperCase()}</td><td>{formatBytes(chunk.length)}</td><td>{chunk.ok ? (isEnglish ? "Passed" : "通过") : <><strong className="analysis-text-danger">{isEnglish ? "CRC mismatch" : "校验失败"}</strong><br/>{isEnglish ? "Stored" : "保存值"} {chunk.crc}<br/>{isEnglish ? "Computed" : "计算值"} {chunk.computed}</>}</td><td>{[chunk.ancillary ? (isEnglish ? "ancillary" : "辅助块") : (isEnglish ? "critical" : "关键块"), chunk.privateUse ? (isEnglish ? "private" : "私有") : (isEnglish ? "public" : "公开"), chunk.safeToCopy ? (isEnglish ? "safe-copy" : "可安全复制") : (isEnglish ? "unsafe-copy" : "不可随意复制")].join(" · ")}</td></tr>)}</tbody></table></div>
+                {pngReachedLimit && <p className="analysis-text-warn" role="status">{isEnglish
+                  ? `Chunk scan stopped at ${PNG_CHUNK_LIMIT.toLocaleString()} entries. The original file may have more chunks.`
+                  : `本次最多解析 ${PNG_CHUNK_LIMIT.toLocaleString()} 个块，原文件中可能还有其他块。`}</p>}
+                {sourceRef.current && <PngChunkDirectory chunks={imageInfo.pngChunks} text={imageInfo.pngTextEntries}
+                  source={sourceRef.current} english={isEnglish} t={t} />}
               </>}
+              {layer.format === "PNG" && <details className="png-format-findings" open={imageInfo.pngChunks.length ? undefined : true}>
+                <summary>{isEnglish ? "Format findings" : "格式检查记录"} ({layer.findings.length})</summary>
+                <InfoTable rows={layer.rows.map(([key, value]) => [key, localizeAnalysisText(value, isEnglish)])} />
+                <div className="finding-list">{sortFindings(layer.findings).map((finding, index) => <FindingCard finding={finding} english={isEnglish} key={index} />)}</div>
+              </details>}
 
               {layer.format === "GIF" && <>
                 <PanelTitle title={isEnglish ? "GIF summary" : "GIF 概要"} />
@@ -836,102 +1028,120 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
                   ["Version", layer.gif.version],
                   ["Screen", `${layer.gif.screenWidth} × ${layer.gif.screenHeight}`],
                   [isEnglish ? "Global color table" : "全局色表", layer.gif.globalColorTable ? (isEnglish ? "yes" : "是") : (isEnglish ? "no" : "否")],
-                  [isEnglish ? "Loop count" : "循环次数", layer.gif.loopCount === null ? (isEnglish ? "not set / infinite" : "未设置 / 无限") : String(layer.gif.loopCount)],
+                  [isEnglish ? "Loop count" : "循环次数", layer.gif.loopCount === null ? (isEnglish ? "Unspecified (play once)" : "未设置（播放一次）") : layer.gif.loopCount === 0 ? (isEnglish ? "Infinite" : "无限循环") : String(layer.gif.loopCount)],
                   [isEnglish ? "Frame count" : "帧数", String(layer.gif.frameCount)],
+                  [isEnglish ? "Declared duration per pass" : "单轮声明时长", `${(layer.gif.durationCentiseconds * 10).toLocaleString()} ms`],
                   [isEnglish ? "Comment count" : "注释数", String(layer.gif.commentCount)],
-                  [isEnglish ? "Trailing bytes" : "尾部残留", formatBytes(layer.gif.trailingBytes)]
+                  [isEnglish ? "Logical end" : "逻辑结束偏移", layer.gif.logicalEnd >= 0 ? `0x${layer.gif.logicalEnd.toString(16).toUpperCase()}` : "--"],
+                  [isEnglish ? "Trailing bytes" : "尾部残留", layer.gif.logicalEnd >= 0 ? formatBytes(layer.gif.trailingBytes) : "--"]
                 ]} />
-                {layer.gif.frames.length > 0 && <>
-                  <PanelTitle title={isEnglish ? "GIF frames" : "GIF 帧"} />
-                  <div className="table-scroll"><table className="data-table"><thead><tr><th>#</th><th>{isEnglish ? "Dimensions" : "尺寸"}</th><th>{isEnglish ? "Delay (cs)" : "延迟(厘秒)"}</th><th>{isEnglish ? "Disposal" : "处置"}</th><th>{isEnglish ? "Transparent" : "透明"}</th><th>{isEnglish ? "Local CT" : "局部色表"}</th></tr></thead><tbody>{layer.gif.frames.map((frame) => <tr key={frame.index}><td>{frame.index + 1}</td><td>{frame.width} × {frame.height}{frame.left || frame.top ? ` @${frame.left},${frame.top}` : ""}</td><td>{frame.delayCentiseconds}</td><td>{frame.disposalMethod}</td><td>{frame.transparentFlag ? (isEnglish ? `yes (${frame.transparentColorIndex})` : `是 (${frame.transparentColorIndex})`) : (isEnglish ? "no" : "否")}</td><td>{frame.localColorTable ? (isEnglish ? "yes" : "是") : (isEnglish ? "no" : "否")}</td></tr>)}</tbody></table></div>
-                </>}
-                {layer.gif.comments.length > 0 && <>
-                  <PanelTitle title={isEnglish ? "GIF comments" : "GIF 注释"} />
-                  <div className="image-text-result-list">{layer.gif.comments.map((comment, index) => <label key={`gif-comment-${index}`}>{`${isEnglish ? "Comment" : "注释"} #${index + 1}`}<AutoTextarea className="single-textarea compact-textarea" value={comment} readOnly /></label>)}</div>
-                </>}
-                {layer.gif.applicationExtensions.length > 0 && <>
-                  <PanelTitle title={isEnglish ? "GIF application extensions" : "GIF 应用扩展"} />
-                  <div className="image-text-result-list">{layer.gif.applicationExtensions.map((ext, index) => <label key={`gif-appext-${index}`}>{`${isEnglish ? "App extension" : "应用扩展"} #${index + 1}`}<AutoTextarea className="single-textarea compact-textarea" value={ext} readOnly /></label>)}</div>
-                </>}
+                {sourceRef.current && layer.gif.frames.length > 0 && <GifFrameDirectory gif={layer.gif}
+                  source={sourceRef.current} english={isEnglish} t={t} />}
+                <details className="gif-format-findings" open={layer.gif.frames.length ? undefined : true}>
+                  <summary>{isEnglish ? "Format findings and extensions" : "格式检查及扩展块"}</summary>
+                  <InfoTable rows={layer.rows.map(([key, value]) => [key, localizeAnalysisText(value, isEnglish)])} />
+                  <div className="finding-list">{sortFindings(layer.findings).map((finding, index) => <FindingCard key={index} finding={finding} english={isEnglish} />)}</div>
+                  {layer.gif.comments.length > 0 && <>
+                    <PanelTitle title={isEnglish ? "GIF comments" : "GIF 注释"} />
+                    <div className="image-text-result-list">{layer.gif.comments.map((comment, index) => <label key={`gif-comment-${index}`}>{`${isEnglish ? "Comment" : "注释"} #${index + 1}`}<AutoTextarea className="single-textarea compact-textarea" value={comment} readOnly /></label>)}</div>
+                  </>}
+                  {layer.gif.applicationExtensions.length > 0 && <>
+                    <PanelTitle title={isEnglish ? "GIF application extensions" : "GIF 应用扩展"} />
+                    <div className="image-text-result-list">{layer.gif.applicationExtensions.map((ext, index) => <label key={`gif-appext-${index}`}>{`${isEnglish ? "App extension" : "应用扩展"} #${index + 1}`}<AutoTextarea className="single-textarea compact-textarea" value={ext} readOnly /></label>)}</div>
+                  </>}
+                </details>
               </>}
 
               {layer.format === "JPEG" && <>
                 <PanelTitle title={isEnglish ? "JPEG summary" : "JPEG 概要"} />
                 <InfoTable rows={[
                   [isEnglish ? "Marker count" : "标记数", String(layer.jpeg.markerCount)],
+                  [isEnglish ? "Logical end" : "逻辑结束偏移", layer.jpeg.logicalEnd >= 0 ? `0x${layer.jpeg.logicalEnd.toString(16).toUpperCase()}` : "--"],
                   [isEnglish ? "Dimensions" : "尺寸", layer.jpeg.sof ? `${layer.jpeg.sof.width} × ${layer.jpeg.sof.height}` : "--"],
                   ["APP0 / JFIF", layer.jpeg.app0 ? `${layer.jpeg.app0.version} (${layer.jpeg.app0.density})` : (isEnglish ? "not present" : "不存在")],
                   ["EXIF", layer.jpeg.hasExif ? (isEnglish ? "yes" : "是") : (isEnglish ? "no" : "否")],
                   ["XMP", layer.jpeg.hasXmp ? (isEnglish ? "yes" : "是") : (isEnglish ? "no" : "否")],
-                  ["Adobe APP14", layer.jpeg.hasAdobe === null ? (isEnglish ? "n/a" : "不适用") : (layer.jpeg.hasAdobe ? (isEnglish ? "yes" : "是") : (isEnglish ? "no" : "否"))],
+                  ["Adobe APP14", layer.jpeg.hasAdobe === null ? "–" : (isEnglish ? `Transform ${layer.jpeg.hasAdobe}` : `变换 ${layer.jpeg.hasAdobe}`)],
                   [isEnglish ? "Comments" : "注释", String(layer.jpeg.commentCount)],
-                  [isEnglish ? "Thumbnail" : "缩略图", layer.jpeg.hasThumbnail ? (isEnglish ? "yes" : "是") : (isEnglish ? "no" : "否")]
+                  [isEnglish ? "Verified thumbnails" : "已核验缩略图", String(layer.jpeg.thumbnailCount)]
                 ]} />
-                {layer.jpeg.markers.length > 0 && <>
-                  <PanelTitle title={isEnglish ? "JPEG markers" : "JPEG 标记"} />
-                  <div className="table-scroll"><table className="data-table"><thead><tr><th>{isEnglish ? "Marker" : "标记"}</th><th>{isEnglish ? "Offset" : "偏移"}</th><th>{isEnglish ? "Label" : "标签"}</th></tr></thead><tbody>{layer.jpeg.markers.map((marker, index) => <tr key={`jpeg-marker-${index}`}><td>{marker.marker}</td><td>0x{marker.offset.toString(16).toUpperCase()}</td><td>{marker.label}</td></tr>)}</tbody></table></div>
-                </>}
+                {sourceRef.current && layer.jpeg.markers.length > 0 && <JpegMarkerDirectory jpeg={layer.jpeg}
+                  source={sourceRef.current} english={isEnglish} t={t} />}
+                <details className="jpeg-format-findings" open={layer.jpeg.markers.length ? undefined : true}>
+                  <summary>{isEnglish ? "Format findings" : "格式检查记录"} ({layer.findings.length})</summary>
+                  <InfoTable rows={layer.rows.map(([key, value]) => [key, localizeAnalysisText(value, isEnglish)])} />
+                  <div className="finding-list">{sortFindings(layer.findings).map((finding, index) => <FindingCard key={index} finding={finding} english={isEnglish} />)}</div>
+                </details>
               </>}
 
               {layer.format === "WEBP" && <>
                 <PanelTitle title={isEnglish ? "WEBP summary" : "WEBP 概要"} />
                 <InfoTable rows={[
                   [isEnglish ? "Chunk count" : "块数", String(layer.webp.chunkCount)],
+                  [isEnglish ? "Declared RIFF end" : "声明的 RIFF 结束偏移", layer.webp.declaredEnd !== null ? `0x${layer.webp.declaredEnd.toString(16).toUpperCase()}` : "--"],
+                  [isEnglish ? "Verified RIFF end" : "经核验的 RIFF 结束偏移", layer.webp.logicalEnd >= 0 ? `0x${layer.webp.logicalEnd.toString(16).toUpperCase()}` : "--"],
                   ["VP8X", layer.webp.hasVp8x ? (isEnglish ? "yes" : "是") : (isEnglish ? "no" : "否")],
-                  [isEnglish ? "Canvas" : "画布", layer.webp.hasVp8x ? `${layer.webp.canvasWidth} × ${layer.webp.canvasHeight}` : "--"],
-                  [isEnglish ? "Alpha" : "透明", layer.webp.hasAlpha ? (isEnglish ? "yes" : "是") : (isEnglish ? "no" : "否")],
+                  [isEnglish ? "Canvas" : "画布", layer.webp.canvasWidth ? `${layer.webp.canvasWidth} × ${layer.webp.canvasHeight}` : "--"],
+                  [isEnglish ? "VP8X declared features" : "VP8X 声明的特性", layer.webp.declaredFeatures.join(" · ") || "--"],
+                  [isEnglish ? "Alpha data or hint" : "透明通道数据或提示", layer.webp.hasAlpha ? (isEnglish ? "yes" : "是") : (isEnglish ? "no" : "否")],
                   [isEnglish ? "Animation" : "动画", layer.webp.isAnimation ? (isEnglish ? "yes" : "是") : (isEnglish ? "no" : "否")],
                   ["EXIF", layer.webp.hasExif ? (isEnglish ? "yes" : "是") : (isEnglish ? "no" : "否")],
                   ["XMP", layer.webp.hasXmp ? (isEnglish ? "yes" : "是") : (isEnglish ? "no" : "否")],
                   ["ICC", layer.webp.hasIcc ? (isEnglish ? "yes" : "是") : (isEnglish ? "no" : "否")]
                 ]} />
-                {layer.webp.chunks.length > 0 && <>
-                  <PanelTitle title={isEnglish ? "WEBP chunks" : "WEBP 块"} />
-                  <div className="table-scroll"><table className="data-table"><thead><tr><th>FourCC</th><th>{isEnglish ? "Size" : "大小"}</th><th>{isEnglish ? "Offset" : "偏移"}</th></tr></thead><tbody>{layer.webp.chunks.map((chunk, index) => <tr key={`webp-chunk-${index}`}><td>{chunk.fourcc}</td><td>{formatBytes(chunk.size)}</td><td>0x{chunk.offset.toString(16).toUpperCase()}</td></tr>)}</tbody></table></div>
-                </>}
+                {(layer.webp.frameCount > 0 || layer.webp.invalidFrameCount > 0) && <InfoTable rows={[
+                  [isEnglish ? "Frame count" : "已解析帧数", String(layer.webp.frameCount)],
+                  [isEnglish ? "Invalid frame records" : "帧结构异常", String(layer.webp.invalidFrameCount)],
+                  [isEnglish ? "Parsed frame duration" : "已解析帧时长", `${layer.webp.durationMs.toLocaleString()} ms`],
+                  [isEnglish ? "Loop count" : "循环次数", layer.webp.loopCount === null ? "–" : layer.webp.loopCount === 0 ? (isEnglish ? "Infinite" : "无限循环") : String(layer.webp.loopCount)],
+                  [isEnglish ? "Animation background (RGBA)" : "动画背景（RGBA）", layer.webp.backgroundRgba ?? "–"]
+                ]} />}
+                {sourceRef.current && layer.webp.chunks.length > 0 && <WebpDirectory webp={layer.webp}
+                  source={sourceRef.current} english={isEnglish} t={t} />}
+                <details className="webp-format-findings" open={layer.webp.chunks.length ? undefined : true}>
+                  <summary>{isEnglish ? "Format findings" : "格式检查记录"} ({layer.findings.length})</summary>
+                  <InfoTable rows={layer.rows.map(([key, value]) => [key, localizeAnalysisText(value, isEnglish)])} />
+                  <div className="finding-list">{sortFindings(layer.findings).map((finding, index) => <FindingCard key={index} finding={finding} english={isEnglish} />)}</div>
+                </details>
               </>}
 
               {layer.format === "BMP" && <>
                 <PanelTitle title={isEnglish ? "BMP header" : "BMP 文件头"} />
                 <InfoTable rows={[
                   [isEnglish ? "DIB header" : "DIB 头", layer.bmp.dibHeaderType],
-                  [isEnglish ? "Dimensions" : "尺寸", `${layer.bmp.width} × ${layer.bmp.height}`],
-                  [isEnglish ? "Planes" : "面数", String(layer.bmp.planes)],
-                  ["BPP", String(layer.bmp.bpp)],
-                  [isEnglish ? "Compression" : "压缩", `${layer.bmp.compression} (${layer.bmp.compressionName})`],
-                  [isEnglish ? "Important colors" : "重要颜色", String(layer.bmp.importantColors)],
+                  [isEnglish ? "Dimensions" : "尺寸", layer.bmp.width && layer.bmp.height ? `${layer.bmp.width} × ${layer.bmp.height}` : "--"],
+                  [isEnglish ? "Row order" : "行顺序", layer.bmp.topDown === null ? "--" : layer.bmp.topDown ? (isEnglish ? "Top-down" : "从上到下") : (isEnglish ? "Bottom-up" : "从下到上")],
+                  [isEnglish ? "Planes" : "面数", layer.bmp.topDown === null ? "--" : String(layer.bmp.planes)],
+                  [isEnglish ? "Bits per pixel" : "每像素位数", layer.bmp.topDown === null ? "--" : String(layer.bmp.bpp)],
+                  [isEnglish ? "Compression" : "压缩", layer.bmp.topDown === null ? "--" : `${layer.bmp.compression} (${layer.bmp.compressionName})`],
+                  [isEnglish ? "Declared size" : "声明文件大小", layer.bmp.declaredEnd === null ? "--" : formatBytes(layer.bmp.declaredEnd)],
+                  [isEnglish ? "Verified end offset" : "已核对的结束偏移", layer.bmp.logicalEnd < 0 ? "--" : `0x${layer.bmp.logicalEnd.toString(16).toUpperCase()}`],
+                  [isEnglish ? "Pixel offset" : "像素起始偏移", layer.bmp.pixelOffset === null ? "--" : `0x${layer.bmp.pixelOffset.toString(16).toUpperCase()}`],
+                  [isEnglish ? "Row stride" : "每行字节数（含填充）", layer.bmp.rowStride === null ? "--" : formatBytes(layer.bmp.rowStride)],
+                  [isEnglish ? "Important colors" : "重要颜色", layer.bmp.importantColors ? String(layer.bmp.importantColors) : "--"],
                   [isEnglish ? "Color masks" : "颜色掩码", layer.bmp.colorMasks ? `R:0x${layer.bmp.colorMasks.red.toString(16)} G:0x${layer.bmp.colorMasks.green.toString(16)} B:0x${layer.bmp.colorMasks.blue.toString(16)} A:0x${layer.bmp.colorMasks.alpha.toString(16)}` : (isEnglish ? "not present" : "不存在")]
                 ]} />
-              </>}
-
-              {layer.format === "TIFF" && <>
-                <PanelTitle title={isEnglish ? "TIFF summary" : "TIFF 概要"} />
-                <InfoTable rows={[
-                  [isEnglish ? "Endian" : "字节序", layer.tiff.endian],
-                  ["Magic", String(layer.tiff.magic)],
-                  [isEnglish ? "IFD0 offset" : "IFD0 偏移", String(layer.tiff.ifd0Offset)],
-                  [isEnglish ? "Entry count" : "条目数", String(layer.tiff.entryCount)],
-                  [isEnglish ? "Dimensions" : "尺寸", layer.tiff.width && layer.tiff.height ? `${layer.tiff.width} × ${layer.tiff.height}` : "--"]
-                ]} />
-                {layer.tiff.entries.length > 0 && <>
-                  <PanelTitle title={isEnglish ? "TIFF IFD entries" : "TIFF IFD 条目"} />
-                  <div className="table-scroll"><table className="data-table"><thead><tr><th>{isEnglish ? "Tag" : "标签"}</th><th>{isEnglish ? "Name" : "名称"}</th><th>{isEnglish ? "Type" : "类型"}</th><th>{isEnglish ? "Count" : "数量"}</th><th>{isEnglish ? "Value" : "值"}</th></tr></thead><tbody>{layer.tiff.entries.map((entry, index) => <tr key={`tiff-entry-${index}`}><td>0x{entry.tag.toString(16).toUpperCase()}</td><td>{entry.tagName}</td><td>{entry.type}</td><td>{String(entry.count)}</td><td>{entry.value}</td></tr>)}</tbody></table></div>
-                </>}
+                {sourceRef.current && layer.bmp.dib && <BmpDirectory bmp={layer.bmp} source={sourceRef.current} english={isEnglish} t={t} />}
+                {layer.findings.length > 0 && <details className="bmp-format-findings" open={layer.bmp.logicalEnd < 0 ? true : undefined}>
+                  <summary>{isEnglish ? "Format findings" : "格式检查记录"} ({layer.findings.length})</summary>
+                  <div className="finding-list">{sortFindings(layer.findings).map((finding, index) => <FindingCard key={index} finding={finding} english={isEnglish} />)}</div>
+                </details>}
               </>}
 
               {layer.format === "HEIF/AVIF" && <>
-                <PanelTitle title={isEnglish ? "HEIF/AVIF summary" : "HEIF/AVIF 概要"} />
                 <InfoTable rows={[
-                  [isEnglish ? "Major brand" : "主品牌", layer.heif.majorBrand],
-                  [isEnglish ? "Minor version" : "次版本", String(layer.heif.minorVersion)],
-                  [isEnglish ? "Dimensions" : "尺寸", layer.heif.width && layer.heif.height ? `${layer.heif.width} × ${layer.heif.height}` : "--"],
-                  ["meta", layer.heif.hasMeta ? (isEnglish ? "yes" : "是") : (isEnglish ? "no" : "否")],
-                  ["mdia", layer.heif.hasMdia ? (isEnglish ? "yes" : "是") : (isEnglish ? "no" : "否")]
+                  [t.imageHeifMajorBrand, layer.heif.majorBrand || "--"],
+                  [t.imageHeifCompatibleBrands, layer.heif.compatibleBrands.join(", ") + (layer.heif.compatibleBrands.length < layer.heif.brandCount ? ` … (${layer.heif.brandCount})` : "") || "--"],
+                  [t.imageTiffDimensions, layer.heif.width && layer.heif.height ? `${layer.heif.width} × ${layer.heif.height}` : "--"],
+                  [t.imageHeifParsedEnd, `0x${layer.heif.parsedEnd.toString(16).toUpperCase()}`],
+                  [t.imageHeifRangeEnd, layer.heif.logicalEnd >= 0 ? `0x${layer.heif.logicalEnd.toString(16).toUpperCase()}` : t.imageHeifUndetermined],
+                  ...(layer.heif.problem?.declaredEnd != null ? [[t.imageHeifBoxDeclaredEnd, `0x${layer.heif.problem.declaredEnd.toString(16).toUpperCase()}`] as [string, string]] : [])
                 ]} />
-                {layer.heif.compatibleBrands.length > 0 && <>
-                  <PanelTitle title={isEnglish ? "Compatible brands" : "兼容品牌"} />
-                  <InfoTable rows={layer.heif.compatibleBrands.map((brand, index) => [`${isEnglish ? "Brand" : "品牌"} #${index + 1}`, brand])} />
-                </>}
+                {sourceRef.current && <HeifBoxDirectory heif={layer.heif} source={sourceRef.current} english={isEnglish} t={t} />}
+                {layer.findings.length > 0 && <details className="heif-format-findings">
+                  <summary>{isEnglish ? "Format findings" : "格式检查记录"} ({layer.findings.length})</summary>
+                  <div className="finding-list">{sortFindings(layer.findings).map((finding, index) => <FindingCard key={index} finding={finding} english={isEnglish} />)}</div>
+                </details>}
               </>}
             </React.Fragment>
           ))}
@@ -940,63 +1150,165 @@ export function ImageTool({ t, services, active = true }: { t: (typeof copy)["zh
         </div>}
 
         {imagePage === "hidden" && <div className="tool-panel wide-panel image-simple-hidden-panel">
-          <div className="panel-heading-row"><PanelTitle title={t.hiddenData} /><div className="button-row compact-buttons"><AButton variant="filled" disabled={Boolean(advancedTask)} onClick={() => void runHiddenAnalysis()}>{advancedTask === "hidden" ? (isEnglish ? "Scanning..." : "正在扫描...") : (isEnglish ? "Reveal common steganography" : "一键还原常见隐写")}</AButton><AButton variant="outlined" disabled={!imageInfo.trailerBytes.length} onClick={downloadTrailer}>{t.downloadHiddenData}</AButton><AButton variant="text" disabled={!imageInfo.lsbCandidates.length && !imageInfo.pngTextEntries.length && !imageInfo.trailerText} onClick={copyHiddenText}>{t.copyHiddenText}</AButton></div></div>
-          <div className="finding-list">{sortFindings(imageInfo.hiddenFindings ?? []).map((finding, index) => <FindingCard key={index} finding={finding} english={isEnglish} />)}</div>
-          <InfoTable rows={imageInfo.hiddenRows.map(([key,value]) => [key, localizeAnalysisText(value, isEnglish)] as [string,string])} />
-          {imageInfo.hiddenPayloads.length > 0 && <><PanelTitle title={t.extractedPayloads} /><div className="table-scroll compact-scroll"><table className="data-table"><thead><tr><th>{isEnglish ? "Source" : "来源"}</th><th>{isEnglish ? "Offset" : "偏移"}</th><th>{isEnglish ? "Type" : "类型"}</th><th>{t.fileSize}</th><th>{t.preview}</th><th></th></tr></thead><tbody>{imageInfo.hiddenPayloads.map((payload, index) => <tr key={`${payload.offset}-${index}`}><td>{payload.source}</td><td>{payload.offset}</td><td>{payload.label}</td><td>{formatBytes(payload.size)}</td><td>{payload.preview.slice(0, 160) || "--"}</td><td><AButton variant="outlined" onClick={() => downloadHiddenPayload(payload, index)}>{t.download}</AButton></td></tr>)}</tbody></table></div></>}
-          {imageInfo.pngTextEntries.length > 0 && <><PanelTitle title={t.pngTextMetadata} /><div className="image-text-result-list">{imageInfo.pngTextEntries.map((entry) => <label key={`${entry.offset}-${entry.keyword}`}>{entry.keyword || entry.chunk}<AutoTextarea className="single-textarea compact-textarea" value={entry.text} readOnly /></label>)}</div></>}
-          {imageInfo.lsbCandidates.length > 0 && <><PanelTitle title={t.lsbCandidates} /><div className="image-text-result-list">{imageInfo.lsbCandidates.map((candidate) => <label key={`${candidate.mode}-${candidate.text.slice(0, 20)}`}>{candidate.mode}<AutoTextarea className="single-textarea compact-textarea" value={candidate.text} readOnly /></label>)}</div></>}
-          {imageInfo.trailerBytes.length > 0 && <><PanelTitle title={t.trailerData} /><AutoTextarea className="single-textarea image-trailer-preview" aria-label={t.trailerData} value={`${imageInfo.trailerPreview || "--"}\n\n${imageInfo.trailerText || ""}`} readOnly /></>}
-          {!imageInfo.hiddenPayloads.length && !imageInfo.pngTextEntries.length && !imageInfo.lsbCandidates.length && !imageInfo.trailerBytes.length && <div className="empty-state">{t.noHiddenCandidate}</div>}
+          <div className="panel-heading-row">
+            <PanelTitle title={t.hiddenData} />
+            <div className="button-row compact-buttons">
+              <AButton variant={hiddenScanning ? "outlined" : "filled"} className="image-hidden-scan-action"
+                disabled={!hiddenScanning && (loading || pageLoading || Boolean(advancedTask))}
+                onClick={() => hiddenScanning ? advancedAbortRef.current?.abort() : void runHiddenAnalysis()}>
+                {hiddenScanning ? (isEnglish ? "Cancel scan" : "取消扫描") : (isEnglish ? "Reveal common steganography" : "一键还原常见隐写")}
+              </AButton>
+              {imageInfo.trailerBytes.length > 0 && <AButton variant="outlined" onClick={downloadTrailer}>{t.downloadHiddenData}</AButton>}
+              {hasHiddenText && <AButton variant="text" onClick={copyHiddenText}>{t.copyHiddenText}</AButton>}
+            </div>
+          </div>
+          {tiffAnalysisPicker}
+          {hiddenScanning && <p className="tool-storage-note" role="status">{isEnglish ? "Scanning hidden data…" : "正在扫描隐藏数据…"}</p>}
+          {tiffTail && <TiffExtentSummary extent={tiffTail} english={isEnglish} onInspect={() => setShowTiffTail(true)} />}
+          {imageInfo.hiddenScan?.pixelScope && <p className="inline-note image-pixel-scope">{pixelScopeText(imageInfo.hiddenScan.pixelScope, t)}</p>}
+          <ImageHiddenDirectory key={tiffDirectory?.offset} image={imageInfo} source={sourceRef.current} onDownload={downloadHiddenPayload} t={t} english={isEnglish} />
+          {imageInfo.trailerBytes.length > 0 && <details className="image-hidden-diagnostics">
+            <summary>{isEnglish ? "Trailer preview" : "尾部预览"} · {`0x${(imageInfo.size - imageInfo.trailerBytes.length).toString(16).toUpperCase()}`} · {formatBytes(imageInfo.trailerBytes.length)}</summary>
+            <textarea className="text-input image-trailer-preview" rows={7} aria-label={t.trailerData}
+              value={`${imageInfo.trailerPreview || "--"}\n\n${imageInfo.trailerText || ""}`} readOnly />
+          </details>}
+          {(imageInfo.hiddenFindings?.length || imageInfo.hiddenRows.length) > 0 && <details className="image-hidden-diagnostics">
+            <summary>{isEnglish ? "Scan details" : "扫描详情"}</summary>
+            <div className="finding-list">{sortFindings(imageInfo.hiddenFindings ?? []).map((finding, index) => <FindingCard key={index} finding={finding} english={isEnglish} />)}</div>
+            <InfoTable rows={imageInfo.hiddenRows.map(([key, value]) => [key, localizeAnalysisText(value, isEnglish)])} />
+          </details>}
+          {!imageInfo.hiddenScan && !hiddenScanning && <div className="empty-state">{t.imageHiddenScanPending}</div>}
+          {imageInfo.hiddenScan && !hasHiddenResults && <div className="empty-state">{t.noHiddenCandidate}</div>}
         </div>}
 
         {imagePage === "channels" && <div className="tool-panel wide-panel image-simple-channels-panel">
-          <div className="panel-heading-row"><PanelTitle title={t.channels} /><AButton variant="filled" disabled={!imageInfo.decoded || Boolean(advancedTask)} onClick={runChannelAnalysis}>{advancedTask === "channels" ? (isEnglish ? "Generating..." : "正在生成...") : (isEnglish ? "Generate channels" : "生成通道图")}</AButton></div>
-          <div className="image-channel-grid">{channelItems.map(([label, src]) => <figure key={label} role="button" tabIndex={0} onClick={() => setLightbox({ src, label })} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setLightbox({ src, label }); } }}><img src={src} alt={label} /><figcaption>{label}</figcaption></figure>)}</div>
-          {imageInfo.autoRevealPreviews.length > 0 && <><PanelTitle title={t.autoReveal} /><div className="image-channel-grid">{imageInfo.autoRevealPreviews.map((item) => <figure key={item.label} role="button" tabIndex={0} onClick={() => setLightbox({ src: item.src, label: item.label })} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setLightbox({ src: item.src, label: item.label }); } }}><img src={item.src} alt={item.label} /><figcaption>{item.label}</figcaption></figure>)}</div></>}
+          <div className="panel-heading-row"><PanelTitle title={t.channels} /><AButton variant="filled" disabled={loading || !pixelImage || Boolean(advancedTask)} onClick={runChannelAnalysis}>{advancedTask === "channels" ? (isEnglish ? "Generating..." : "正在生成...") : (isEnglish ? "Generate channels" : "生成通道图")}</AButton></div>
+          {tiffAnalysisPicker}
+          {imageInfo.channelScope && <>
+            <p className="inline-note image-pixel-scope">{pixelScopeText(imageInfo.channelScope, t)}</p>
+            <div className="image-channel-grid">{channelItems.map(([label, src]) => <figure key={label} role="button" tabIndex={0} onClick={() => openChannel(src, label)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openChannel(src, label); } }}><img src={src} alt={label} /><figcaption>{label}</figcaption></figure>)}</div>
+          </>}
+          {!imageInfo.channelScope && !pageLoading && !tiffSelectionIssue && advancedTask !== "channels" && <div className="empty-state">{pixelImage ? t.imageChannelPreviewPending : t.imageChannelDecodeRequired}</div>}
+          {imageInfo.autoRevealPreviews.length > 0 && <><PanelTitle title={t.autoReveal} /><div className="image-channel-grid">{imageInfo.autoRevealPreviews.map((item) => <figure key={item.label} role="button" tabIndex={0} onClick={() => openChannel(item.src, item.label)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openChannel(item.src, item.label); } }}><img src={item.src} alt={item.label} /><figcaption>{item.label}</figcaption></figure>)}</div></>}
         </div>}
 
 
         {imagePage === "qr" && <div className="tool-panel wide-panel image-simple-qr-panel">
-          <div className="panel-heading-row"><PanelTitle title={isEnglish ? "QR code" : "二维码分析"} /><AButton variant="filled" disabled={!imageInfo.decoded || qrScanning} onClick={() => void runQrAnalysis()}>{qrScanning ? (isEnglish ? "Scanning..." : "正在识别...") : (isEnglish ? "Scan QR" : "识别二维码")}</AButton></div>
-          {!imageInfo.decoded && <div className="empty-state">{isEnglish ? "Pixel decode is required before QR recognition." : "二维码识别需要先成功解码图片像素。"}</div>}
-          {imageInfo.decoded && !qrResult && !qrScanning && <div className="empty-state">{isEnglish ? "Run QR recognition on the currently opened image; no second upload is required." : "直接识别当前图片，无需再次上传。"}</div>}
-          {qrResult && <>
+          <div className="panel-heading-row">
+            <PanelTitle title={t.qr} />
+            <div className="button-row compact-buttons">
+              <AButton variant="filled" disabled={loading || !pixelImage || qrScanning} onClick={() => void runQrAnalysis()}>{t.qrScanAction}</AButton>
+              {qrScanning && <AButton variant="outlined" onClick={qrRuntime.cancel}>{t.qrScanCancel}</AButton>}
+            </div>
+          </div>
+          {tiffAnalysisPicker}
+          {!pixelImage && !pageLoading && !tiffSelectionIssue && <div className="empty-state">{t.qrScanUndecoded}</div>}
+          {pixelImage && !qrResult && qrRuntime.status === "idle" && <div className="empty-state">{t.qrScanReady}</div>}
+          {qrScanning && <p className="tool-storage-note" role="status">{t.qrScanRunning}</p>}
+          {qrRuntime.status === "cancelled" && <p className="tool-storage-note" role="status">{t.qrScanCancelled}</p>}
+          {qrRuntime.error && <ErrorNotice message={qrRuntime.error.error} english={isEnglish} />}
+          {qrResult && !qrResult.found && <div className="empty-state" role="status">{t.qrNotFoundHint}</div>}
+          {qrResult?.found && <>
+            <div className="panel-heading-row">
+              <PanelTitle title={t.qr_code_payload} />
+              <div className="button-row compact-buttons">
+                <AButton variant="outlined" disabled={!qrResult.payload} onClick={() => void copyText(qrResult.payload)}>{t.copy}</AButton>
+                <AButton variant="text" disabled={!qrResult.payload}
+                  onClick={() => downloadTextFile(`${qrFilename}.txt`, qrResult.payload, "text/plain;charset=utf-8")}>{t.qrExportText}</AButton>
+                <AButton variant="text" onClick={() => downloadJsonFile(`${qrFilename}.json`, qrResult)}>{t.exportJson}</AButton>
+                <AButton variant="text" disabled={!qrResult.payloadBytes.length} onClick={() => {
+                  const bytes = Uint8Array.from(qrResult.payloadBytes);
+                  downloadBlob(`${qrFilename}.bin`, new Blob([bytes], { type: "application/octet-stream" }));
+                }}>{t.save_bytes}</AButton>
+              </div>
+            </div>
+            {qrResult.payload ? <AutoTextarea aria-label={t.qr_code_payload} className="single-textarea compact-textarea" value={qrResult.payload} readOnly />
+              : <p className="tool-storage-note">{qrResult.payloadBytes.length ? t.qrBinaryPayload : t.qrEmptyPayload}</p>}
             <InfoTable rows={[
-              [isEnglish ? "Result" : "识别结果", qrResult.payload ? (isEnglish ? "Decoded" : "已识别") : (isEnglish ? "No QR code found" : "未发现二维码")],
-              [isEnglish ? "Payload type" : "内容类型", qrResult.payloadType || "--"],
-              [isEnglish ? "Decoded bytes" : "解码字节", String(qrResult.decodedBytes)],
-              [isEnglish ? "Scan resolution" : "扫描分辨率", `${qrResult.scanWidth} × ${qrResult.scanHeight}`],
-              [isEnglish ? "Scan strategy" : "识别策略", isEnglish ? qrResult.scanStrategy : ({ original: "原图", mirror: "镜像", binary: "二值化", "binary-invert": "反相二值化" } as Record<string, string>)[qrResult.scanStrategy] ?? qrResult.scanStrategy]
+              [t.qrScanResult, t.qrScanDecoded],
+              [t.qrPayloadType, qrResult.payloadType],
+              [t.qrDecodedBytes, String(qrResult.decodedBytes)],
             ]} />
-            {!qrResult.payload && <div className="tool-storage-note" role="status">{isEnglish ? "No QR code detected. Multiple resolutions and binarization strategies were tried. Common causes: low resolution, QR too small in the frame, oversized center logo, or a non-standard code (e.g. a WeChat mini-program circular code)." : "未识别到二维码。已按多分辨率与二值化策略重试。常见原因：图片分辨率过低、二维码占比过小、中央 logo 过大，或为非标准码（如微信小程序圆形码）。"}</div>}
-            {qrResult.payload && <><PanelTitle title={isEnglish ? "Payload" : "二维码内容"} /><AutoTextarea className="single-textarea compact-textarea" value={qrResult.payload} readOnly /><div className="action-row"><AButton variant="outlined" onClick={() => void copyText(qrResult.payload)}>{t.copy}</AButton></div></>}
-            {qrResult.payload && <AButton variant="outlined" onClick={() => downloadJsonFile("image-qr.json", qrResult)}>{t.exportJson}</AButton>}
-            {qrResult.payloadRows.length > 0 && <><PanelTitle title={isEnglish ? "Parsed payload" : "内容解析"} /><InfoTable rows={qrResult.payloadRows} /></>}
-            {qrResult.cornerRows.length > 0 && <><PanelTitle title={isEnglish ? "Corners" : "定位点"} /><InfoTable rows={qrResult.cornerRows} /></>}
-            {qrResult.geometryRows.length > 0 && <><PanelTitle title={isEnglish ? "Geometry" : "几何信息"} /><InfoTable rows={qrResult.geometryRows} /></>}
+            {qrResult.payloadRows.length > 0 && <><PanelTitle title={t.qrPayloadDetails} /><InfoTable rows={qrResult.payloadRows} /></>}
+            <details className="image-advanced-shell">
+              <summary>{t.image_and_geometry}</summary>
+              <InfoTable rows={[
+                [t.scan_size, `${qrResult.scanWidth} × ${qrResult.scanHeight}`],
+                [t.qrScanStrategy, qrResult.scanStrategy ? {
+                  original: t.qrOriginal, mirror: t.qrMirror, binary: t.qrBinary, "binary-invert": t.qrBinaryInvert,
+                }[qrResult.scanStrategy] : "--"],
+                ...qrResult.cornerRows,
+                ...qrResult.geometryRows,
+              ]} />
+            </details>
           </>}
         </div>}
 
         {imagePage === "repair" && <div className="tool-panel wide-panel image-simple-repair-panel">
-          <div className="panel-heading-row"><PanelTitle title={t.recoveryPlan} /><div className="button-row compact-buttons"><AButton variant="filled" disabled={Boolean(advancedTask)} onClick={() => void runRepairAnalysis()}>{advancedTask === "repair" ? (isEnglish ? "Checking..." : "正在检查...") : (isEnglish ? "Recover dimensions / check repair" : "恢复宽高 / 检查修复")}</AButton><AButton variant="outlined" disabled={!imageInfo.repairedContainerBytes} onClick={downloadContainerRepair}>{t.downloadContainerRepair}</AButton>{imageInfo.repairedDataUrl && <AButton variant="outlined" href={imageInfo.repairedDataUrl} download={`${imageInfo.name.replace(/\.[^.]+$/, "") || "image"}-recovered.png`}>{t.downloadRepaired}</AButton>}</div></div>
+          <div className="panel-heading-row">
+            <PanelTitle title={t.recoveryPlan} />
+            <div className="button-row compact-buttons">
+              <AButton variant="filled" disabled={loading || Boolean(advancedTask)} onClick={() => void runRepairAnalysis()}>{advancedTask === "repair" ? (isEnglish ? "Checking..." : "正在检查...") : (isEnglish ? "Recover dimensions / check repair" : "恢复宽高 / 检查修复")}</AButton>
+              {rebuiltCopy && rebuiltCopy !== previewCopy && <AButton variant="outlined" onClick={() => downloadRepairCopy(rebuiltCopy)}>{t.downloadContainerRepair}</AButton>}
+              {previewCopy && <AButton variant="outlined" onClick={() => downloadRepairCopy(previewCopy)}>{t.downloadRepaired}</AButton>}
+            </div>
+          </div>
           <AnalysisNotice level={imageInfo.dimensionRecovery?.status === "recovered" ? "success" : imageInfo.dimensionRecovery?.status === "ambiguous" ? "warn" : "info"} title={isEnglish ? "Recovery conclusion" : "恢复结论"} english={isEnglish}>
-            {imageInfo.dimensionRecovery ? dimensionRecoveryMessage(imageInfo.dimensionRecovery, isEnglish) : (isEnglish ? "Run recovery to search dimensions using IHDR CRC and IDAT scanlines. Container normalization alone does not restore dimensions." : "点击上方按钮，联合 IHDR CRC 与 IDAT 扫描行恢复宽高。仅重算 CRC 不代表恢复真实尺寸。")}
+            {imageInfo.dimensionRecovery
+              ? dimensionRecoveryMessage(imageInfo.dimensionRecovery, isEnglish)
+              : imageInfo.repairCopies
+                ? imageInfo.repairStatus
+                : (isEnglish ? "Run recovery to check the container and use IHDR CRC and IDAT scanlines to recover PNG dimensions." : "运行修复检查可检查图片容器，并用 IHDR CRC 和 IDAT 扫描行核对 PNG 宽高。")}
             <p>{isEnglish ? "Recovery creates copies. The original bytes, metadata and appended evidence remain available." : "修复结果均为副本；原文件、元数据和尾部证据不会被覆盖。"}</p>
           </AnalysisNotice>
           <InfoTable rows={imageInfo.recoveryRows.map(([key,value]) => [key, localizeAnalysisText(value, isEnglish)] as [string,string])} />
-          <div className="image-repair-preview-grid">{imageInfo.repairPreviewItems.map((item) => <figure key={`${item.label}-${item.detail}`} role="button" tabIndex={0} onClick={() => setLightbox({ src: item.src, label: item.label })} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setLightbox({ src: item.src, label: item.label }); } }}><img src={item.src} alt={item.label} /><figcaption><strong>{item.label}</strong><span>{item.detail}</span></figcaption></figure>)}</div>
-          {imageInfo.repairDownloads.length > 0 && <div className="table-scroll compact-scroll"><table className="data-table"><thead><tr><th>{isEnglish ? "Result" : "结果"}</th><th>{t.fileSize}</th><th>{isEnglish ? "Notes" : "说明"}</th><th></th></tr></thead><tbody>{imageInfo.repairDownloads.map((candidate, index) => <tr key={`${candidate.label}-${index}`}><td>{localizeAnalysisText(candidate.label, isEnglish)}</td><td>{formatBytes(candidate.size)}</td><td>{localizeAnalysisText(candidate.note, isEnglish)}</td><td><div className="button-row"><AButton variant="outlined" onClick={() => downloadRepairCandidate(candidate, index)}>{t.download}</AButton><AButton variant="text" onClick={() => void handleImage(new File([candidate.bytes.slice().buffer as ArrayBuffer], `${imageInfo.name.replace(/\.[^.]+$/, "")}-recovered-${index + 1}.${candidate.extension}`, { type: candidate.mime }))}>{isEnglish ? "Analyze this copy" : "分析此副本"}</AButton></div></td></tr>)}</tbody></table></div>}
+          {previewCopy && <div className="image-repair-preview-grid">{repairCopies.map(({ filename, label, preview }) => {
+            if (!preview) return null;
+            const title = localizeAnalysisText(label, isEnglish);
+            const open = () => setLightbox({ src: preview.src, label: title, filename });
+            return <figure key={filename} role="button" tabIndex={0} onClick={open} onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") { event.preventDefault(); open(); }
+            }}>
+              <img src={preview.src} alt={title} />
+              <figcaption><strong>{filename}</strong><span>{preview.width} × {preview.height} · {title}</span></figcaption>
+            </figure>;
+          })}</div>}
+          {repairCopies.length > 0 && <ResponsiveDataTable
+            label={isEnglish ? "Repair copies" : "修复副本"}
+            headings={[isEnglish ? "Copy" : "副本", t.fileSize, isEnglish ? "Changes" : "改动", t.action]}
+            rows={repairCopies.map((candidate) => ({
+              key: candidate.filename,
+              cells: [
+                <code>{candidate.filename}</code>,
+                formatBytes(candidate.bytes.byteLength),
+                candidate.notes.map((note) => localizeAnalysisText(note, isEnglish)).join(" "),
+                <div className="button-row compact-buttons">
+                  <AButton variant="outlined" onClick={() => downloadRepairCopy(candidate)}>{t.download}</AButton>
+                  <AButton variant="text" onClick={() => void handleImage(new File([candidate.bytes.slice().buffer as ArrayBuffer], candidate.filename, { type: candidate.mime }))}>{isEnglish ? "Analyze this copy" : "分析此副本"}</AButton>
+                </div>
+              ]
+            }))}
+          />}
         </div>}
       </>}
-      {lightbox && <ImageLightbox open={lightbox.open !== false} src={lightbox.src} label={lightbox.label} name={imageInfo?.name ?? ""} english={isEnglish} t={t} onClose={() => setLightbox((current) => current ? { ...current, open: false } : null)} />}
+      {tiffTail && sourceRef.current && <TiffTailDialog key={imageInfo?.name} extent={tiffTail} english={isEnglish} t={t}
+        source={sourceRef.current} filename={`${imageStem(sourceRef.current.file.name)}-tail-${tiffTail.end.toString(16)}.bin`}
+        open={showTiffTail} onClose={() => setShowTiffTail(false)} />}
+      {lightbox && <ImageLightbox {...lightbox} name={imageInfo?.name ?? ""} english={isEnglish} t={t} onClose={() => setLightbox((current) => current ? { ...current, open: false } : null)} />}
     </div>
   );
 }
 
-function ImageLightbox({ open, src, label, name, english, t, onClose }: { open: boolean; src: string; label: string; name: string; english: boolean; t: (typeof copy)["zh"]; onClose: () => void }) {
-  return <Modal open={open} title={label} onCancel={onClose} footer={null} width="min(1200px, calc(100vw - 32px))" centered className="image-lightbox-modal" destroyOnHidden>
-    <div className="image-lightbox-download"><AButton onClick={() => downloadChannelImage(name, label, src)}>{t.download}</AButton></div>
-    <ImageViewer src={src} label={label} english={english} large />
+function ImageLightbox({ open = true, src, label, filename, name, english, t, onClose, view }: ImageLightboxState & { name: string; english: boolean; t: (typeof copy)["zh"]; onClose: () => void }) {
+  const content = React.useRef<HTMLDivElement>(null);
+  return <Modal open={open} title={<span className="image-lightbox-title" title={label}>{label}</span>}
+    onCancel={onClose} afterOpenChange={visible => {
+      if (visible) content.current?.querySelector<HTMLElement>(".image-viewer-viewport")?.focus({ preventScroll: true });
+    }} footer={null} width="min(1200px, calc(100vw - 24px))" centered className="image-lightbox-modal" destroyOnHidden>
+    <div ref={content}>
+      <ImageViewer key={src} src={src} label={label} english={english} initialView={view} large
+        action={filename !== null && <div className="image-lightbox-download"><AButton size="small" href={src}
+          download={filename ?? `${imageStem(name)}-${sanitizeChannelLabel(label)}.png`}>{t.download}</AButton></div>} />
+    </div>
   </Modal>;
 }

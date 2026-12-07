@@ -25,6 +25,7 @@ import { filesForSqliteGroup, groupSqliteInputFiles, type SqliteInputGroup } fro
 import { dispatchToolHandoff, type ToolHandoff } from "../toolHandoff";
 import { analyzerForFile } from "../analyzerRouting";
 import { evidenceIdForFile } from "./identity";
+import { fileDisplayPath } from "../../utils/filePaths";
 
 /**
  * A single piece of evidence acquired this session, tracked centrally so the
@@ -38,6 +39,9 @@ import { evidenceIdForFile } from "./identity";
 export type EvidenceInboxItem = {
   key: string;
   id: string;
+  number: number;
+  batch: number;
+  batchSize: number;
   name: string;
   size: number;
   type: string;
@@ -49,13 +53,25 @@ export type EvidenceInboxItem = {
   file: File;
 };
 
+export type EvidenceInput = { file: File; companionFiles?: File[] };
+
 const items = new Map<string, EvidenceInboxItem>();
 const listeners = new Set<() => void>();
+const pendingFingerprints = new Map<string, File>();
+const maxActiveFingerprints = 2;
+let activeFingerprints = 0;
+let acquisitionNumber = 0;
+let batchNumber = 0;
+let publishTimer: ReturnType<typeof setTimeout> | undefined;
 let cachedSnapshot: EvidenceInboxItem[] = [];
 let fingerprintController = new AbortController();
 let sqliteGroups = new WeakMap<File, SqliteInputGroup>();
 
 function notify() {
+  if (publishTimer !== undefined) {
+    clearTimeout(publishTimer);
+    publishTimer = undefined;
+  }
   cachedSnapshot = Array.from(items.values()).reverse();
   listeners.forEach((listener) => listener());
 }
@@ -64,56 +80,69 @@ function notify() {
  * Record each acquisition immediately and fingerprint its own File in the
  * background. A handoff of the same object extends the existing tool trail.
  */
-export function captureEvidence(files: FileList | File[], source: "upload" | "drop" | "paste", toolId: ToolId) {
-  const acquired: EvidenceInboxItem[] = [];
+export function captureEvidence(files: FileList | File[], source: "upload" | "drop" | "paste", toolId?: ToolId) {
   let changed = false;
-  const batch = Array.from(files);
-  if (batch.length > 1) {
-    for (const file of batch) sqliteGroups.delete(file);
-    for (const [file, group] of groupSqliteInputFiles(batch)) sqliteGroups.set(file, group);
-  }
-  for (const file of batch) {
+  const arrivals: Array<{ key: string; file: File }> = [];
+  for (const file of new Set(Array.from(files))) {
     const key = evidenceIdForFile(file);
     const existing = items.get(key);
     if (existing) {
-      if (addUsedTool(existing, toolId)) changed = true;
+      if (toolId && addUsedTool(existing, toolId)) changed = true;
       continue;
     }
-    const item: EvidenceInboxItem = {
-      key,
-      id: key,
-      name: file.webkitRelativePath || file.name,
-      size: file.size,
-      type: file.type || "application/octet-stream",
-      hashing: true,
-      acquiredAt: Date.now(),
-      usedByTools: [toolId],
-      source,
-      file
-    };
-    items.set(key, item);
-    acquired.push(item);
+    arrivals.push({ key, file });
+  }
+  if (arrivals.length) {
+    const acquiredAt = Date.now();
+    const batch = ++batchNumber;
+    if (arrivals.length > 1) {
+      for (const [file, group] of groupSqliteInputFiles(arrivals.map(({ file }) => file))) sqliteGroups.set(file, group);
+    }
+    for (const { key, file } of arrivals) {
+      items.set(key, {
+        key,
+        id: key,
+        number: ++acquisitionNumber,
+        batch,
+        batchSize: arrivals.length,
+        name: fileDisplayPath(file),
+        size: file.size,
+        type: file.type || "application/octet-stream",
+        hashing: true,
+        acquiredAt,
+        usedByTools: toolId ? [toolId] : [],
+        source,
+        file
+      });
+      pendingFingerprints.set(key, file);
+    }
     changed = true;
   }
-  const { signal } = fingerprintController;
   if (changed) notify();
-  if (acquired.length) void fingerprintAndUpdate(acquired, signal);
+  startQueuedFingerprints();
 }
 
-async function fingerprintAndUpdate(acquired: EvidenceInboxItem[], signal: AbortSignal) {
-  for (const { key, file } of acquired) {
-    let sha256: string | undefined;
-    try {
-      ({ sha256 } = await fingerprintEvidenceFile(file, { signal }));
-    } catch {
-      if (signal.aborted) return;
-    }
-    if (signal.aborted) return;
-    const item = items.get(key);
-    if (item) {
-      items.set(key, { ...item, hashing: false, ...(sha256 ? { sha256 } : {}) });
-      notify();
-    }
+function startQueuedFingerprints() {
+  for (const [key, file] of pendingFingerprints) {
+    if (activeFingerprints >= maxActiveFingerprints) return;
+    pendingFingerprints.delete(key);
+    activeFingerprints += 1;
+    void fingerprintAndUpdate(key, file, fingerprintController.signal).finally(() => {
+      activeFingerprints -= 1;
+      startQueuedFingerprints();
+    });
+  }
+}
+
+async function fingerprintAndUpdate(key: string, file: File, signal: AbortSignal) {
+  const evidence = await fingerprintEvidenceFile(file, { signal }).catch(() => undefined);
+  if (signal.aborted) return;
+  const item = items.get(key);
+  if (item) {
+    const sha256 = evidence?.sha256;
+    items.set(key, { ...item, hashing: false, ...(sha256 ? { sha256 } : {}) });
+    // A burst of small digests should publish one snapshot, not copy the inbox per file.
+    publishTimer ??= setTimeout(notify, 32);
   }
 }
 
@@ -127,6 +156,10 @@ export function getEvidenceInboxSnapshot(): EvidenceInboxItem[] {
   return cachedSnapshot;
 }
 
+export function getEvidenceInboxCount() {
+  return items.size;
+}
+
 export function subscribeEvidenceInbox(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
@@ -138,6 +171,7 @@ export function clearEvidenceInbox() {
   if (!items.size) return;
   fingerprintController.abort();
   fingerprintController = new AbortController();
+  pendingFingerprints.clear();
   sqliteGroups = new WeakMap();
   items.clear();
   notify();
@@ -154,20 +188,51 @@ export function noteEvidenceUsed(key: string, toolId: ToolId) {
   if (item && addUsedTool(item, toolId)) notify();
 }
 
-export function handoffCapturedEvidence(file: File, sourceTool: ToolHandoff["sourceTool"], targetTool: ToolId) {
-  const group = targetTool === "sqlite" ? sqliteGroups.get(file) : undefined;
-  const [primary, ...companionFiles] = group ? filesForSqliteGroup(group) : [file];
-  for (const input of [primary, ...companionFiles]) noteEvidenceUsed(evidenceIdForFile(input), targetTool);
+function inputForSqliteGroup(group: SqliteInputGroup): EvidenceInput {
+  const [file, ...companionFiles] = filesForSqliteGroup(group);
+  return { file, companionFiles };
+}
+
+/** A general import can open one file or one complete SQLite group immediately. */
+export function evidenceInputForSelection(files: readonly File[]): EvidenceInput | null {
+  const distinct = [...new Set(files)];
+  if (distinct.length === 1) return { file: distinct[0] };
+  const group = groupSqliteInputFiles(distinct).get(distinct[0]);
+  if (!group) return null;
+  const input = inputForSqliteGroup(group);
+  return input.companionFiles?.length === distinct.length - 1 ? input : null;
+}
+
+export function evidenceInputFromAcquisition(file: File): EvidenceInput {
+  const group = sqliteGroups.get(file);
+  return group ? inputForSqliteGroup(group) : { file };
+}
+
+export function handoffEvidenceInput({ file, companionFiles }: EvidenceInput, sourceTool: ToolHandoff["sourceTool"], targetTool: ToolId) {
+  let changed = false;
+  for (const input of [file, ...(companionFiles ?? [])]) {
+    const item = items.get(evidenceIdForFile(input));
+    if (item && addUsedTool(item, targetTool)) changed = true;
+  }
+  if (changed) notify();
   dispatchToolHandoff({
-    sourceTool, targetTool, file: primary, label: primary.webkitRelativePath || primary.name,
-    ...(companionFiles.length ? { companionFiles } : {})
+    sourceTool, targetTool, file, label: fileDisplayPath(file),
+    ...(companionFiles?.length ? { companionFiles } : {})
   });
 }
 
-export async function analyzerForCapturedFile(file: File) {
+export async function analyzerForEvidenceInput({ file, companionFiles }: EvidenceInput) {
   const result = await analyzerForFile(file);
-  if (result.target === "browserartifacts" && result.fromContent && sqliteGroups.get(file)?.wal) {
+  if (result.target === "browserartifacts" && result.fromContent && companionFiles?.length) {
     return { ...result, target: "sqlite" as const };
   }
   return result;
+}
+
+export async function resolveEvidenceAcquisition(file: File) {
+  const input = evidenceInputFromAcquisition(file);
+  const route = await analyzerForEvidenceInput(input);
+  if (route.target === "sqlite") return { ...route, input };
+  const original: EvidenceInput = { file };
+  return { ...(input.file === file ? route : await analyzerForEvidenceInput(original)), input: original };
 }

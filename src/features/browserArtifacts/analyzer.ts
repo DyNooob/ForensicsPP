@@ -19,14 +19,16 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
+import { spreadsheetCsvCell } from "../../utils/csv";
+import { utcDateRange } from "../../utils/utcDateRange";
 import type { Database, SqlJsStatic, SqlValue } from "sql.js";
 
-export type BrowserArtifactInput = {
+type BrowserArtifactSource = {
   name: string;
   path: string;
   size: number;
-  bytes: Uint8Array;
 };
+export type BrowserArtifactInput = BrowserArtifactSource & { bytes: Uint8Array };
 
 export type BrowserArtifactRecord = {
   id: string;
@@ -34,6 +36,7 @@ export type BrowserArtifactRecord = {
   browser: string;
   profile: string;
   source: string;
+  sourceId?: string;
   time: string;
   primary: string;
   secondary: string;
@@ -44,6 +47,7 @@ export type BrowserArtifactRecord = {
 };
 
 export type BrowserArtifactFileResult = {
+  sourceId?: string;
   path: string;
   size: number;
   browser: string;
@@ -68,6 +72,8 @@ export type BrowserArtifactAnalysis = {
 
 type Row = Record<string, SqlValue>;
 type RowBudget = { remaining: number; truncated: boolean };
+type UnnumberedRecord = Omit<BrowserArtifactRecord, "id" | "sourceId">;
+type ParsedBrowserArtifact = { file: BrowserArtifactFileResult; records: BrowserArtifactRecord[] };
 const MAX_RECORDS_PER_FILE = 50_000;
 const MAX_PERSISTED_BROWSER_RECORD_BYTES = 8 * 1024 * 1024;
 
@@ -95,6 +101,21 @@ export function persistableBrowserArtifactAnalysis(analysis: BrowserArtifactAnal
     lastTime: timed[timed.length - 1]?.time ?? "",
     snapshotLimited: true
   };
+}
+
+export function restoreBrowserArtifactAnalysis(analysis: BrowserArtifactAnalysis): BrowserArtifactAnalysis {
+  if (analysis.files.every(file => file.sourceId)) return analysis;
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const { id } of analysis.records) {
+    if (seen.has(id)) duplicates.add(id);
+    else seen.add(id);
+  }
+  if (!duplicates.size) return analysis;
+  // The original file cannot be inferred from a legacy duplicate path. Keep each
+  // record selectable without guessing its source or restoring a stale selection.
+  return { ...analysis, records: analysis.records.map((record, index) => duplicates.has(record.id)
+    ? { ...record, id: `legacy-record-${index}` } : record) };
 }
 
 const CHROME_EPOCH_OFFSET_MS = 11644473600000;
@@ -183,11 +204,9 @@ function makeRecord(
   category: BrowserArtifactRecord["category"],
   browser: string,
   profile: string,
-  rowIndex: number,
-  values: Omit<BrowserArtifactRecord, "id" | "category" | "browser" | "profile" | "source">
-): BrowserArtifactRecord {
+  values: Omit<UnnumberedRecord, "category" | "browser" | "profile" | "source">
+): UnnumberedRecord {
   return {
-    id: `${input.path}:${category}:${values.recordId || rowIndex}`,
     category,
     browser,
     profile,
@@ -197,13 +216,13 @@ function makeRecord(
 }
 
 function parseChromiumHistory(db: Database, input: BrowserArtifactInput, browser: string, profile: string, budget: RowBudget) {
-  const records: BrowserArtifactRecord[] = [];
+  const records: UnnumberedRecord[] = [];
   const visits = rows(db, `
     SELECT visits.id AS record_id, urls.url, urls.title, urls.visit_count, urls.typed_count,
            visits.visit_time, visits.transition, visits.visit_duration
     FROM visits JOIN urls ON urls.id = visits.url ORDER BY visits.visit_time
   `, budget);
-  visits.forEach((row, index) => records.push(makeRecord(input, "visits", browser, profile, index, {
+  visits.forEach(row => records.push(makeRecord(input, "visits", browser, profile, {
     time: chromiumTimeToIso(row.visit_time),
     primary: text(row.title) || text(row.url),
     secondary: text(row.url),
@@ -218,12 +237,12 @@ function parseChromiumHistory(db: Database, input: BrowserArtifactInput, browser
     const id = text(row.id);
     chains.set(id, [...(chains.get(id) ?? []), text(row.url)]);
   });
-  rows(db, "SELECT * FROM downloads ORDER BY start_time", budget).forEach((row, index) => {
+  rows(db, "SELECT * FROM downloads ORDER BY start_time", budget).forEach(row => {
     const id = text(row.id);
     const urls = chains.get(id) ?? [];
     const url = text(row.tab_url) || text(row.site_url) || text(row.referrer) || urls[urls.length - 1] || "";
     const target = text(row.target_path) || text(row.current_path);
-    records.push(makeRecord(input, "downloads", browser, profile, index, {
+    records.push(makeRecord(input, "downloads", browser, profile, {
       time: chromiumTimeToIso(row.start_time),
       primary: target.split(/[\\/]/).pop() || url || `Download ${id}`,
       secondary: url,
@@ -237,14 +256,14 @@ function parseChromiumHistory(db: Database, input: BrowserArtifactInput, browser
 }
 
 function parseFirefoxPlaces(db: Database, input: BrowserArtifactInput, browser: string, profile: string, budget: RowBudget) {
-  const records: BrowserArtifactRecord[] = [];
+  const records: UnnumberedRecord[] = [];
   rows(db, `
     SELECT moz_historyvisits.id AS record_id, moz_places.url, moz_places.title,
            moz_places.visit_count, moz_places.typed, moz_historyvisits.visit_date,
            moz_historyvisits.visit_type, moz_historyvisits.from_visit
     FROM moz_historyvisits JOIN moz_places ON moz_places.id = moz_historyvisits.place_id
     ORDER BY moz_historyvisits.visit_date
-  `, budget).forEach((row, index) => records.push(makeRecord(input, "visits", browser, profile, index, {
+  `, budget).forEach(row => records.push(makeRecord(input, "visits", browser, profile, {
     time: firefoxTimeToIso(row.visit_date),
     primary: text(row.title) || text(row.url),
     secondary: text(row.url),
@@ -266,7 +285,7 @@ function parseCookies(db: Database, input: BrowserArtifactInput, browser: string
     const time = firefox ? firefoxTimeToIso(row.creationTime) : chromiumTimeToIso(row.creation_utc);
     const expires = firefox ? unixTimeToIso(row.expiry) : chromiumTimeToIso(row.expires_utc);
     const accessed = firefox ? firefoxTimeToIso(row.lastAccessed) : chromiumTimeToIso(row.last_access_utc);
-    return makeRecord(input, "cookies", browser, profile, index, {
+    return makeRecord(input, "cookies", browser, profile, {
       time,
       primary: name || "(unnamed cookie)",
       secondary: host,
@@ -282,7 +301,7 @@ function parseChromiumLogins(db: Database, input: BrowserArtifactInput, browser:
   return rows(db, "SELECT * FROM logins ORDER BY date_created", budget).map((row, index) => {
     const origin = text(row.origin_url) || text(row.signon_realm) || text(row.action_url);
     const passwordState = row.password_value instanceof Uint8Array && row.password_value.byteLength ? "encrypted" : text(row.password_value) ? "stored" : "empty";
-    return makeRecord(input, "logins", browser, profile, index, {
+    return makeRecord(input, "logins", browser, profile, {
       time: chromiumTimeToIso(row.date_created),
       primary: text(row.username_value) || "(empty username)",
       secondary: origin,
@@ -295,7 +314,7 @@ function parseChromiumLogins(db: Database, input: BrowserArtifactInput, browser:
 }
 
 function parseChromiumAutofill(db: Database, input: BrowserArtifactInput, browser: string, profile: string, budget: RowBudget) {
-  return rows(db, "SELECT * FROM autofill ORDER BY date_created", budget).map((row, index) => makeRecord(input, "autofill", browser, profile, index, {
+  return rows(db, "SELECT * FROM autofill ORDER BY date_created", budget).map((row, index) => makeRecord(input, "autofill", browser, profile, {
     time: unixTimeToIso(row.date_created),
     primary: text(row.name),
     secondary: text(row.value),
@@ -307,8 +326,8 @@ function parseChromiumAutofill(db: Database, input: BrowserArtifactInput, browse
 }
 
 function parseJson(input: BrowserArtifactInput, browser: string, profile: string, budget: RowBudget) {
-  const records: BrowserArtifactRecord[] = [];
-  const addRecord = (record: BrowserArtifactRecord) => {
+  const records: UnnumberedRecord[] = [];
+  const addRecord = (record: UnnumberedRecord) => {
     if (budget.remaining <= 0) {
       budget.truncated = true;
       return;
@@ -324,7 +343,7 @@ function parseJson(input: BrowserArtifactInput, browser: string, profile: string
       if (!node || typeof node !== "object") return;
       const item = node as Record<string, unknown>;
       const nextFolder = item.type === "folder" ? [folder, String(item.name ?? "")].filter(Boolean).join("/") : folder;
-      if (item.type === "url") addRecord(makeRecord(input, "visits", browser, profile, records.length, {
+      if (item.type === "url") addRecord(makeRecord(input, "visits", browser, profile, {
         time: chromiumTimeToIso(String(item.date_added ?? "")),
         primary: String(item.name ?? item.url ?? "Bookmark"),
         secondary: String(item.url ?? ""),
@@ -338,10 +357,10 @@ function parseJson(input: BrowserArtifactInput, browser: string, profile: string
     Object.values((value.roots as Record<string, unknown> | undefined) ?? {}).forEach((root) => visit(root));
   } else if (name === "preferences") {
     const settings = ((value.extensions as Record<string, unknown> | undefined)?.settings as Record<string, unknown> | undefined) ?? {};
-    Object.entries(settings).forEach(([id, raw], index) => {
+    Object.entries(settings).forEach(([id, raw]) => {
       const extension = raw as Record<string, unknown>;
       const manifest = (extension.manifest as Record<string, unknown> | undefined) ?? {};
-      addRecord(makeRecord(input, "extensions", browser, profile, index, {
+      addRecord(makeRecord(input, "extensions", browser, profile, {
         time: chromiumTimeToIso(String(extension.first_install_time ?? extension.install_time ?? "")),
         primary: String(manifest.name ?? id),
         secondary: id,
@@ -355,7 +374,7 @@ function parseJson(input: BrowserArtifactInput, browser: string, profile: string
     const logins = Array.isArray(value.logins) ? value.logins : [];
     logins.forEach((raw, index) => {
       const login = raw as Record<string, unknown>;
-      addRecord(makeRecord(input, "logins", browser, profile, index, {
+      addRecord(makeRecord(input, "logins", browser, profile, {
         time: unixTimeToIso(login.timeCreated),
         primary: String(login.encryptedUsername ? "encrypted username" : "(empty username)"),
         secondary: String(login.hostname ?? ""),
@@ -379,42 +398,48 @@ function sqliteArtifactName(tables: Set<string>) {
   return "SQLite (unsupported browser schema)";
 }
 
-export function analyzeBrowserArtifacts(inputs: BrowserArtifactInput[], SQL: SqlJsStatic): BrowserArtifactAnalysis {
-  const allRecords: BrowserArtifactRecord[] = [];
-  const files: BrowserArtifactFileResult[] = [];
-
-  for (const input of inputs) {
-    const identity = browserAndProfile(input.path);
-    let artifact = "Unsupported file";
-    let records: BrowserArtifactRecord[] = [];
-    const budget: RowBudget = { remaining: MAX_RECORDS_PER_FILE, truncated: false };
-    try {
-      const sqlite = input.bytes.length >= 16 && new TextDecoder().decode(input.bytes.slice(0, 16)) === "SQLite format 3\u0000";
-      if (sqlite) {
-        const db = new SQL.Database(input.bytes);
-        try {
-          const tables = tableNames(db);
-          artifact = sqliteArtifactName(tables);
-          if (tables.has("visits") && tables.has("urls")) records.push(...parseChromiumHistory(db, input, identity.browser, identity.profile, budget));
-          if (tables.has("moz_historyvisits") && tables.has("moz_places")) records.push(...parseFirefoxPlaces(db, input, "Firefox", identity.profile, budget));
-          if (tables.has("cookies")) records.push(...parseCookies(db, input, identity.browser, identity.profile, false, budget));
-          if (tables.has("moz_cookies")) records.push(...parseCookies(db, input, "Firefox", identity.profile, true, budget));
-          if (tables.has("logins")) records.push(...parseChromiumLogins(db, input, identity.browser, identity.profile, budget));
-          if (tables.has("autofill")) records.push(...parseChromiumAutofill(db, input, identity.browser, identity.profile, budget));
-        } finally {
-          db.close();
-        }
-      } else if (["bookmarks", "preferences", "logins.json"].includes(input.name.toLowerCase())) {
-        artifact = input.name;
-        records = parseJson(input, input.name.toLowerCase() === "logins.json" ? "Firefox" : identity.browser, identity.profile, budget);
+export function analyzeBrowserArtifact(input: BrowserArtifactInput | (BrowserArtifactSource & { readError: string }), SQL: SqlJsStatic, index: number): ParsedBrowserArtifact {
+  const sourceId = `source-${index + 1}`;
+  const identity = browserAndProfile(input.path);
+  const source = { sourceId, path: input.path, size: input.size, ...identity };
+  let artifact = "Unsupported file";
+  let records: UnnumberedRecord[] = [];
+  const budget: RowBudget = { remaining: MAX_RECORDS_PER_FILE, truncated: false };
+  try {
+    if ("readError" in input) throw new Error(input.readError);
+    const sqlite = input.bytes.length >= 16 && new TextDecoder().decode(input.bytes.subarray(0, 16)) === "SQLite format 3\u0000";
+    if (sqlite) {
+      const db = new SQL.Database(input.bytes);
+      try {
+        const tables = tableNames(db);
+        artifact = sqliteArtifactName(tables);
+        if (tables.has("visits") && tables.has("urls")) records.push(...parseChromiumHistory(db, input, identity.browser, identity.profile, budget));
+        if (tables.has("moz_historyvisits") && tables.has("moz_places")) records.push(...parseFirefoxPlaces(db, input, "Firefox", identity.profile, budget));
+        if (tables.has("cookies")) records.push(...parseCookies(db, input, identity.browser, identity.profile, false, budget));
+        if (tables.has("moz_cookies")) records.push(...parseCookies(db, input, "Firefox", identity.profile, true, budget));
+        if (tables.has("logins")) records.push(...parseChromiumLogins(db, input, identity.browser, identity.profile, budget));
+        if (tables.has("autofill")) records.push(...parseChromiumAutofill(db, input, identity.browser, identity.profile, budget));
+      } finally {
+        db.close();
       }
-      allRecords.push(...records);
-      files.push({ path: input.path, size: input.size, browser: identity.browser, profile: identity.profile, artifact, records: records.length, truncated: budget.truncated, status: records.length ? "parsed" : "ignored", detail: records.length ? `${records.length}${budget.truncated ? "+" : ""} record(s)${budget.truncated ? "; record limit reached" : ""}` : "No supported records found" });
-    } catch (caught) {
-      files.push({ path: input.path, size: input.size, browser: identity.browser, profile: identity.profile, artifact, records: 0, truncated: false, status: "error", detail: caught instanceof Error ? caught.message : String(caught) });
+    } else if (["bookmarks", "preferences", "logins.json"].includes(input.name.toLowerCase())) {
+      artifact = input.name;
+      records = parseJson(input, input.name.toLowerCase() === "logins.json" ? "Firefox" : identity.browser, identity.profile, budget);
     }
+  } catch (caught) {
+    return { records: [], file: { ...source, artifact, records: 0, truncated: false, status: "error", detail: caught instanceof Error ? caught.message : String(caught) } };
   }
+  const count = records.length;
+  const detail = count ? `${count}${budget.truncated ? "+" : ""} record(s)${budget.truncated ? "; record limit reached" : ""}` : "No supported records found";
+  return {
+    file: { ...source, artifact, records: count, truncated: budget.truncated, status: count ? "parsed" : "ignored", detail },
+    records: records.map((record, row) => ({ ...record, id: `${sourceId}:${row + 1}`, sourceId })),
+  };
+}
 
+export function summarizeBrowserArtifacts(results: ParsedBrowserArtifact[]): BrowserArtifactAnalysis {
+  const files = results.map(result => result.file);
+  const allRecords = results.flatMap(result => result.records);
   allRecords.sort((left, right) => left.time.localeCompare(right.time));
   const categories: BrowserArtifactRecord["category"][] = ["visits", "downloads", "cookies", "logins", "autofill", "extensions"];
   const counts = Object.fromEntries(categories.map((category) => [category, allRecords.filter((record) => record.category === category).length])) as BrowserArtifactAnalysis["counts"];
@@ -430,10 +455,34 @@ export function analyzeBrowserArtifacts(inputs: BrowserArtifactInput[], SQL: Sql
   };
 }
 
+export function analyzeBrowserArtifacts(inputs: BrowserArtifactInput[], SQL: SqlJsStatic): BrowserArtifactAnalysis {
+  return summarizeBrowserArtifacts(inputs.map((input, index) => analyzeBrowserArtifact(input, SQL, index)));
+}
+
 export function browserArtifactRecordsToCsv(records: BrowserArtifactRecord[]) {
-  const escape = (value: string) => /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
   return [
-    ["category", "time", "browser", "profile", "primary", "secondary", "url", "path", "source", "record_id", "detail"],
-    ...records.map((record) => [record.category, record.time, record.browser, record.profile, record.primary, record.secondary, record.url, record.path, record.source, record.recordId, record.detail])
-  ].map((row) => row.map((value) => escape(String(value))).join(",")).join("\n");
+    ["category", "time", "browser", "profile", "primary", "secondary", "url", "path", "source", "record_id", "detail", "source_id"],
+    ...records.map((record) => [record.category, record.time, record.browser, record.profile, record.primary, record.secondary, record.url, record.path, record.source, record.recordId, record.detail, record.sourceId ?? ""])
+  ].map((row) => row.map(spreadsheetCsvCell).join(",")).join("\n");
+}
+
+export type BrowserArtifactScope = { source: string; sourceId?: string; from: string; through: string };
+export type BrowserArtifactQueryMode = "text" | "url" | "path" | "recordId";
+
+export function filterBrowserArtifactRecords(records: BrowserArtifactRecord[], query: string, scope: BrowserArtifactScope, mode: BrowserArtifactQueryMode = "text") {
+  const text = mode === "text" ? query.trim().toLowerCase() : query;
+  const range = scope.from || scope.through ? utcDateRange(scope.from, scope.through) : undefined;
+  if (range === null) return [];
+  if (!text && !range && !scope.source && !scope.sourceId) return records;
+  return records.filter(record => {
+    if (scope.sourceId ? record.sourceId !== scope.sourceId : scope.source && record.source !== scope.source) return false;
+    if (range) {
+      const time = Date.parse(record.time);
+      if (!Number.isFinite(time) || time < range.start || time >= range.end) return false;
+    }
+    if (!text) return true;
+    if (mode !== "text") return record[mode] === text;
+    return [record.time, record.browser, record.profile, record.primary, record.secondary, record.detail,
+      record.source, record.url, record.path, record.recordId].join(" ").toLowerCase().includes(text);
+  });
 }

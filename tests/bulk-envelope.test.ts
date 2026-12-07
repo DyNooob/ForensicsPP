@@ -21,7 +21,7 @@
 
 import { describe, expect, it } from "vitest";
 import { scanBulkArtifacts } from "../src/features/bulk/analyzer";
-import { buildBulkEnvelope } from "../src/features/bulk/envelope";
+import { buildBulkBatchEnvelope, buildBulkEnvelope } from "../src/features/bulk/envelope";
 import { clearAnalysisResults, currentAnalysisResult, publishAnalysisResult } from "../src/features/analysis/resultStore";
 
 describe("buildBulkEnvelope", () => {
@@ -67,7 +67,10 @@ describe("buildBulkEnvelope", () => {
     expect(envelope.data.itemLimit).toBe(501);
     expect(envelope.artifacts).toHaveLength(500);
     expect(envelope.indicators).toHaveLength(200);
-    expect(envelope.limitations).toContainEqual(expect.objectContaining({ code: "BULK_REPORT_LIMIT" }));
+    expect(envelope.limitations).toContainEqual({
+      code: "BULK_REPORT_LIMIT",
+      detail: "The structured result retains 500 of 501 matches and 200 of 501 network matches."
+    });
   });
 
   it("does not fabricate indicators from benign text (negative)", async () => {
@@ -90,5 +93,22 @@ describe("buildBulkEnvelope", () => {
     expect(stored).not.toBeNull();
     expect(stored?.run.runId).toContain("/bulk#");
     clearAnalysisResults();
+  });
+
+  it("associates same-name batch hits with their source and reports read failures separately", async () => {
+    const original = await scanBulkArtifacts(new Blob(["203.0.113.1"]), "notes.log");
+    const second = await scanBulkArtifacts(new Blob(["prefix: 203.0.113.2"]), "notes.log");
+    const envelope = buildBulkBatchEnvelope([
+      { path: "notes.log", size: original.size, result: original },
+      { path: "notes.log", size: second.size, result: second },
+      { path: "unreadable.log", size: 30, error: "Read failed" },
+    ]);
+    expect(envelope.source.map(file => file.name)).toEqual(["notes.log", "notes.log", "unreadable.log"]);
+    expect(envelope.artifacts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "source-1-artifact-0", entryNumber: 1, path: "notes.log", offset: 0 }),
+      expect.objectContaining({ id: "source-2-artifact-0", entryNumber: 2, path: "notes.log", offset: 8 }),
+    ]));
+    expect(envelope.coverage).toEqual({ status: "partial", bytesProcessed: original.size + second.size, totalBytes: original.size + second.size + 30 });
+    expect(envelope.findings).toContainEqual(expect.objectContaining({ code: "bulk-source-failed", detail: "#3 · unreadable.log\nRead failed" }));
   });
 });

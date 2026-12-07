@@ -1,0 +1,9 @@
+{
+  "versions": {
+    "heic-to": "1.6.7",
+    "libheif": "1.23.7",
+    "libde265": "1.0.16"
+  },
+  "bytes": 2814738,
+  "sha256": "c2c9943b773f8be3881cbfb84aa6293032c19e2102db8ad3339c642ad9d8636c"
+}

@@ -19,6 +19,8 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
+import { droppedFileFolder, fileDisplayPath } from "../../utils/filePaths";
+
 type SidecarKind = "wal" | "shm";
 
 export type SqliteInputGroup = {
@@ -35,9 +37,13 @@ export function sqliteSidecarKind(name: string): SidecarKind | undefined {
 
 /** Link only unique filenames from the same explicit selection and relative directory. */
 export function groupSqliteInputFiles(files: Iterable<File>): Map<File, SqliteInputGroup> {
-  const byPath = new Map<string, Record<"database" | SidecarKind, File[]>>();
+  type FilesByRole = Record<"database" | SidecarKind, File[]>;
+  const byFolder = new Map<object | undefined, Map<string, FilesByRole>>();
   for (const file of new Set(files)) {
-    const path = file.webkitRelativePath || file.name;
+    const folder = droppedFileFolder(file);
+    let byPath = byFolder.get(folder);
+    if (!byPath) byFolder.set(folder, byPath = new Map());
+    const path = fileDisplayPath(file);
     const kind = sqliteSidecarKind(path) ?? "database";
     const databasePath = path.replace(sidecarSuffix, "");
     const group = byPath.get(databasePath) ?? { database: [], wal: [], shm: [] };
@@ -46,13 +52,15 @@ export function groupSqliteInputFiles(files: Iterable<File>): Map<File, SqliteIn
   }
 
   const groups = new Map<File, SqliteInputGroup>();
-  for (const { database, wal, shm } of byPath.values()) {
-    if (database.length !== 1) continue;
-    const group: SqliteInputGroup = { database: database[0] };
-    if (wal.length === 1) group.wal = wal[0];
-    if (shm.length === 1) group.shm = shm[0];
-    if (!group.wal && !group.shm) continue;
-    for (const file of filesForSqliteGroup(group)) groups.set(file, group);
+  for (const byPath of byFolder.values()) {
+    for (const { database, wal, shm } of byPath.values()) {
+      if (database.length !== 1) continue;
+      const group: SqliteInputGroup = { database: database[0] };
+      if (wal.length === 1) group.wal = wal[0];
+      if (shm.length === 1) group.shm = shm[0];
+      if (!group.wal && !group.shm) continue;
+      for (const file of filesForSqliteGroup(group)) groups.set(file, group);
+    }
   }
   return groups;
 }

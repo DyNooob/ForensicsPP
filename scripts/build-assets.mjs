@@ -29,9 +29,14 @@ export async function buildAssetIdentity(distRoot) {
   const rootNames = await readdir(distRoot);
   const assets = [...names.map((name) => `assets/${name}`), ...rootNames]
     .filter((name) => /\.(js|css|wasm)$/.test(name)).sort();
-  // Include the shell: standalone app JS is inlined, and metadata-only changes
-  // also need a fresh cache even when chunk filenames remain unchanged.
-  const fingerprint = createHash("sha1").update(html).update(assets.join("|")).digest("hex").slice(0, 10);
+  const serviceWorker = await readFile(join(distRoot, "sw.js"), "utf8").catch(error => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
+  // Include the cache policy as well as the shell, but omit the generated values.
+  const policy = serviceWorker.replace(/const CACHE_VERSION = "[^"]+";/, "")
+    .replace(/const BUILD_ASSETS = \[[^;]*\];/, "");
+  const fingerprint = createHash("sha1").update(html).update(assets.join("|")).update(policy).digest("hex").slice(0, 10);
   const markup = html.replace(/(<script\b[^>]*>)[\s\S]*?<\/script>/gi, "$1</script>");
   const bootstrap = [...new Set(Array.from(markup.matchAll(/(?:src|href)="([^"\s]*assets\/[^"\s]+\.(?:js|css))"/g), (match) => match[1]))];
   return { fingerprint, bootstrap };

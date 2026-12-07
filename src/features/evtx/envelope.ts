@@ -176,7 +176,8 @@ export function buildEvtxEnvelope(file: EvtxFileAnalysis, meta: EvtxEnvelopeMeta
     name: file.source,
     size: file.size,
     type: "application/octet-stream",
-    lastModified: ""
+    lastModified: "",
+    ...(file.sha256 && { sha256: file.sha256 })
   };
 
   return {

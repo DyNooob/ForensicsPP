@@ -45,6 +45,7 @@ const requiredFiles = [
   "sw.js",
   "clock-probe.json",
   cyberChef.entry,
+  cyberChef.frameBridge,
   "cyberchef/assets/main.js",
   "cyberchef/assets/main.css",
   "cyberchef/LICENSE.txt",

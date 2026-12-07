@@ -19,7 +19,15 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-export type RegistryValue = { name: string; type: string; value: string; size: number };
+export type RegistryDataRange = { offset: number; length: number };
+export type RegistryValue = {
+  name: string;
+  type: string;
+  value: string;
+  size: number;
+  rawData?: RegistryDataRange[];
+  incomplete?: true;
+};
 export type RegistryKey = { id: number; parentId: number | null; name: string; path: string; lastWrite: string; children: number[]; values: RegistryValue[] };
 export type RegistryHive = {
   rootId: number;
@@ -33,6 +41,8 @@ export type RegistryHive = {
 const HIVE_BASE = 0x1000;
 const MAX_KEYS = 250000;
 const MAX_VALUES = 750000;
+const DATA_SEGMENT_SIZE = 16344;
+const HEX_PREVIEW_SIZE = 256;
 
 function signature(bytes: Uint8Array, offset: number) {
   return String.fromCharCode(bytes[offset] ?? 0, bytes[offset + 1] ?? 0);
@@ -49,6 +59,20 @@ function filetimeToIso(view: DataView, offset: number) {
 const compressedNames = new TextDecoder("windows-1252");
 const registryUnicode = new TextDecoder("utf-16le");
 
+export function resolveRegistryKeyPath(hive: RegistryHive, input: string): { key: RegistryKey } | "missing" | "ambiguous" {
+  const root = hive.keys[hive.rootId];
+  if (!root) return "missing";
+  const parts = input.replace(/^\\+|\\+$/g, "").toLowerCase().split("\\");
+  if (parts[0] === root.name.toLowerCase()) parts.shift();
+  let key = root;
+  for (const part of parts) {
+    const matches = key.children.filter(id => hive.keys[id]?.name.toLowerCase() === part);
+    if (matches.length !== 1) return matches.length ? "ambiguous" : "missing";
+    key = hive.keys[matches[0]];
+  }
+  return { key };
+}
+
 function decodeName(bytes: Uint8Array, compressed: boolean) {
   return (compressed ? compressedNames : registryUnicode).decode(bytes).replace(/\0+$/g, "");
 }
@@ -60,11 +84,20 @@ function decodeRegistryData(type: number, bytes: Uint8Array) {
   if (type === 4 && bytes.byteLength >= 4) return String(view.getUint32(0, true));
   if (type === 5 && bytes.byteLength >= 4) return String(view.getUint32(0, false));
   if (type === 11 && bytes.byteLength >= 8) return view.getBigUint64(0, true).toString();
-  const shown = bytes.subarray(0, 256);
-  return `${Array.from(shown, (byte) => byte.toString(16).padStart(2, "0")).join(" ")}${bytes.byteLength > shown.byteLength ? " ..." : ""}`;
+  return formatRegistryHex(bytes);
+}
+
+export function formatRegistryHex(bytes: Uint8Array) {
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join(" ");
 }
 
 const registryTypes = ["REG_NONE", "REG_SZ", "REG_EXPAND_SZ", "REG_BINARY", "REG_DWORD", "REG_DWORD_BIG_ENDIAN", "REG_LINK", "REG_MULTI_SZ", "REG_RESOURCE_LIST", "REG_FULL_RESOURCE_DESCRIPTOR", "REG_RESOURCE_REQUIREMENTS_LIST", "REG_QWORD"];
+
+export function registryValueUsesHex(type: string, size: number) {
+  if (type === "REG_DWORD" || type === "REG_DWORD_BIG_ENDIAN") return size < 4;
+  if (type === "REG_QWORD") return size < 8;
+  return !["REG_SZ", "REG_EXPAND_SZ", "REG_LINK", "REG_MULTI_SZ"].includes(type);
+}
 
 export function parseRegistryHive(bytes: Uint8Array): RegistryHive {
   if (bytes.byteLength < HIVE_BASE + 32 || new TextDecoder("ascii").decode(bytes.subarray(0, 4)) !== "regf") throw new Error("不是有效的 Windows Registry Hive。");
@@ -111,29 +144,52 @@ export function parseRegistryHive(bytes: Uint8Array): RegistryHive {
     if (20 + nameLength > cell.size) throw new Error("Hive 值名称长度无效。");
     const name = nameLength ? decodeName(bytes.subarray(cell.offset + 20, cell.offset + 20 + nameLength), Boolean(flags & 1)) : "(Default)";
     const dataSize = rawDataSize & 0x7fffffff;
-    let data = new Uint8Array();
+    const ranges: RegistryDataRange[] = [];
+    let readable = 0;
+    const addRange = (offset: number, length: number) => {
+      if (!length) return;
+      ranges.push({ offset, length });
+      readable += length;
+    };
     if (dataSize && dataSize <= 0x10000000) {
-      if (rawDataSize & 0x80000000) data = bytes.subarray(cell.offset + 8, cell.offset + 8 + Math.min(dataSize, 4));
+      if (rawDataSize & 0x80000000) addRange(cell.offset + 8, Math.min(dataSize, 4));
       else {
         const dataCell = cellData(dataOffset);
-        if (signature(bytes, dataCell.offset) === "db" && dataCell.size >= 8) {
+        if (minorVersion >= 4 && dataSize > DATA_SEGMENT_SIZE && signature(bytes, dataCell.offset) === "db" && dataCell.size >= 8) {
           const segmentCount = view.getUint16(dataCell.offset + 2, true);
           const listCell = cellData(view.getUint32(dataCell.offset + 4, true));
-          const chunks: Uint8Array[] = [];
-          let collected = 0;
-          for (let index = 0; index < segmentCount && index * 4 + 4 <= listCell.size && collected < dataSize; index += 1) {
+          for (let index = 0; index < segmentCount && index * 4 + 4 <= listCell.size && readable < dataSize; index += 1) {
             const segment = cellData(view.getUint32(listCell.offset + index * 4, true));
-            const chunk = bytes.slice(segment.offset, segment.offset + Math.min(segment.size, dataSize - collected));
-            chunks.push(chunk);
-            collected += chunk.byteLength;
+            const expected = Math.min(DATA_SEGMENT_SIZE, dataSize - readable);
+            addRange(segment.offset, Math.min(segment.size, expected));
+            if (segment.size < expected) break;
           }
-          data = new Uint8Array(collected);
-          let cursor = 0;
-          for (const chunk of chunks) { data.set(chunk, cursor); cursor += chunk.byteLength; }
-        } else data = bytes.subarray(dataCell.offset, dataCell.offset + Math.min(dataSize, dataCell.size));
+        } else addRange(dataCell.offset, Math.min(dataSize, dataCell.size));
       }
     }
-    return { name, type: registryTypes[type] ?? `REG_${type}`, value: decodeRegistryData(type, data), size: dataSize };
+    const typeName = registryTypes[type] ?? `REG_${type}`;
+    const hex = registryValueUsesHex(typeName, readable);
+    const previewSize = hex ? Math.min(readable, HEX_PREVIEW_SIZE) : readable;
+    const first = ranges[0];
+    let data: Uint8Array;
+    if (first && first.length >= previewSize) {
+      data = bytes.subarray(first.offset, first.offset + previewSize);
+    } else {
+      data = new Uint8Array(previewSize);
+      let cursor = 0;
+      for (const { offset, length } of ranges) {
+        const size = Math.min(length, previewSize - cursor);
+        data.set(bytes.subarray(offset, offset + size), cursor);
+        cursor += size;
+        if (cursor >= previewSize) break;
+      }
+    }
+    const truncated = previewSize < readable;
+    return {
+      name, type: typeName, value: decodeRegistryData(type, data) + (truncated ? " ..." : ""), size: dataSize,
+      ...(truncated && { rawData: ranges }),
+      ...(readable < dataSize && { incomplete: true }),
+    };
   };
 
   const subkeyOffsets = (relativeOffset: number, visited = new Set<number>()): number[] => {

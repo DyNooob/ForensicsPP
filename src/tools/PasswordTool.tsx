@@ -255,7 +255,14 @@ export function PasswordTool({ t, services, active = true }: { t: (typeof copy)[
               <div className="password-simple-output">
                 <ToolPanelHeader title={t.generated_hash} actions={<><AButton variant="text" onClick={() => void copyText(visibleGeneratedHashes.map(([label, value]) => `${label}: ${value}`).join("\n"))}>{visibleGeneratedHashes.length > 1 ? (t.copy_all) : (t.copy)}</AButton>
                   <AButton variant="outlined" onClick={() => downloadTextFile("generated-hashes.txt", visibleGeneratedHashes.map(([label, value]) => `${label}: ${value}`).join("\n"), "text/plain;charset=utf-8")}>{t.download}</AButton></>} />
-                <div className="table-scroll"><table className="data-table password-simple-hash-table"><tbody>{visibleGeneratedHashes.map(([label, value]) => <tr key={label}><th>{label}</th><td><button type="button" className="password-simple-value" onClick={() => void copyText(value)}>{value}</button></td></tr>)}</tbody></table></div>
+                <div className="table-scroll">
+                  <table className="data-table password-simple-hash-table">
+                    <tbody>{visibleGeneratedHashes.map(([label, value]) => <tr key={label}>
+                      <th>{label}</th>
+                      <td><button type="button" className="password-simple-value" title={t.copy_digest} onClick={() => void copyText(value)}>{value}</button></td>
+                    </tr>)}</tbody>
+                  </table>
+                </div>
               </div>
             )}
           </div>
@@ -338,7 +345,7 @@ export function PasswordTool({ t, services, active = true }: { t: (typeof copy)[
         {mode === "verify" && (
           <div className="password-simple-section">
             <label className="stack-label">{t.hashTypeInput}<AutoTextarea className="compact-textarea password-simple-target" value={targetHash} onChange={(event) => { operationRef.current += 1; setLoading(""); setTargetHash(event.currentTarget.value); setVerifyRows([]); }} placeholder={t.paste_the_target_password_hash} /></label>
-            <label className="stack-label">{t.candidatePasswords}<AutoTextarea className="single-textarea password-simple-candidates" value={candidatePasswords} onChange={(event) => { operationRef.current += 1; setLoading(""); setCandidatePasswords(event.currentTarget.value); setVerifyRows([]); }} placeholder={t.one_candidate_password_per_line} /></label>
+            <label className="stack-label">{t.candidatePasswords}<AutoTextarea className="single-textarea password-simple-candidates" value={candidatePasswords} data-report-private onChange={(event) => { operationRef.current += 1; setLoading(""); setCandidatePasswords(event.currentTarget.value); setVerifyRows([]); }} placeholder={t.one_candidate_password_per_line} /></label>
             <div className="button-row"><AButton variant="filled" disabled={!targetHash.trim() || !candidates.length || Boolean(loading)} onClick={() => void verify()}>{loading === "verify" ? (t.verifying) : t.verifyCandidates}</AButton></div>
             {(!targetHash.trim() || !candidates.length) && <div className="empty-state">{t.passwordVerifyEmpty}</div>}
             {verifyRows.length > 0 && (

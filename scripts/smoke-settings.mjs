@@ -22,7 +22,7 @@
 import assert from "node:assert/strict";
 import { readFile, mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
-import { launchSmokeBrowser, prepareSmokePage, serveSmokeDist } from "./browser-smoke.mjs";
+import { finishSmokeCli, launchSmokeBrowser, prepareSmokePage, serveSmokeDist } from "./browser-smoke.mjs";
 import { readPinnedLookupData } from "./prepare-lookup-data.mjs";
 import sources from "../src/features/lookup/dataSources.json" with { type: "json" };
 
@@ -43,8 +43,13 @@ let checks = 0;
 const check = (value, message) => { assert.ok(value, message); checks++; console.log("✓ " + message); };
 let packRequests = 0;
 let failNextPack = true;
+let failCyberChefEngine = true;
 await page.setRequestInterception(true);
 page.on("request", (request) => {
+  if (failCyberChefEngine && request.url() === server.base + "/cyberchef/assets/main.js") {
+    failCyberChefEngine = false;
+    return void request.abort("failed");
+  }
   const name = urls.get(request.url());
   if (!name) return void request.continue();
   packRequests++;
@@ -80,13 +85,85 @@ const clickSettings = async (label = "Settings") => {
   const headerVisible = await page.$eval('.settings-toggle', (el) => getComputedStyle(el).display !== 'none');
   await page.locator(headerVisible ? '.settings-toggle' : `.tool-sidebar button[aria-label="${label}"]`).click();
 };
+async function verifySettingsChunkLoading(fail) {
+  const context = await browser.createBrowserContext();
+  try {
+    const tab = await prepareSmokePage(context);
+    const work = '.home-command-box textarea';
+    const trigger = '.settings-toggle';
+    const dialog = '.settings-modal';
+    const isSettingsChunk = (request) => /\/SettingsContent-[^/]+\.js$/.test(new URL(request.url()).pathname);
+    await tab.setViewport({ width: 320, height: 480 });
+    await tab.setBypassServiceWorker(true);
+    await tab.setRequestInterception(true);
+    tab.on("request", (request) => {
+      if (!isSettingsChunk(request)) void request.continue();
+    });
+    await tab.goto(server.base, { waitUntil: "domcontentloaded" });
+    await tab.locator(work).fill("Pending work");
+    const requestPromise = tab.waitForRequest(isSettingsChunk);
+    await tab.locator(trigger).click();
+    const request = await requestPromise;
+    await tab.waitForSelector(`${dialog} .workbench-dialog-state[role="status"]`, { visible: true });
+    await tab.waitForFunction(() => document.querySelector('.settings-modal .workbench-dialog-state').getBoundingClientRect().bottom <= innerHeight);
+    assert.equal(await tab.$eval('.tool-main', (node) => node.inert), true);
+
+    if (fail) {
+      await request.abort("failed");
+      await tab.waitForSelector(`${dialog} [role="alert"]`, { visible: true });
+      check(await tab.$('.workbench-shell'), "a failed Settings download keeps the workbench mounted");
+    } else {
+      await tab.keyboard.press("Escape");
+      await tab.waitForFunction((selector) => document.activeElement === document.querySelector(selector), {}, trigger);
+      await tab.locator(trigger).click();
+      const height = await tab.$eval(`${dialog} .ant-modal-content`, (node) => node.offsetHeight);
+      await request.continue();
+      await tab.waitForSelector(`${dialog} .settings-form`, { visible: true });
+      check(await tab.$eval(`${dialog} .ant-modal-content`, (node) => node.offsetHeight) === height,
+        "Settings opens a closable dialog during loading and keeps its height when preferences arrive");
+    }
+
+    await tab.locator(`${dialog} .ant-modal-close`).click();
+    await tab.waitForFunction((selector) => document.activeElement === document.querySelector(selector), {}, trigger);
+    assert.equal(await tab.$eval(work, (node) => node.value), "Pending work");
+    const command = '.command-toggle';
+    await tab.locator(command).click();
+    await tab.waitForSelector('.command-search', { visible: true });
+    check(true, "Settings returns focus to the launcher and preserves the current work");
+
+    if (!fail) {
+      await tab.locator('.command-search').fill('open settings');
+      await tab.waitForSelector('[id$="action:settings"]', { visible: true });
+      await tab.keyboard.press("Enter");
+      await tab.waitForSelector(`${dialog} .settings-form`, { visible: true });
+      await tab.waitForFunction(() => Boolean(document.activeElement.closest('.settings-modal')));
+      const shellClass = await tab.$eval('.workbench-shell', (node) => node.className);
+      await tab.keyboard.down("Control");
+      await tab.keyboard.press("b");
+      await tab.keyboard.up("Control");
+      assert.equal(await tab.$eval('.workbench-shell', (node) => node.className), shellClass);
+      await tab.keyboard.press("Escape");
+      await tab.waitForFunction((selector) => document.activeElement === document.querySelector(selector), {}, command);
+      check(true, "Opening Settings from Find Tools keeps keyboard focus within the dialog until it closes");
+    }
+  } finally {
+    await context.close();
+  }
+}
 try {
+  await verifySettingsChunkLoading(false);
+  await verifySettingsChunkLoading(true);
   await page.setViewport({ width: 1440, height: 1000 });
   await page.goto(server.base, { waitUntil: "networkidle0" });
   check(await page.$eval('.home-meta-bar strong', (el, version) => el.textContent.trim() === `v${version}`, packageVersion), "Home shows the current release version");
+  await page.setBypassServiceWorker(true);
   await page.goto(server.base + "/tools/cyberchef/", { waitUntil: "networkidle0" });
+  await page.waitForSelector('.cyberchef-stage[data-load-state="failed"]');
+  check(!(await page.$('.cyberchef-stage iframe.is-loaded')), "an engine request failure leaves the CyberChef frame unavailable");
+  await page.locator('.cyberchef-stage .chef-retry').click();
   await page.waitForSelector('.cyberchef-stage iframe.is-loaded', { timeout: 30000 });
   const frame = await (await page.$('.cyberchef-stage iframe')).contentFrame();
+  check(await frame.evaluate(() => document.body.classList.contains("loaded")), "retry waits for the actual engine to initialize");
   check(await frame.title() === "CyberChef", "deep link embeds CyberChef rather than the app shell");
   const chefUrl = frame.url();
   check(new URL(chefUrl).pathname === `/${cyberChef.entry}`, "embedded document resolves from the application root");
@@ -125,6 +202,7 @@ try {
   await standaloneChef.goto(chefUrl, { waitUntil: "networkidle0" });
   check(await standaloneChef.title() === "CyberChef", "CyberChef also opens independently");
   await standaloneChef.close();
+  await page.setBypassServiceWorker(false);
   await page.goto(server.base + "/tools/lookup/", { waitUntil: "networkidle0" });
   await page.evaluate(async () => { await navigator.serviceWorker.ready; });
   await page.evaluate(async ({ upstream, bytes }) => {
@@ -132,8 +210,7 @@ try {
     await cache.put(upstream, new Response(new Uint8Array(bytes)));
   }, sources.id);
   await clickSettings();
-  await page.waitForSelector('.settings-modal', { visible: true });
-  check(await page.$eval('.settings-modal', (el) => el.classList.contains('settings-page-appearance')), "settings opens on actual preferences");
+  check(await page.waitForSelector('.settings-modal .settings-page-appearance .settings-form', { visible: true }), "settings opens on actual preferences");
   const dialogHeight = () => page.$eval('.settings-modal .ant-modal-content', (el) => el.offsetHeight);
   const desktopHeight = await dialogHeight();
   await clickText('.settings-sidebar .ant-menu-item', 'Local Data');
@@ -244,9 +321,77 @@ try {
   await capture('storage-zh.png');
   await clickText('.settings-sidebar .ant-menu-item', '外观');
   await capture('appearance-zh.png');
+
+  const otherTab = await prepareSmokePage(browser);
+  try {
+    await otherTab.goto(server.base, { waitUntil: 'networkidle0' });
+    await otherTab.waitForFunction(() => document.documentElement.lang === 'en' && localStorage.getItem('forensicspp:app.lang') === '"en"');
+    const sessionId = 'settings-clear-fixture';
+    await otherTab.evaluate(id => new Promise((done, reject) => {
+      const open = indexedDB.open('forensicspp-workspaces', 1);
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const db = open.result;
+        const tx = db.transaction('tool-sessions', 'readwrite');
+        tx.objectStore('tool-sessions').put({ id, value: 'old workspace' });
+        tx.oncomplete = () => { db.close(); done(); };
+        tx.onabort = () => { db.close(); reject(tx.error); };
+      };
+    }), sessionId);
+
+    await page.bringToFront();
+    await clickText('.settings-sidebar .ant-menu-item', '本地数据');
+    await page.evaluate((url) => {
+      const fetch = window.fetch;
+      window.fetch = (input, options) => {
+        if (!(input instanceof Request) || input.url !== url) return fetch(input, options);
+        return new Promise((_, reject) => {
+          document.body.dataset.settingsDownloadPending = 'true';
+          options.signal.addEventListener('abort', () => {
+            document.body.dataset.settingsDownloadAborted = 'true';
+            reject(options.signal.reason);
+          }, { once: true });
+        });
+      };
+      const clear = IDBObjectStore.prototype.clear;
+      IDBObjectStore.prototype.clear = function () {
+        if (this.name === 'tool-sessions') throw new DOMException('Test interrupted workspace clear', 'AbortError');
+        return clear.call(this);
+      };
+    }, sources.id.upstream);
+    await page.locator('[data-pack="id"] button[aria-label]').click();
+    await page.waitForSelector('body[data-settings-download-pending="true"]');
+    const clearButton = page.locator('.settings-danger-line .ant-btn');
+    await clearButton.click();
+    await page.waitForSelector('.settings-clear-confirm');
+    await clearButton.click();
+    await page.waitForSelector('.settings-cache-error[role="alert"]');
+    check(Boolean(await page.$('body[data-settings-download-aborted="true"]')), 'clearing data cancels an in-flight reference-pack download');
+
+    await otherTab.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide')));
+    check(await otherTab.evaluate(() => localStorage.getItem('forensicspp:app.lang') === null),
+      'a page from before the clear cannot flush its old language preference');
+    await otherTab.reload({ waitUntil: 'networkidle0' });
+    await otherTab.waitForFunction(id => new Promise(done => {
+      const open = indexedDB.open('forensicspp-workspaces', 1);
+      open.onerror = () => done(false);
+      open.onsuccess = () => {
+        const db = open.result;
+        const read = db.transaction('tool-sessions').objectStore('tool-sessions').get(id);
+        read.onsuccess = () => { const gone = read.result === undefined; db.close(); done(gone); };
+        read.onerror = () => { db.close(); done(false); };
+      };
+    }), { polling: 100 }, sessionId);
+    check(true, 'reopening the workbench completes an interrupted clear');
+  } finally {
+    await otherTab.close();
+  }
   console.log(`Settings/CyberChef smoke: ${checks} checks passed.`);
 } catch (error) {
-  await capture("failure.png");
-  console.log(await page.evaluate(() => ({ url: location.href, consent: document.querySelector(".legal-consent-modal")?.textContent, accepted: localStorage.getItem("forensicspp:legal.acceptedVersion"), settings: [...document.querySelectorAll(".settings-toggle")].map(el => ({rect: el.getBoundingClientRect().toJSON(), display: getComputedStyle(el).display})) })));
+  if (page.url().startsWith(server.base)) {
+    await capture("failure.png");
+    console.log(await page.evaluate(() => ({ url: location.href, consent: document.querySelector(".legal-consent-modal")?.textContent, accepted: localStorage.getItem("forensicspp:legal.acceptedVersion"), settings: [...document.querySelectorAll(".settings-toggle")].map(el => ({rect: el.getBoundingClientRect().toJSON(), display: getComputedStyle(el).display})) })));
+  }
   throw error;
 } finally { await browser.close(); await server.close(); }
+await finishSmokeCli(0);

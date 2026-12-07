@@ -21,9 +21,35 @@
 
 import React from "react";
 import { LeftOutlined, RightOutlined } from "@ant-design/icons";
+import { ResultPositionJump } from "../../components/PageJump";
 import { AButton } from "../../components/ui";
 import type { Translation } from "../../i18n";
+import { revealPcapFrame } from "./frameNavigation";
 import type { ProtocolKind, ProtocolPage } from "./protocolDirectory";
+
+const primaryRecord: Record<ProtocolKind, string> = {
+  http: ".pcap-http-message",
+  dns: ".pcap-dns-meta .pcap-packet-toggle",
+  tls: ".pcap-tls-details-button",
+};
+
+export function focusPcapProtocol(root: HTMLElement | null, kind: ProtocolKind, focusRecord = false) {
+  const section = root?.querySelector<HTMLElement>(`[data-protocol="${kind}"]`);
+  if (!section) return null;
+  const button = focusRecord ? section.querySelector<HTMLButtonElement>(primaryRecord[kind]) : null;
+  if (button) {
+    const scroll = button.closest<HTMLElement>(".table-scroll");
+    if (scroll) revealPcapFrame(scroll, button, { align: "nearest" });
+    else {
+      button.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      button.focus({ preventScroll: true });
+    }
+  } else {
+    section.scrollIntoView({ block: "start", inline: "nearest", behavior: "instant" });
+    section.querySelector<HTMLElement>(".pcap-protocol-heading > strong")?.focus({ preventScroll: true });
+  }
+  return button;
+}
 
 export function PcapProtocolSection({ t, kind, page, onPageChange, children }: {
   t: Translation;
@@ -33,10 +59,7 @@ export function PcapProtocolSection({ t, kind, page, onPageChange, children }: {
   children: React.ReactNode;
 }) {
   const content = React.useRef<HTMLDivElement>(null);
-  const input = React.useRef<HTMLInputElement>(null);
-  const [draft, setDraft] = React.useState<string | null>(null);
-  const [invalid, setInvalid] = React.useState(false);
-  const errorId = React.useId();
+  const pager = React.useRef<HTMLElement>(null);
   const headingId = React.useId();
   const protocol = kind.toUpperCase();
   const { index, pageCount, total, first, rows } = page;
@@ -45,30 +68,12 @@ export function PcapProtocolSection({ t, kind, page, onPageChange, children }: {
   React.useLayoutEffect(() => {
     const scrollable = content.current?.firstElementChild;
     if (scrollable) scrollable.scrollTop = 0;
-    setDraft(null);
-    setInvalid(false);
   }, [index, rows]);
 
-  const select = (pageIndex: number) => {
-    setDraft(null);
-    setInvalid(false);
-    onPageChange(kind, pageIndex);
-  };
   const step = (direction: -1 | 1) => {
     const destination = index + direction;
-    if (destination === 0 || destination === pageCount - 1) input.current?.focus();
-    select(destination);
-  };
-  const jump = (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const value = draft?.trim() ?? String(index + 1);
-    const pageNumber = /^[0-9]+$/.test(value) ? Number(value) : NaN;
-    if (!Number.isSafeInteger(pageNumber) || pageNumber < 1 || pageNumber > pageCount) {
-      setInvalid(true);
-      input.current?.focus();
-      return;
-    }
-    select(pageNumber - 1);
+    if (destination === 0 || destination === pageCount - 1) pager.current?.querySelector("input")?.focus({ preventScroll: true });
+    onPageChange(kind, destination);
   };
   const displayedRange = pageCount > 1
     ? `${(first + 1).toLocaleString()}–${(first + rows.length).toLocaleString()} / ${total.toLocaleString()}`
@@ -77,27 +82,20 @@ export function PcapProtocolSection({ t, kind, page, onPageChange, children }: {
   return (
     <section className="pcap-protocol-section" aria-labelledby={headingId} data-protocol={kind}>
       <div className="pcap-protocol-heading">
-        <strong id={headingId}>{protocol}</strong>
+        <strong id={headingId} tabIndex={-1}>{protocol}</strong>
         <span role="status">{displayedRange}</span>
         {pageCount > 1 && (
-          <nav className="pcap-protocol-pagination" aria-label={label}>
+          <nav ref={pager} className="pcap-protocol-pagination" aria-label={label}>
             <AButton variant="outlined" icon={<LeftOutlined aria-hidden="true" />} aria-label={t.previous} title={t.previous}
               disabled={index === 0} onClick={() => step(-1)} />
-            <form onSubmit={jump}>
-              <input ref={input} className="text-input" aria-label={label} aria-invalid={invalid}
-                aria-describedby={invalid ? errorId : undefined} inputMode="numeric" value={draft ?? String(index + 1)}
-                onChange={(event) => { setDraft(event.currentTarget.value); setInvalid(false); }} />
-              <span>/ {pageCount.toLocaleString()}</span>
-              <AButton variant="text" htmlType="submit">{t.pcapIndexJump}</AButton>
-            </form>
+            <ResultPositionJump className="pcap-protocol-page-jump" position={index} count={pageCount} scope={page}
+              label={label} action={t.jump_to_result_page} range={t.pcapProtocolPageRange}
+              onJump={pageIndex => onPageChange(kind, pageIndex)} />
             <AButton variant="outlined" icon={<RightOutlined aria-hidden="true" />} aria-label={t.next} title={t.next}
               disabled={index === pageCount - 1} onClick={() => step(1)} />
           </nav>
         )}
       </div>
-      {invalid && <p id={errorId} className="analysis-text-warn pcap-protocol-page-error" role="alert">
-        {t.pcapProtocolPageRange.replace("{count}", pageCount.toLocaleString())}
-      </p>}
       <div className="pcap-protocol-results" ref={content}>{children}</div>
     </section>
   );

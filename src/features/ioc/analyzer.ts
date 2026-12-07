@@ -19,6 +19,7 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
+import { spreadsheetCsvCell } from "../../utils/csv";
 import type { IocAnalysis, IocEvidenceRow, IocRecord } from "../../models";
 import { uniqueValues } from "../../utils/collections";
 import { limitReportText } from "../../utils/files";
@@ -33,13 +34,18 @@ export function matchesOf(text: string, regex: RegExp, limit = 200) {
   return uniqueValues(Array.from(text.matchAll(regex), (match) => match[0]), limit);
 }
 
+const refangRules: ReadonlyArray<{ pattern: RegExp; replace: (...parts: string[]) => string }> = [
+  { pattern: /\bhxxps?:\/\//gi, replace: match => match.toLowerCase().replace("hxxp", "http") },
+  { pattern: /\[\.\]|\(\.\)|\{\.}/g, replace: () => "." },
+  { pattern: /\[:\]/g, replace: () => ":" },
+  { pattern: /\[\/\]/g, replace: () => "/" },
+  { pattern: /\b(\d{1,3})\s+dot\s+(\d{1,3})\s+dot\s+(\d{1,3})\s+dot\s+(\d{1,3})\b/gi,
+    replace: (_match, a, b, c, d) => `${a}.${b}.${c}.${d}` },
+];
+
 export function refangIocText(value: string) {
-  return value
-    .replace(/\bhxxps?:\/\//gi, (match) => match.toLowerCase().replace("hxxp", "http"))
-    .replace(/\[\.\]|\(\.\)|\{\.}/g, ".")
-    .replace(/\[:\]/g, ":")
-    .replace(/\[\/\]/g, "/")
-    .replace(/\b(\d{1,3})\s+dot\s+(\d{1,3})\s+dot\s+(\d{1,3})\s+dot\s+(\d{1,3})\b/gi, "$1.$2.$3.$4");
+  for (const rule of refangRules) value = value.replace(rule.pattern, rule.replace);
+  return value;
 }
 
 export function defangIocValue(value: string) {
@@ -135,8 +141,7 @@ export function isLikelyFilenameDomainFalsePositive(value: string) {
   return /\.(exe|dll|sys|lnk|url|pf|reg|dat|db|sqlite|sqlite3|edb|evtx|log|txt|csv|json|xml|ini|cfg|conf|ps1|bat|cmd|vbs|js|jar|apk|ipa|msi|scr|hta|zip|rar|7z|tar|gz|jpg|jpeg|png|gif|bmp|webp|pdf|doc|docx|xls|xlsx|ppt|pptx|eml|msg)$/i.test(lower);
 }
 
-export function analyzeIocs(text: string, source = "pasted text"): IocAnalysis {
-  const patterns: Array<[string, RegExp]> = [
+const iocPatterns: ReadonlyArray<readonly [string, RegExp]> = [
     ["URL", /\bhttps?:\/\/[^\s"'<>]+/gi],
     ["Email", /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi],
     ["CIDR", /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\/(?:[0-9]|[12]\d|3[0-2])\b/g],
@@ -150,50 +155,122 @@ export function analyzeIocs(text: string, source = "pasted text"): IocAnalysis {
     ["Registry", /\b(?:HKLM|HKCU|HKCR|HKU|HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER|HKEY_CLASSES_ROOT|HKEY_USERS)\\[^\r\n]+/gi],
     ["BTC / ETH", /\b(?:bc1[a-z0-9]{25,62}|[13][a-km-zA-HJ-NP-Z1-9]{25,34}|0x[a-fA-F0-9]{40})\b/g],
     ["Domain", /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b/gi]
-  ];
-  const map = new Map<string, IocRecord>();
-  const lines = text.replace(/\r\n/g, "\n").split("\n");
-  lines.forEach((line, lineIndex) => {
-    const refangedLine = refangIocText(line);
-    for (const [type, pattern] of patterns) {
-      pattern.lastIndex = 0;
-      for (const match of refangedLine.matchAll(pattern)) {
-        const value = match[0].replace(/[),.;\]}]+$/g, "");
-        if (type === "Domain" && (
-          refangedLine.includes(`${value}/`) ||
-          /@/.test(refangedLine.slice(Math.max(0, (match.index ?? 0) - 2), (match.index ?? 0) + value.length + 2)) ||
-          isLikelyFilenameDomainFalsePositive(value)
-        )) continue;
-        if (type === "IPv4" && new RegExp(`${value.replace(/\./g, "\\.")}/\\d{1,2}`).test(refangedLine)) continue;
-        const normalized = normalizeIoc(type, value);
-        const id = `${type}:${normalized}`;
-        const current = map.get(id);
-        if (current) {
-          current.count += 1;
-          if (!current.lines.includes(lineIndex + 1)) current.lines.push(lineIndex + 1);
-          const context = line.trim();
-          if (context && !current.contexts.includes(context) && current.contexts.length < 5) {
-            current.contexts.push(context);
-            current.context = current.contexts.join("\n");
-          }
-          continue;
-        }
-        map.set(id, {
-          id,
-          type,
-          value,
-          normalized,
-          line: lineIndex + 1,
-          lines: [lineIndex + 1],
-          count: 1,
-          context: line.trim(),
-          contexts: line.trim() ? [line.trim()] : [],
-          defanged: defangIocValue(normalized),
-          risk: iocRisk(type, value)
-        });
-      }
+];
+
+function* scanIocLine(refangedLine: string, onlyType?: string) {
+  for (const [type, pattern] of iocPatterns) {
+    if (onlyType && onlyType !== type) continue;
+    for (const match of refangedLine.matchAll(pattern)) {
+      const start = match.index;
+      const value = match[0].replace(/[),.;\]}]+$/g, "");
+      if (type === "Domain" && (
+        refangedLine.includes(`${value}/`) ||
+        /@/.test(refangedLine.slice(Math.max(0, start - 2), start + value.length + 2)) ||
+        isLikelyFilenameDomainFalsePositive(value)
+      )) continue;
+      if (type === "IPv4" && new RegExp(`${value.replace(/\./g, "\\.")}/\\d{1,2}`).test(refangedLine)) continue;
+      yield { type, value, start, normalized: normalizeIoc(type, value) };
     }
-  });
+  }
+}
+
+type RefangEdit = { start: number; end: number; originalStart: number; originalEnd: number };
+
+function originalPosition(edits: readonly RefangEdit[], position: number, edge: "start" | "end") {
+  let left = 0;
+  let right = edits.length;
+  while (left < right) {
+    const middle = Math.floor((left + right) / 2);
+    if (edits[middle].start <= position) left = middle + 1;
+    else right = middle;
+  }
+  const edit = edits[left - 1];
+  if (!edit) return position;
+  if (position >= edit.end) return edit.originalEnd + position - edit.end;
+  if (edit.end - edit.start === edit.originalEnd - edit.originalStart) return edit.originalStart + position - edit.start;
+  if (position === edit.start || edge === "start") return edit.originalStart;
+  return edit.originalEnd;
+}
+
+/** Packed start/end pairs in the original, unnormalized UTF-16 line. */
+export function locateIocOccurrences(line: string, type: string, normalized: string) {
+  let value = line;
+  const layers: RefangEdit[][] = [];
+  for (const rule of refangRules) {
+    const edits: RefangEdit[] = [];
+    const parts: string[] = [];
+    let cursor = 0;
+    let delta = 0;
+    for (const match of value.matchAll(rule.pattern)) {
+      const replacement = rule.replace(...match);
+      const start = match.index + delta;
+      const originalEnd = match.index + match[0].length;
+      parts.push(value.slice(cursor, match.index), replacement);
+      edits.push({ start, end: start + replacement.length, originalStart: match.index, originalEnd });
+      cursor = originalEnd;
+      delta += replacement.length - match[0].length;
+    }
+    if (!edits.length) continue;
+    parts.push(value.slice(cursor));
+    value = parts.join("");
+    layers.push(edits);
+  }
+  const offsets: number[] = [];
+  for (const match of scanIocLine(value, type)) {
+    if (match.normalized !== normalized) continue;
+    let start = match.start;
+    let end = start + match.value.length;
+    for (let layer = layers.length - 1; layer >= 0; layer--) {
+      start = originalPosition(layers[layer], start, "start");
+      end = originalPosition(layers[layer], end, "end");
+    }
+    if (end > start) offsets.push(start, end);
+  }
+  return Uint32Array.from(offsets);
+}
+
+export function analyzeIocs(text: string, source = "pasted text", recordSourceLine?: (line: number, start: number, end: number) => void): IocAnalysis {
+  const map = new Map<string, IocRecord>();
+  let lineStart = 0;
+  let lineNumber = 0;
+  for (const end of text.matchAll(/\r?\n|$/g)) {
+    const start = lineStart;
+    const line = text.slice(start, end.index);
+    lineStart = end.index + end[0].length;
+    lineNumber += 1;
+    const context = line.trim();
+    if (!context) continue;
+    let hasMatches = false;
+    for (const { type, value, normalized } of scanIocLine(refangIocText(line))) {
+      hasMatches = true;
+      const id = `${type}:${normalized}`;
+      const current = map.get(id);
+      if (current) {
+        current.count += 1;
+        // Matches arrive in line order, so only the last recorded line can be repeated.
+        if (current.lines.at(-1) !== lineNumber) current.lines.push(lineNumber);
+        if (current.contexts.length < 5 && !current.contexts.includes(context)) {
+          current.contexts.push(context);
+          current.context = current.contexts.join("\n");
+        }
+        continue;
+      }
+      map.set(id, {
+        id,
+        type,
+        value,
+        normalized,
+        line: lineNumber,
+        lines: [lineNumber],
+        count: 1,
+        context,
+        contexts: [context],
+        defanged: defangIocValue(normalized),
+        risk: iocRisk(type, value)
+      });
+    }
+    if (hasMatches) recordSourceLine?.(lineNumber, start, end.index);
+  }
   const records = Array.from(map.values()).sort((a, b) => a.type.localeCompare(b.type) || a.normalized.localeCompare(b.normalized));
   const grouped = records.reduce<Record<string, number>>((acc, record) => {
     acc[record.type] = (acc[record.type] ?? 0) + 1;
@@ -229,13 +306,9 @@ export function analyzeIocs(text: string, source = "pasted text"): IocAnalysis {
 }
 
 export function iocRecordsToCsv(records: IocRecord[]) {
-  const escape = (value: string | number) => {
-    const text = String(value);
-    return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
-  };
   return [
     ["type", "value", "normalized", "defanged", "first_line", "lines", "count", "severity", "risk", "context"].join(","),
-    ...records.map((record) => [record.type, record.value, record.normalized, record.defanged, record.line, record.lines.join(";"), record.count, iocSeverity(record), record.risk.join("; "), record.context].map(escape).join(","))
+    ...records.map((record) => [record.type, record.value, record.normalized, record.defanged, record.line, record.lines.join(";"), record.count, iocSeverity(record), record.risk.join("; "), record.context].map(spreadsheetCsvCell).join(","))
   ].join("\n");
 }
 

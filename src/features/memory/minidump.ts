@@ -22,11 +22,20 @@
 import type { EvidenceReader } from "../../core/evidence/reader";
 
 export type MemoryModule = { base: string; size: number; timestamp: string; name: string };
+export type MemoryRange = {
+  stream: "MemoryList" | "Memory64List";
+  descriptorOffset: number;
+  startAddress: string;
+  byteLength: string;
+  fileOffset: number | null;
+  availableBytes: number;
+};
 
 type MinidumpStream = { type: number; size: number; rva: number };
 type MinidumpMetadata = {
   rows: Array<[string, string]>;
   modules: MemoryModule[];
+  ranges: MemoryRange[];
   warnings: string[];
 };
 
@@ -35,6 +44,9 @@ const DIRECTORY_ENTRY_SIZE = 12;
 const MODULE_ENTRY_SIZE = 108;
 const MAX_STREAMS = 4096;
 const MAX_MODULES = 8192;
+const MAX_MEMORY_RANGES = 65_536;
+const MEMORY_RANGE_ENTRY_SIZE = 16;
+const ADDRESS_LIMIT = 1n << 64n;
 const MAX_NAME_BYTES = 64 * 1024;
 const NAME_READ_BUDGET = 16 * 1024 * 1024;
 const decoder = new TextDecoder("utf-16le", { ignoreBOM: true });
@@ -117,6 +129,81 @@ async function readModuleRecords(reader: EvidenceReader, records: DataView, meta
   }
 }
 
+export function parseMemoryAddress(input: string) {
+  const text = input.trim().normalize("NFKC");
+  const unprefixedHex = /^(?=[\da-f]*[a-f])[\da-f]{1,16}$/i.test(text);
+  const groupedHex = /^[\da-f]{1,8}`[\da-f]{8}$/i.test(text);
+  if (!unprefixedHex && !groupedHex && !/^(?:0x[\da-f]{1,16}|\d{1,20})$/i.test(text)) return null;
+  const address = BigInt(unprefixedHex || groupedHex ? `0x${text.replace("`", "")}` : text);
+  return address < ADDRESS_LIMIT ? address : null;
+}
+
+export function locateMemoryAddress(range: MemoryRange, address: bigint) {
+  const delta = address - BigInt(range.startAddress);
+  if (delta < 0n || delta >= BigInt(range.byteLength)) return null;
+  return { fileOffset: range.fileOffset !== null && delta < BigInt(range.availableBytes)
+    ? range.fileOffset + Number(delta) : null };
+}
+
+async function readMemoryRanges(reader: EvidenceReader, streams: MinidumpStream[], metadata: MinidumpMetadata, signal?: AbortSignal) {
+  let budget = MAX_MEMORY_RANGES;
+  let limited = false;
+  let invalid = 0;
+  let incomplete = 0;
+  const fileSize = BigInt(reader.size);
+  for (const stream of streams) {
+    if (stream.type !== 5 && stream.type !== 9) continue;
+    const wide = stream.type === 9;
+    const label = wide ? "Memory64List" : "MemoryList";
+    const headerLength = wide ? 16 : 4;
+    const header = stream.size >= headerLength ? await readExact(reader, stream.rva, headerLength, signal) : undefined;
+    if (!header) {
+      metadata.warnings.push(`Minidump ${label} stream header is outside its declared bounds.`);
+      continue;
+    }
+    const headerView = view(header);
+    const declared = wide ? headerView.getBigUint64(0, true) : BigInt(headerView.getUint32(0, true));
+    const entriesOffset = stream.rva + headerLength;
+    const available = Math.floor((Math.min(stream.size, reader.size - stream.rva) - headerLength) / MEMORY_RANGE_ENTRY_SIZE);
+    const count = Math.min(available, budget, declared > BigInt(budget) ? budget : Number(declared));
+    budget -= count;
+    if (declared > BigInt(available) || stream.rva + stream.size > reader.size) {
+      metadata.warnings.push(`Minidump ${label} descriptors are truncated within their declared range.`);
+    }
+    if (count < available && BigInt(count) < declared) limited = true;
+    if (!count) continue;
+    const bytes = await readExact(reader, entriesOffset, count * MEMORY_RANGE_ENTRY_SIZE, signal);
+    if (!bytes) {
+      metadata.warnings.push(`Minidump ${label} descriptors could not be read.`);
+      continue;
+    }
+    const entries = view(bytes);
+    let nextRva = wide ? headerView.getBigUint64(8, true) : 0n;
+    for (let index = 0; index < count; index++) {
+      const offset = index * MEMORY_RANGE_ENTRY_SIZE;
+      const start = entries.getBigUint64(offset, true);
+      const size = wide ? entries.getBigUint64(offset + 8, true) : BigInt(entries.getUint32(offset + 8, true));
+      const rva = wide ? nextRva : BigInt(entries.getUint32(offset + 12, true));
+      if (wide) nextRva += size;
+      if (size === 0n) continue;
+      if (start + size > ADDRESS_LIMIT) {
+        invalid++;
+        continue;
+      }
+      const remaining = rva >= BigInt(HEADER_SIZE) && rva < fileSize ? fileSize - rva : 0n;
+      const backed = size < remaining ? size : remaining;
+      if (backed < size) incomplete++;
+      metadata.ranges.push({
+        stream: label, descriptorOffset: entriesOffset + offset, startAddress: `0x${start.toString(16).toUpperCase()}`,
+        byteLength: size.toString(), fileOffset: backed ? Number(rva) : null, availableBytes: Number(backed),
+      });
+    }
+  }
+  if (limited) metadata.warnings.push(`Minidump memory range preview reached the ${MAX_MEMORY_RANGES}-descriptor limit.`);
+  if (invalid) metadata.warnings.push(`Minidump memory range directory contains ${invalid} invalid virtual span(s).`);
+  if (incomplete) metadata.warnings.push(`Minidump backing data is missing or incomplete for ${incomplete} memory range(s).`);
+}
+
 export async function readMinidumpMetadata(reader: EvidenceReader, header: Uint8Array, signal?: AbortSignal): Promise<MinidumpMetadata> {
   const headerView = view(header);
   const declared = headerView.getUint32(8, true);
@@ -128,6 +215,7 @@ export async function readMinidumpMetadata(reader: EvidenceReader, header: Uint8
       ["Flags", `0x${headerView.getBigUint64(24, true).toString(16).toUpperCase()}`],
     ],
     modules: [],
+    ranges: [],
     warnings: [],
   };
   const { rows, warnings } = metadata;
@@ -178,5 +266,6 @@ export async function readMinidumpMetadata(reader: EvidenceReader, header: Uint8
     ["Memory64 ranges", memory64.getBigUint64(0, true).toString()],
     ["Memory64 data RVA", `0x${memory64.getBigUint64(8, true).toString(16).toUpperCase()}`],
   );
+  await readMemoryRanges(reader, streams, metadata, signal);
   return metadata;
 }

@@ -19,15 +19,13 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
+import { createContext, useContext } from "react";
 import type { Lang } from "./models";
 
-/**
- * Process-wide UI language holder. `InfoTable` and other shared presentational
- * components render row/column labels that originate as English strings inside
- * analyzer output; they need the active locale without prop-drilling through
- * every tool. `App` publishes the current `lang` here on change.
- */
+// Plain presentation functions use the published locale. React views receive
+// language changes through context in the same render as the rest of the UI.
 let uiLang: Lang = "zh";
+export const UiLanguageContext = createContext<Lang | null>(null);
 
 export function setUiLang(lang: Lang): void {
   uiLang = lang;
@@ -35,4 +33,8 @@ export function setUiLang(lang: Lang): void {
 
 export function getUiLang(): Lang {
   return uiLang;
+}
+
+export function useUiLang(): Lang {
+  return useContext(UiLanguageContext) ?? getUiLang();
 }

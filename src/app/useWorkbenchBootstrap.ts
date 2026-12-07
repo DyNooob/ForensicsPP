@@ -24,7 +24,6 @@ import { getToolTitle as resolveToolTitle, isToolId } from "../config/app";
 import type { ToolDefinition, ToolId } from "../config/app";
 import { copy } from "../i18n";
 import { clearLegacyEvidenceStorage } from "../utils/storage";
-import { setCopyToastLabel } from "../utils/clipboard";
 import { rememberEvidenceFiles } from "../features/reporter/evidence";
 import { captureEvidence } from "../core/evidence/inbox";
 import type { Lang } from "../models";
@@ -55,9 +54,6 @@ export function useWorkbenchBootstrap({
     clearLegacyEvidenceStorage();
   }, []);
   React.useEffect(() => {
-    setCopyToastLabel(t.copyDone);
-  }, [t]);
-  React.useEffect(() => {
     const record = (target: EventTarget | null, files: FileList, source: "upload" | "drop") => {
       const owner = target instanceof Element
         ? target.closest<HTMLElement>(".tool-retained-view:not([hidden])")?.dataset.toolId
@@ -74,13 +70,18 @@ export function useWorkbenchBootstrap({
       }
     };
     const rememberDroppedFiles = (event: DragEvent) => {
-      if (event.dataTransfer?.files.length) record(event.target, event.dataTransfer.files, "drop");
+      // Tool drop zones handle the event before it reaches document. The
+      // workspace fallback runs later, at window, and records its own intake.
+      const input = event.target instanceof HTMLInputElement && event.target.type === "file" && !event.target.disabled;
+      if ((event.defaultPrevented || input) && event.dataTransfer?.files.length) {
+        record(event.target, event.dataTransfer.files, "drop");
+      }
     };
     document.addEventListener("change", rememberInputFiles, true);
-    document.addEventListener("drop", rememberDroppedFiles, true);
+    document.addEventListener("drop", rememberDroppedFiles);
     return () => {
       document.removeEventListener("change", rememberInputFiles, true);
-      document.removeEventListener("drop", rememberDroppedFiles, true);
+      document.removeEventListener("drop", rememberDroppedFiles);
     };
   }, []);
   React.useEffect(() => {

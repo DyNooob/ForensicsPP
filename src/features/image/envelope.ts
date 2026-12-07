@@ -20,9 +20,9 @@
  */
 
 import { appVersion } from "../../config/app";
-import type { CaseEvidenceFile } from "../../models";
+import type { CaseEvidenceFile, ImageInfo } from "../../models";
 import type { AnalysisArtifact, AnalysisEnvelope, AnalysisFinding, AnalysisLimitation } from "../analysis/result";
-import type { ImageInfo } from "../../models";
+import { dimensionRecoveryMessage } from "../png/presentation";
 
 export type ImageEnvelopeMeta = {
   startedAt?: string;
@@ -44,14 +44,24 @@ export function buildImageEnvelope(image: ImageInfo, meta: ImageEnvelopeMeta = {
   const completedAt = meta.completedAt ?? new Date().toISOString();
   const pngBadCrc = image.pngChunks.filter((chunk) => !chunk.ok);
   const pngRiskChunks = image.pngChunks.filter((chunk) => chunk.risk.length);
+  const hiddenTiffDirectory = image.hiddenScan?.tiffDirectory;
+  const pixelScope = image.hiddenScan?.pixelScope;
+  const hiddenTiffPage = pixelScope?.tiffPage;
+  const channelTiffPage = image.channelScope?.tiffPage;
+  const renderedPage = hiddenTiffPage ?? channelTiffPage;
+  const analysisPage = renderedPage ?? hiddenTiffDirectory;
+  const pageLabel = analysisPage ? `TIFF page ${analysisPage.page} at 0x${analysisPage.offset.toString(16).toUpperCase()}` : null;
+  const decoded = analysisPage ? Boolean(renderedPage) : image.decoded;
+  const dimensions = renderedPage ? `${renderedPage.width} × ${renderedPage.height}` : analysisPage ? "--"
+    : image.width && image.height ? `${image.width} × ${image.height}` : "--";
 
   const findings: AnalysisFinding[] = [];
   findings.push({
-    level: image.decoded ? "info" : "warn",
-    title: image.decoded ? "Image decoded" : "Image not decoded",
-    detail: image.decoded
-      ? "Pixel data decoded successfully; full analysis is available."
-      : "Container opened but pixel data could not be decoded. Run Repair to attempt container recovery; QR / channel analysis are unavailable until decode succeeds.",
+    level: decoded ? "info" : "warn",
+    title: decoded ? "Image decoded" : "Image not decoded",
+    detail: pageLabel ? (decoded ? `Decoded pixels from ${pageLabel} are available for analysis.` : `Pixels from ${pageLabel} were unavailable. Original file evidence remains available.`)
+      : decoded ? "Browser-decoded pixels are available for optional analysis."
+        : "Container opened but pixel data could not be decoded. Run Repair to attempt container recovery; QR / channel analysis are unavailable until decode succeeds.",
     category: "image-decode",
     confidence: "high"
   });
@@ -78,8 +88,8 @@ export function buildImageEnvelope(image: ImageInfo, meta: ImageEnvelopeMeta = {
   if (image.hiddenPayloads.length) {
     findings.push({
       level: "warn",
-      title: "Embedded payloads extracted",
-      detail: `${image.hiddenPayloads.length} embedded file(s) carved from the image (${image.hiddenPayloads.slice(0, 6).map((payload) => payload.label).join(", ")}${image.hiddenPayloads.length > 6 ? " …" : ""}).`,
+      title: "Reviewable payloads",
+      detail: `${image.hiddenPayloads.length} payload record(s) available for review (${image.hiddenPayloads.slice(0, 6).map((payload) => payload.label).join(", ")}${image.hiddenPayloads.length > 6 ? " …" : ""}).`,
       category: "image-hidden-payload",
       review: true,
       confidence: "high"
@@ -104,6 +114,56 @@ export function buildImageEnvelope(image: ImageInfo, meta: ImageEnvelopeMeta = {
       confidence: "high"
     });
   }
+  const pictureLayer = image.formatLayers.find((layer) => layer.format === "JPEG" || layer.format === "GIF" || layer.format === "WEBP" || layer.format === "BMP" || layer.format === "HEIF/AVIF");
+  const webp = pictureLayer?.format === "WEBP" ? pictureLayer.webp : undefined;
+  const heif = pictureLayer?.format === "HEIF/AVIF" ? pictureLayer.heif : undefined;
+  const tiffLayer = image.formatLayers.find((layer) => layer.format === "TIFF");
+  const tiffExtent = tiffLayer?.tiff.referencedExtent;
+  const tiffTail = tiffExtent?.status === "resolved" && tiffExtent.trailingBytes > 0 ? tiffExtent : null;
+  const tiffTailLabel = "TIFF tail candidate";
+  if (tiffTail) {
+    findings.push({
+      code: "IMAGE_TIFF_TAIL_CANDIDATE",
+      level: "info",
+      title: tiffTailLabel,
+      detail: `${tiffTail.trailingBytes.toLocaleString()} byte(s) follow the known TIFF references at file offset 0x${tiffTail.end.toString(16).toUpperCase()}.`,
+      category: "image-tiff",
+      confidence: "medium",
+      review: true
+    });
+  }
+  for (const finding of tiffLayer?.findings ?? []) {
+    const warning = finding.level === "warn";
+    findings.push({ ...finding, level: warning ? "warn" : "info", category: "image-tiff", review: warning });
+  }
+  if (pictureLayer?.format === "HEIF/AVIF") {
+    for (const finding of pictureLayer.findings) {
+      const warning = finding.level === "warn";
+      findings.push({ ...finding, level: warning ? "warn" : "info", category: "image-heif", review: warning });
+    }
+  }
+  if (pictureLayer) {
+    const end = pictureLayer.format === "JPEG" ? pictureLayer.jpeg.logicalEnd
+      : pictureLayer.format === "GIF" ? pictureLayer.gif.logicalEnd
+        : pictureLayer.format === "BMP" ? pictureLayer.bmp.logicalEnd
+          : pictureLayer.format === "HEIF/AVIF" ? pictureLayer.heif.logicalEnd : pictureLayer.webp.logicalEnd;
+    const found = end >= 0;
+    findings.push({
+      code: found ? "IMAGE_CONTAINER_END" : "IMAGE_CONTAINER_END_UNRESOLVED",
+      level: found ? "info" : "warn",
+      title: found ? "Image container boundary" : "Image container boundary unresolved",
+      detail: found
+        ? `${pictureLayer.format} ends at file offset 0x${end.toString(16).toUpperCase()} (exclusive).`
+        : pictureLayer.format === "WEBP"
+          ? "The WEBP RIFF range could not be verified. The trailer size is undetermined."
+          : pictureLayer.format === "BMP"
+            ? "The BMP file size could not be verified. The trailer size is undetermined."
+            : pictureLayer.format === "HEIF/AVIF"
+              ? "The HEIF box range could not be verified. The trailer size is undetermined."
+              : `${pictureLayer.format} structure stops before a valid end marker. The trailer size is undetermined.`,
+      category: "image-boundary"
+    });
+  }
   if (Object.keys(image.exif).length) {
     findings.push({
       level: "info",
@@ -114,24 +174,98 @@ export function buildImageEnvelope(image: ImageInfo, meta: ImageEnvelopeMeta = {
     });
   }
 
-  const artifacts: AnalysisArtifact[] = image.hiddenPayloads
-    .slice(0, ARTIFACT_CAP)
-    .map((payload, index) => ({
-      id: `payload-${index}`,
-      label: `${payload.label} @ 0x${payload.offset.toString(16).toUpperCase()}`,
-      kind: "image-hidden-payload",
-      offset: payload.offset,
-      size: payload.size,
-      extension: payload.extension,
-      mime: payload.mime,
-      confidence: "high" as const
-    }));
+  const recovery = image.dimensionRecovery;
+  const repairCopies = image.repairCopies;
+  if (repairCopies) {
+    const previewCount = repairCopies.filter((candidate) => candidate.preview).length;
+    findings.push({
+      code: "IMAGE_REPAIR_CHECKED",
+      level: "info",
+      title: "Image repair check completed",
+      detail: `Created ${repairCopies.length} repair copies. ${previewCount} opened for preview.`,
+      category: "image-repair"
+    });
+    if (recovery) {
+      const verified = recovery.status === "recovered";
+      findings.push({
+        code: verified ? "IMAGE_PNG_DIMENSIONS_RECOVERED" : "IMAGE_PNG_DIMENSIONS_CHECKED",
+        level: verified || recovery.status === "consistent" ? "info" : "warn",
+        title: verified ? "PNG dimensions recovered" : "PNG dimensions checked",
+        detail: dimensionRecoveryMessage(recovery, true),
+        category: "image-repair",
+        confidence: verified || recovery.status === "consistent" ? "high" : "medium",
+        review: recovery.status === "ambiguous" || recovery.status === "unavailable"
+      });
+    }
+  }
+
+  const availableArtifacts = ARTIFACT_CAP - Number(Boolean(tiffTail));
+  const includedPayloads = image.hiddenPayloads.slice(0, Math.max(0, availableArtifacts - (repairCopies?.length ?? 0)));
+  const trailerIndex = includedPayloads.findIndex((payload) => payload.source === "Container trailer");
+  const artifacts: AnalysisArtifact[] = includedPayloads
+    .map((payload, index) => {
+      const derived = payload.offsetBasis === "lsb-stream";
+      const withinTrailer = payload.source === "Embedded in trailer" && trailerIndex >= 0;
+      return {
+        id: `payload-${index}`,
+        label: derived && hiddenTiffPage ? `${payload.label} · TIFF page ${hiddenTiffPage.page} at 0x${hiddenTiffPage.offset.toString(16).toUpperCase()}` : payload.label,
+        kind: "image-hidden-payload",
+        ...(withinTrailer ? { parentId: `payload-${trailerIndex}` } : {}),
+        ...(derived ? { streamOffset: payload.offset } : { offset: payload.offset }),
+        size: payload.size,
+        extension: payload.extension,
+        mime: payload.mime,
+        confidence: derived ? "medium" : "high"
+      };
+    });
+  if (tiffTail) {
+    artifacts.push({
+      id: "tiff-tail",
+      label: tiffTailLabel,
+      kind: "image-tiff-tail-candidate",
+      offset: tiffTail.end,
+      size: tiffTail.trailingBytes,
+      extension: "bin",
+      mime: "application/octet-stream",
+      confidence: "medium"
+    });
+  }
+  for (const [index, candidate] of (repairCopies ?? []).slice(0, availableArtifacts).entries()) {
+    artifacts.push({
+      id: `repair-${index}`,
+      label: `${candidate.filename} · ${candidate.label}`,
+      kind: "image-repair-copy",
+      size: candidate.bytes.byteLength,
+      extension: candidate.extension,
+      mime: candidate.mime
+    });
+  }
 
   const limitations: AnalysisLimitation[] = [
-    { code: "IMAGE_TRIAGE_SCOPE", detail: "Analysis covers container structure, EXIF, PNG chunks, LSB/trailer/hidden-payload scans, and container repair; it does not perform full steganalysis or decrypt password-protected containers." }
+    { code: "IMAGE_TRIAGE_SCOPE", detail: "This workbench supports container and metadata checks, bounded hidden-data scans, and repair candidates." }
   ];
-  if (!image.decoded) {
-    limitations.push({ code: "IMAGE_NOT_DECODED", detail: "Pixel-dependent analysis (QR, channel planes) was skipped because the image could not be decoded." });
+  if (tiffTail) {
+    limitations.push({ code: "IMAGE_TIFF_TAIL_SCOPE", detail: "The candidate follows known TIFF references. It may contain padding or bytes referenced by private tags." });
+  }
+  if (hiddenTiffPage || channelTiffPage) {
+    limitations.push({ code: "IMAGE_TIFF_RENDERED_PIXELS", detail: "TIFF pixel checks use the rendered pixels from the recorded page. The local RGBA8 renderer applies TIFF orientation and uses display RGB values. Source ICC data can be reviewed in the TIFF directory." });
+  }
+  if (!image.hiddenScan) {
+    limitations.push({ code: "IMAGE_HIDDEN_SCAN_PENDING", detail: "Hidden-data scanning has not completed for this image." });
+  }
+  if (pixelScope) {
+    limitations.push(
+      { code: "IMAGE_PIXEL_SCOPE", detail: `Scanned the top-left ${pixelScope.width} × ${pixelScope.height} pixels of the ${pixelScope.sourceWidth} × ${pixelScope.sourceHeight} image at native size.` },
+      { code: "IMAGE_LSB_SCOPE", detail: "LSB checks inspect prefixes of derived streams from browser-decoded pixels. Color management and transparency can affect the decoded RGB values." }
+    );
+  }
+  if (!decoded) {
+    limitations.push({ code: "IMAGE_NOT_DECODED", detail: hiddenTiffDirectory
+      ? `TIFF page ${hiddenTiffDirectory.page} could not supply pixels for the hidden-data scan. File-level findings remain available.`
+      : "Pixel-dependent analysis (QR, channel planes) was skipped because the image could not be decoded." });
+  }
+  if (repairCopies?.length) {
+    limitations.push({ code: "IMAGE_REPAIR_SCOPE", detail: "Original evidence is preserved. Repair copies are derived files. Preview validation covers browser decoding." });
   }
 
   const source: CaseEvidenceFile = {
@@ -140,6 +274,9 @@ export function buildImageEnvelope(image: ImageInfo, meta: ImageEnvelopeMeta = {
     type: image.type,
     lastModified: ""
   };
+  const byteSummary = tiffExtent
+    ? tiffExtent.status === "resolved" ? `${tiffExtent.trailingBytes.toLocaleString()} byte(s) beyond known TIFF references` : "TIFF referenced end unresolved"
+    : `${image.trailerBytes.length.toLocaleString()} trailer byte(s)`;
 
   return {
     schemaVersion: "1",
@@ -149,20 +286,28 @@ export function buildImageEnvelope(image: ImageInfo, meta: ImageEnvelopeMeta = {
     run: { startedAt, completedAt, parameters: { format: image.type } },
     summary: {
       title: "Image analysis",
-      text: `${image.type} · ${image.width && image.height ? `${image.width} × ${image.height}` : "--"} · ${image.decoded ? "decoded" : "not decoded"} · ${image.hiddenPayloads.length} embedded payload(s), ${Object.keys(image.exif).length} EXIF field(s), ${image.trailerBytes.length.toLocaleString()} trailer byte(s).`,
+      text: `${image.type}${pageLabel ? ` · ${pageLabel}` : ""} · ${dimensions} · ${decoded ? "decoded" : "not decoded"} · ${image.hiddenPayloads.length} embedded payload(s), ${Object.keys(image.exif).length} EXIF field(s), ${byteSummary}.`,
       metrics: [
         { label: "Name", value: image.name },
         { label: "Type", value: image.type },
         { label: "Size", value: `${image.size.toLocaleString()} B` },
-        { label: "Dimensions", value: image.width && image.height ? `${image.width} × ${image.height}` : "--" },
-        { label: "Decoded", value: image.decoded ? "yes" : "no" },
+        ...(pageLabel ? [{ label: "TIFF analysis page", value: pageLabel }] : []),
+        { label: decoded ? "Dimensions" : "Declared dimensions (unverified)", value: dimensions },
+        { label: "Decoded", value: decoded ? "yes" : "no" },
         { label: "EXIF fields", value: String(Object.keys(image.exif).length) },
         { label: "Embedded payloads", value: String(image.hiddenPayloads.length) },
         { label: "PNG chunks", value: String(image.pngChunks.length) },
         { label: "PNG bad CRC", value: String(pngBadCrc.length) },
         { label: "PNG risk chunks", value: String(pngRiskChunks.length) },
         { label: "LSB candidates", value: String(image.lsbCandidates.length) },
-        { label: "Trailer bytes", value: String(image.trailerBytes.length) }
+        tiffExtent
+          ? { label: "TIFF bytes beyond known references", value: tiffExtent.status === "resolved" ? String(tiffExtent.trailingBytes) : "–" }
+          : { label: "Trailer bytes", value: String(image.trailerBytes.length) },
+        ...(webp?.frameCount ? [
+          { label: "WEBP animation frames", value: String(webp.frameCount) },
+          { label: "WEBP frame duration sum (ms)", value: String(webp.durationMs) }
+        ] : []),
+        ...(repairCopies ? [{ label: "Repair copies", value: String(repairCopies.length) }] : [])
       ]
     },
     findings: findings.map((finding) => ({ ...finding, code: finding.code ?? finding.category ?? "image.finding" })),
@@ -183,9 +328,27 @@ export function buildImageEnvelope(image: ImageInfo, meta: ImageEnvelopeMeta = {
       pngBadCrc: pngBadCrc.length,
       pngRiskChunks: pngRiskChunks.length,
       hiddenPayloadCount: image.hiddenPayloads.length,
+      hiddenScanCompleted: Boolean(image.hiddenScan),
+      ...(pixelScope ? { pixelScope } : {}),
+      ...(webp ? { webp } : {}),
+      ...(heif ? { heif } : {}),
+      ...(tiffLayer ? { tiff: tiffLayer.tiff } : {}),
+      ...(image.tiffPixelPreview ? { tiffPixelPreview: image.tiffPixelPreview } : {}),
+      ...(hiddenTiffDirectory || channelTiffPage ? { tiffPixelAnalysis: {
+        ...(hiddenTiffDirectory ? { hidden: { directory: hiddenTiffDirectory, ...(pixelScope ? { pixelScope } : {}) } } : {}),
+        ...(channelTiffPage ? { channels: image.channelScope } : {})
+      } } : {}),
       lsbCandidateCount: image.lsbCandidates.length,
       trailerBytes: image.trailerBytes.length,
-      repairStatus: image.repairStatus
+      repairStatus: image.repairStatus,
+      ...(repairCopies ? { repair: {
+        ...(recovery ? { dimensions: recovery } : {}),
+        copies: repairCopies.map(({ bytes, preview, ...metadata }) => ({
+          ...metadata,
+          size: bytes.byteLength,
+          ...(preview ? { dimensions: { width: preview.width, height: preview.height } } : {})
+        }))
+      } } : {})
     }
   };
 }

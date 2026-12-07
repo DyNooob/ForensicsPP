@@ -54,7 +54,7 @@ function mockCache(failPut = false) {
     if (failPut) throw new DOMException("Quota", "QuotaExceededError");
     entries.set(key(request), response);
   });
-  vi.stubGlobal("caches", { has: async () => entries.size > 0, open: async () => ({ match, put }) });
+  vi.stubGlobal("caches", { match, open: async () => ({ match, put }) });
   return { entries, match, put };
 }
 
@@ -214,20 +214,22 @@ describe("lookup data-pack manifest", () => {
   });
 
   it("reports current packs as on-demand before the cache exists", async () => {
-    const has = vi.fn(async () => false);
-    Object.defineProperty(globalThis, "caches", { configurable: true, value: { has } });
+    const open = vi.fn();
+    const match = vi.fn(async () => undefined);
+    vi.stubGlobal("caches", { match, open });
     const statuses = await inspectLookupDataPacks();
-    expect(has).toHaveBeenCalledWith(LOOKUP_DATA_CACHE);
+    expect(open).not.toHaveBeenCalled();
     expect(statuses.map((pack) => pack.id)).toEqual(["ip", "ip6", "phone", "id"]);
     expect(statuses.every((status) => status.cacheSupported && !status.cached)).toBe(true);
   });
 
   it("checks cached responses against the current manifest URLs", async () => {
     const match = vi.fn(async (url: string) => url === LOOKUP_DATA_PACKS.phone.url ? new Response(fixtures.phone) : undefined);
-    const open = vi.fn(async () => ({ match }));
-    Object.defineProperty(globalThis, "caches", { configurable: true, value: { has: async () => true, open } });
+    vi.stubGlobal("caches", { match });
     const statuses = await inspectLookupDataPacks();
-    expect(open).toHaveBeenCalledWith(LOOKUP_DATA_CACHE);
+    for (const pack of Object.values(LOOKUP_DATA_PACKS)) {
+      expect(match).toHaveBeenCalledWith(pack.url, { cacheName: LOOKUP_DATA_CACHE });
+    }
     expect(statuses.find((status) => status.id === "phone")?.cached).toBe(true);
     expect(statuses.filter((status) => status.id !== "phone").every((status) => !status.cached)).toBe(true);
   });

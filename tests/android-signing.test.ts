@@ -101,8 +101,8 @@ describe("APK Signing Block v2/v3/v3.1 parser", () => {
     const leaf = new X509Certificate(chain.slice(0, chain.indexOf("-----END CERTIFICATE-----") + 25));
     const result = inspectApkSigningBlock(syntheticApk("v2", lp(leaf.raw)));
     expect(result.signers[0].certificates).toMatchObject([{
-      subject: "CN=fixture.example.test, O=Forensics++ QA",
-      issuer: "CN=Fixture Root, O=Forensics++ QA",
+      subject: "CN=fixture.example.test, O=Forensics\\+\\+ QA",
+      issuer: "CN=Fixture Root, O=Forensics\\+\\+ QA",
       serial: "1001",
       sha256: createHash("sha256").update(leaf.raw).digest("hex"),
     }]);

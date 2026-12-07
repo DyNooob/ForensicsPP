@@ -20,7 +20,7 @@
  */
 
 import React from "react";
-import { AButton, ATextField, PanelTitle } from "../ui";
+import { AButton, ACheckbox, ATextField, PanelTitle } from "../ui";
 import { exifFieldLabel, exifValueLabel } from "../../features/image/exifLocalize";
 import { downloadBlob } from "../../utils/files";
 import { hasMetadataValue, metadataHighlights, sortedMetadataEntries } from "../../features/image/metadata";
@@ -50,7 +50,7 @@ export function ImageMetadata({ metadata, name, english, formatValue, showHighli
     <p className="inline-note">{english ? `${populated.length} populated fields. Capture details appear first; all extracted fields are available below.` : `已提取 ${populated.length} 个有内容的字段。拍摄信息优先显示，全部字段在下方直接展开。`}</p>
     {showHighlights && <ImageMetadataHighlights metadata={metadata} english={english} />}
     {entries.length ? <>
-      <div className="image-metadata-controls"><ATextField value={query} onChange={(event) => { setQuery(event.currentTarget.value); setLimit(100); }} placeholder={english ? "Search fields or values" : "搜索字段或内容"} aria-label={english ? "Search image metadata" : "搜索图片元数据"} /><span role="status">{Math.min(limit, filtered.length)} / {filtered.length}</span>{populated.length < entries.length && <label><input type="checkbox" checked={showEmpty} onChange={(event) => setShowEmpty(event.currentTarget.checked)} /> {english ? "Include empty fields" : "显示空字段"}</label>}</div>
+      <div className="image-metadata-controls"><ATextField value={query} onChange={(event) => { setQuery(event.currentTarget.value); setLimit(100); }} placeholder={english ? "Search fields or values" : "搜索字段或内容"} aria-label={english ? "Search image metadata" : "搜索图片元数据"} /><span role="status">{Math.min(limit, filtered.length)} / {filtered.length}</span>{populated.length < entries.length && <ACheckbox checked={showEmpty} onChange={(event) => setShowEmpty(event.target.checked)}>{english ? "Include empty fields" : "显示空字段"}</ACheckbox>}</div>
       {filtered.length ? <div className="image-exif-scroll"><table className="image-exif-table"><colgroup><col className="image-exif-field-col" /><col /></colgroup><thead><tr><th>{english ? "Field" : "字段"}</th><th>{english ? "Value" : "值"}</th></tr></thead><tbody>
         {filtered.slice(0, limit).map(([key, value]) => { const label = exifFieldLabel(key, english); return <tr key={key}><th scope="row"><span className="exif-field-label">{label}</span>{!english && label !== key && <code className="exif-tag-sub">{key}</code>}</th><td><pre>{exifValueLabel(key, value, english) ?? formatValue(value)}</pre></td></tr>; })}
       </tbody></table></div> : <div className="empty-state">{english ? "No matching metadata. Try another search." : "没有匹配的元数据，请调整搜索内容。"}</div>}

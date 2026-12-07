@@ -331,4 +331,14 @@ function qrGeometryRows(location: Record<string, unknown>, imageWidth: number, i
   return rows;
 }
 
+export function qrOriginalLocation(location: object, scanWidth: number, scanHeight: number,
+  imageWidth: number, imageHeight: number, mirrored: boolean): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(location).map(([key, value]) => {
+    const point = qrPointValue(value);
+    if (!point) return [key, value];
+    const x = mirrored ? scanWidth - 1 - point.x : point.x;
+    return [key, { x: x * imageWidth / scanWidth, y: point.y * imageHeight / scanHeight }];
+  }));
+}
+
 export { classifyQrPayload, parseQrPayloadDetails, qrGeometryRows, qrPointRow };

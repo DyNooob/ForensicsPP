@@ -30,7 +30,7 @@ export function FrameJumpForm({ t, onJump }: { t: Translation; onJump: (frame: n
 
   const submit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const match = /^#?([0-9]+)$/.exec(value.trim());
+    const match = /^#?([0-9]+)$/.exec(value.normalize("NFKC").trim());
     const frame = match ? Number(match[1]) : NaN;
     if (!Number.isSafeInteger(frame) || frame < 1) {
       setError(t.pcapFrameNumberInvalid);

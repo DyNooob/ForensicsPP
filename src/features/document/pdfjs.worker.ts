@@ -19,7 +19,6 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-type ModernUint8Array = Uint8Array & { toHex?: () => string; toBase64?: () => string };
 type ModernUint8ArrayPrototype = Uint8Array & { toHex?: (this: Uint8Array) => string; toBase64?: (this: Uint8Array) => string };
 
 const prototype = Uint8Array.prototype as ModernUint8ArrayPrototype;
@@ -32,7 +31,6 @@ prototype.toBase64 ??= function toBase64(this: Uint8Array) {
   return btoa(binary);
 };
 
-void (Uint8Array.prototype as ModernUint8Array);
 const mapPrototype = Map.prototype as unknown as { getOrInsertComputed?: (this: Map<unknown, unknown>, key: unknown, callback: (key: unknown) => unknown) => unknown };
 mapPrototype.getOrInsertComputed ??= function getOrInsertComputed(this: Map<unknown, unknown>, key: unknown, callback: (key: unknown) => unknown) {
   if (this.has(key)) return this.get(key);

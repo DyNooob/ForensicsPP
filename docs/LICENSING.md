@@ -20,7 +20,7 @@ Important included components:
 | CyberChef | Apache-2.0; its bundled third-party notices also apply | `cyberchef/LICENSE.txt`, `UPSTREAM.txt`, `assets/main.js.LICENSE.txt` |
 | YARA-X and other WASM components | Their upstream license terms | Dependency notices and bundled runtime files |
 
-The HEIC worker is loaded for preview decoding. Website builds emit it separately; portable builds embed a self-contained Blob worker. Rebuild the portable package from the tagged project source to replace that decoder; `sources/PORTABLE-BUILD.txt` documents the packaging change. Its corresponding-source archive includes the recorded upstream codec sources and build instructions. Build tools remain build-time prerequisites. Offline packaging also records its HTML-policy modifications to CyberChef separately from unchanged upstream engine files.
+The HEIC worker is loaded for preview decoding. Website builds emit it separately; portable builds embed a self-contained Blob worker. Rebuild the portable package from the tagged project source to replace that decoder; `sources/PORTABLE-BUILD.txt` documents the packaging change. Its corresponding-source archive includes the recorded upstream codec sources and build instructions. The checkout records the codec versions and archive checksum in [heic-sources.json](../packaging/portable/heic-sources.json). Build tools remain build-time prerequisites. Offline packaging also records its HTML-policy modifications to CyberChef separately from unchanged upstream engine files.
 
 ## Lookup datasets
 

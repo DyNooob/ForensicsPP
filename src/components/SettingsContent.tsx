@@ -35,10 +35,9 @@ import {
   LinkOutlined,
   MoonOutlined,
   ReloadOutlined,
-  SettingOutlined,
   SunOutlined
 } from "@ant-design/icons";
-import { Button, ColorPicker, Menu, Modal, Segmented, Switch, Typography } from "antd";
+import { Button, ColorPicker, Menu, Segmented, Switch, Typography } from "antd";
 import type { ThemeMode } from "../models";
 import type { ToolId } from "../config/app";
 import {
@@ -49,10 +48,13 @@ import {
 } from "../config/app";
 import { openSourceProjects } from "../config/openSource";
 import { DataPackError, fetchLookupDataPack, inspectLookupDataPacks, type LookupDataPackId, type LookupDataPackStatus, type PackDownloadProgress } from "../features/lookup/dataPacks";
+import { storageClearedEvent } from "../utils/storage";
+import { toolSessionClearKey } from "../utils/toolSessions";
+import { canRestoreFocus } from "../app/useCommandPalette";
 
 type SettingsPage = "appearance" | "project" | "storage" | "opensource";
 
-type SettingsModalProps = {
+type SettingsContentProps = {
   open: boolean;
   startPage: SettingsPage;
   lang: "zh" | "en";
@@ -61,7 +63,8 @@ type SettingsModalProps = {
   themeColor: string;
   cacheClearArmed: boolean;
   cacheClearError: boolean;
-  onClose: () => void;
+  cacheClearBusy: boolean;
+  workspaceClosePending: boolean;
   onThemeModeChange: (mode: ThemeMode) => void;
   onThemeColorChange: (color: string) => void;
   onResetAppearance: () => void;
@@ -71,8 +74,8 @@ type SettingsModalProps = {
   autoSaveEvidence: boolean;
   onAutoSaveEvidenceChange: (value: boolean) => void;
   openTools: Array<{ id: ToolId; title: string; active: boolean }>;
-  onCloseTool: (id: ToolId) => void;
-  onCloseAllTools: () => void;
+  onCloseTool: (id: ToolId, restoreFocus: () => void) => void;
+  onCloseAllTools: (restoreFocus: () => void) => void;
 };
 
 function formatStorageSize(bytes: number) {
@@ -101,7 +104,7 @@ type StorageSnapshot = {
   estimated: boolean;
 };
 
-export function SettingsModal({
+export default function SettingsContent({
   open,
   startPage,
   lang,
@@ -110,7 +113,8 @@ export function SettingsModal({
   themeColor,
   cacheClearArmed,
   cacheClearError,
-  onClose,
+  cacheClearBusy,
+  workspaceClosePending,
   onThemeModeChange,
   onThemeColorChange,
   onResetAppearance,
@@ -122,20 +126,50 @@ export function SettingsModal({
   openTools,
   onCloseTool,
   onCloseAllTools
-}: SettingsModalProps) {
+}: SettingsContentProps) {
   const [page, setPage] = React.useState(startPage);
   const [storage, setStorage] = React.useState<StorageSnapshot>({ local: 0, usage: 0, quota: 0, estimated: false });
   const [dataPacks, setDataPacks] = React.useState<LookupDataPackStatus[]>([]);
   const [storageRefresh, setStorageRefresh] = React.useState(0);
   const [downloads, setDownloads] = React.useState<Partial<Record<LookupDataPackId, PackDownloadProgress & { error?: string; busy: boolean }>>>({});
   const downloadControllers = React.useRef(new Map<LookupDataPackId, AbortController>());
+  const storageInspection = React.useRef(0);
   const mainRef = React.useRef<HTMLElement | null>(null);
+  const sessionHeading = React.useRef<HTMLElement>(null);
+  const restoreAfterWorkspaceClose = (trigger: HTMLElement) => {
+    const row = trigger.closest(".settings-session-item");
+    const neighbor = (row?.nextElementSibling ?? row?.previousElementSibling)?.querySelector("button");
+    return () => {
+      const control = [trigger, neighbor, sessionHeading.current].find(target => target && canRestoreFocus(target));
+      control?.focus({ preventScroll: true });
+      control?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    };
+  };
 
   React.useEffect(() => {
     const controllers = downloadControllers.current;
     // Keep downloads alive when the dialog closes or changes pages.
     // Reopening it shows their current progress; leaving the app cancels them.
-    return () => { for (const controller of controllers.values()) controller.abort(); controllers.clear(); };
+    const cancelDownloads = () => {
+      for (const controller of controllers.values()) controller.abort();
+      controllers.clear();
+    };
+    const invalidateAfterClear = () => {
+      storageInspection.current += 1;
+      cancelDownloads();
+      setDownloads({});
+      setDataPacks((packs) => packs.map((pack) => ({ ...pack, cached: false })));
+    };
+    const onStorageClear = (event: StorageEvent) => {
+      if (event.key === toolSessionClearKey && event.newValue !== null) invalidateAfterClear();
+    };
+    window.addEventListener(storageClearedEvent, invalidateAfterClear);
+    window.addEventListener("storage", onStorageClear);
+    return () => {
+      cancelDownloads();
+      window.removeEventListener(storageClearedEvent, invalidateAfterClear);
+      window.removeEventListener("storage", onStorageClear);
+    };
   }, []);
 
   React.useEffect(() => {
@@ -147,15 +181,16 @@ export function SettingsModal({
   }, [open, page]);
 
   React.useEffect(() => {
-    if (!open || page !== "storage") return;
+    if (!open || page !== "storage" || cacheClearBusy) return;
     let active = true;
+    const inspection = ++storageInspection.current;
     void (async () => {
       const local = localStorageBytes();
       const [estimate, packs] = await Promise.all([
         (navigator.storage?.estimate ? navigator.storage.estimate() : Promise.resolve(null)).catch(() => null),
         inspectLookupDataPacks()
       ]);
-      if (active) {
+      if (active && inspection === storageInspection.current) {
         setStorage({
           local,
           usage: estimate ? Math.max(local, estimate.usage ?? 0) : 0,
@@ -166,7 +201,7 @@ export function SettingsModal({
       }
     })();
     return () => { active = false; };
-  }, [open, page, storageRefresh]);
+  }, [open, page, storageRefresh, cacheClearBusy]);
 
   const labels = lang === "zh" ? {
     appearance: "外观",
@@ -205,7 +240,8 @@ export function SettingsModal({
     downloadStorage: "保存失败，请检查浏览器存储权限和剩余空间。",
     downloadTimeout: "下载超时，请重试。",
     cacheUnavailable: "缓存不可用",
-    clearConfirm: "4 秒内再次点击，将删除本机保存的工作区、界面设置及参考数据包。",
+    clearConfirm: "4 秒内再次点击，将删除已保存的工作区、报告、界面设置和参考数据包，并关闭当前标签页中的工作区。",
+    clearing: "正在清除本地数据…",
     closeTool: "关闭工具",
     closeAll: "全部关闭",
     noOpenTools: "当前没有打开的工具",
@@ -254,7 +290,8 @@ export function SettingsModal({
     downloadStorage: "Could not save. Check storage permissions and available space.",
     downloadTimeout: "Download timed out. Please retry.",
     cacheUnavailable: "Cache unavailable",
-    clearConfirm: "Click again within 4 seconds to delete saved workspaces, interface settings, and reference packs on this device.",
+    clearConfirm: "Click again within 4 seconds to delete saved workspaces, reports, interface settings, and reference packs, and close workspaces in this tab.",
+    clearing: "Clearing local data…",
     closeTool: "Close tool",
     closeAll: "Close all",
     noOpenTools: "No tools are currently open",
@@ -303,17 +340,9 @@ export function SettingsModal({
   };
 
   return (
-    <Modal
-      className={`settings-modal settings-page-${page}`}
-      open={open}
-      centered
-      width={920}
-      title={<div className="settings-dialog-title"><SettingOutlined aria-hidden="true" /><span>{t.settings}</span><small>Forensics++</small></div>}
-      footer={null}
-      onCancel={onClose}
-      destroyOnHidden
-    >
-      <div className="settings-shell">
+    <>
+      {cacheClearBusy && <div className="settings-clear-progress" role="status">{labels.clearing}</div>}
+      <div className={`settings-shell settings-page-${page}`} inert={cacheClearBusy || workspaceClosePending}>
         <aside className="settings-sidebar">
           <div className="settings-nav-caption">{lang === "zh" ? "工作台偏好" : "WORKSPACE"}</div>
           <Menu
@@ -446,12 +475,15 @@ export function SettingsModal({
               </section>
               <div className="settings-session-header">
                 <div className="settings-section-heading">
-                  <strong>{labels.sessionTitle}</strong>
+                  <strong ref={sessionHeading} tabIndex={-1}>{labels.sessionTitle}</strong>
                   <Typography.Text type="secondary">{labels.sessionDesc}</Typography.Text>
                 </div>
-                {openTools.length > 0 && <Button size="small" onClick={onCloseAllTools}>{labels.closeAll}</Button>}
+                {openTools.length > 0 && <Button size="small"
+                  onClick={event => onCloseAllTools(restoreAfterWorkspaceClose(event.currentTarget))}>{labels.closeAll}</Button>}
               </div>
-              <div className="settings-session-list">
+              <div className="settings-session-list" onKeyDown={event => {
+                if (event.key === "Enter" && event.repeat && event.target instanceof HTMLButtonElement) event.preventDefault();
+              }}>
                 {openTools.length === 0 ? (
                   <Typography.Text className="settings-session-empty" type="secondary">{labels.noOpenTools}</Typography.Text>
                 ) : openTools.map((tool) => (
@@ -464,7 +496,7 @@ export function SettingsModal({
                       icon={<CloseOutlined />}
                       aria-label={`${labels.closeTool}: ${tool.title}`}
                       title={labels.closeTool}
-                      onClick={() => onCloseTool(tool.id)}
+                      onClick={event => onCloseTool(tool.id, restoreAfterWorkspaceClose(event.currentTarget))}
                     />
                   </div>
                 ))}
@@ -498,7 +530,7 @@ export function SettingsModal({
                   <strong>{labels.clearTitle}</strong>
                   <Typography.Text type="secondary">{labels.clearDesc}</Typography.Text>
                 </div>
-                <Button danger={cacheClearArmed} type={cacheClearArmed ? "primary" : "default"} onClick={onClearWorkspace}>
+                <Button danger={cacheClearArmed} type={cacheClearArmed ? "primary" : "default"} loading={cacheClearBusy} onClick={onClearWorkspace}>
                   {cacheClearArmed ? t.confirmClearCache : t.clearLocalCache}
                 </Button>
               </div>
@@ -527,6 +559,6 @@ export function SettingsModal({
           )}
         </section>
       </div>
-    </Modal>
+    </>
   );
 }

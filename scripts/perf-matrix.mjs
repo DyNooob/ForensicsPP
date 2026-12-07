@@ -26,6 +26,7 @@
 // Usage:
 //   node scripts/perf-matrix.mjs                 # measure + diff vs baseline (no fail)
 //   node scripts/perf-matrix.mjs --write-baseline # measure + overwrite baseline
+//   node scripts/perf-matrix.mjs --write-baseline --from-dist=/path/to/published/web-build
 //   node scripts/perf-matrix.mjs --check          # measure + fail if over threshold
 //
 // Threshold (gzip growth allowed before --check fails) is configurable via
@@ -34,7 +35,7 @@
 import { build } from "vite";
 import { gzipSync } from "node:zlib";
 import { rmSync, readFileSync, writeFileSync, existsSync, statSync, readdirSync, mkdirSync } from "node:fs";
-import { join, relative, basename, dirname } from "node:path";
+import { join, relative, basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -46,6 +47,7 @@ const args = process.argv.slice(2);
 const WRITE_BASELINE = args.includes("--write-baseline");
 const CHECK = args.includes("--check");
 const THRESHOLD = Number(process.env.PERF_THRESHOLD ?? "0.15");
+const FROM_DIST = args.find(arg => arg.startsWith("--from-dist="))?.slice("--from-dist=".length);
 
 /** @param {string} p */
 function walkJs(p, out = []) {
@@ -59,15 +61,14 @@ function walkJs(p, out = []) {
   return out;
 }
 
-/** @param {string} file */
-function groupOf(file) {
+function groupOf(file, dist) {
   const name = basename(file);
-  const rel = relative(ROOT, file).replace(/\\/g, "/");
+  const rel = relative(dist, file).replace(/\\/g, "/");
   // CyberChef is a separately-shipped vendored iframe (public/cyberchef),
   // not part of the React app graph. Keep it in its own bucket so app-code
   // regressions stay visible and CyberChef version bumps are tracked alone.
-  if (rel.includes("/cyberchef/")) return "vendor:cyberchef";
-  const m = name.match(/vendor-([a-z0-9-]+)-/i);
+  if (rel.startsWith("cyberchef/")) return "vendor:cyberchef";
+  const m = name.match(/^vendor-(.+)-[\w-]{8}\.m?js$/i);
   if (m) return `vendor:${m[1].toLowerCase()}`;
   if (name.startsWith("index-")) return "entry";
   if (name.toLowerCase().includes("worker")) return "worker";
@@ -75,6 +76,10 @@ function groupOf(file) {
 }
 
 async function measure() {
+  if (FROM_DIST !== undefined) {
+    if (!WRITE_BASELINE || !FROM_DIST) throw new Error("--from-dist requires a directory and --write-baseline.");
+    return measureDistribution(resolve(FROM_DIST));
+  }
   rmSync(TMP_DIR, { recursive: true, force: true });
   mkdirSync(TMP_DIR, { recursive: true });
   await build({
@@ -86,8 +91,16 @@ async function measure() {
       reportCompressedSize: false,
     },
   });
+  return measureDistribution(TMP_DIR);
+}
 
-  const files = walkJs(TMP_DIR);
+function measureDistribution(dist) {
+  const html = readFileSync(join(dist, "index.html"), "utf8");
+  const version = /<meta name="version" content="([^"]+)"/.exec(html)?.[1];
+  if (!version || !/<script\b[^>]*\bsrc="(?:[^"]*\/)?assets\//.test(html)) {
+    throw new Error("Expected a web build with version metadata and external entry assets.");
+  }
+  const files = walkJs(dist);
   const groups = new Map();
   let totalRaw = 0;
   let totalGzip = 0;
@@ -99,17 +112,18 @@ async function measure() {
     const gzip = gzipSync(buf).length;
     totalRaw += raw;
     totalGzip += gzip;
-    const g = groupOf(file);
+    const g = groupOf(file, dist);
     const bucket = groups.get(g) ?? { raw: 0, gzip: 0, chunks: 0 };
     bucket.raw += raw;
     bucket.gzip += gzip;
     bucket.chunks += 1;
     groups.set(g, bucket);
-    largest.push({ file: relative(ROOT, file), raw, gzip });
+    largest.push({ file: relative(dist, file), raw, gzip });
   }
 
   largest.sort((a, b) => b.gzip - a.gzip);
   const metric = {
+    version,
     generatedAt: new Date().toISOString(),
     totalJsRaw: totalRaw,
     totalJsGzip: totalGzip,
@@ -131,7 +145,7 @@ function fmt(n) {
 }
 
 function print(metric) {
-  console.log(`\nPerf matrix — total JS ${fmt(metric.totalJsRaw)} raw / ${fmt(metric.totalJsGzip)} gzip, ${metric.chunks} chunks\n`);
+  console.log(`\nPerf matrix v${metric.version} — total JS ${fmt(metric.totalJsRaw)} raw / ${fmt(metric.totalJsGzip)} gzip, ${metric.chunks} chunks\n`);
   console.log("Group".padEnd(16), "chunks".padStart(7), "raw".padStart(10), "gzip".padStart(10));
   for (const [name, v] of Object.entries(metric.groups)) {
     console.log(name.padEnd(16), String(v.chunks).padStart(7), fmt(v.raw).padStart(10), fmt(v.gzip).padStart(10));
@@ -171,7 +185,7 @@ async function main() {
 
   if (baseline) {
     const dTotal = delta(metric.totalJsGzip, baseline.totalJsGzip);
-    console.log(`\nΔ total gzip vs baseline: ${dTotal == null ? "n/a" : (dTotal >= 0 ? "+" : "") + dTotal.toFixed(1) + "%"} (threshold ${(THRESHOLD * 100).toFixed(0)}%)`);
+    console.log(`\nΔ total gzip vs baseline${baseline.version ? ` v${baseline.version}` : ""}: ${dTotal == null ? "n/a" : (dTotal >= 0 ? "+" : "") + dTotal.toFixed(1) + "%"} (threshold ${(THRESHOLD * 100).toFixed(0)}%)`);
     const regressed = [];
     for (const [name, v] of Object.entries(metric.groups)) {
       const base = baseline.groups?.[name];

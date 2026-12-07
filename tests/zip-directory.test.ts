@@ -22,7 +22,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { strToU8, zipSync } from "fflate";
 import { inflateZipEntry } from "../src/features/archive/zipEntry";
-import { parseZipCentralDirectory, readZipDirectory, readZipEntryPayload, validateZipExpansion } from "../src/features/archive/zipDirectory";
+import { MAX_CLASSIC_ZIP_ENTRIES, parseZipCentralDirectory, readZipDirectory, readZipEntryPayload, validateZipExpansion } from "../src/features/archive/zipDirectory";
 
 function centralDirectoryFixture(compressed: number, uncompressed: number) {
   const name = new TextEncoder().encode("payload.bin");
@@ -95,5 +95,35 @@ describe("ZIP central-directory preflight", () => {
     expect(parseZipCentralDirectory(zip, 1)).toMatchObject({ skipped: 1, issue: "entry-limit" });
     zip[first.zip!.directoryOffset + 46 + first.name.length] = 0;
     expect(parseZipCentralDirectory(zip)).toMatchObject({ skipped: 1, issue: "malformed" });
+  });
+
+  it("lists all classic entry numbers while honoring the directory byte budget", async () => {
+    const entryWidth = 46 + 5;
+    const centralSize = MAX_CLASSIC_ZIP_ENTRIES * entryWidth;
+    const bytes = new Uint8Array(centralSize + 22);
+    const view = new DataView(bytes.buffer);
+    for (let index = 0; index < MAX_CLASSIC_ZIP_ENTRIES; index++) {
+      const cursor = index * entryWidth;
+      view.setUint32(cursor, 0x02014b50, true);
+      view.setUint16(cursor + 28, 5, true);
+      const name = String(index + 1).padStart(5, "0");
+      for (let digit = 0; digit < name.length; digit++) bytes[cursor + 46 + digit] = name.charCodeAt(digit);
+    }
+    view.setUint32(centralSize, 0x06054b50, true);
+    view.setUint16(centralSize + 8, MAX_CLASSIC_ZIP_ENTRIES, true);
+    view.setUint16(centralSize + 10, MAX_CLASSIC_ZIP_ENTRIES, true);
+    view.setUint32(centralSize + 12, centralSize, true);
+    const file = new Blob([bytes]);
+    const fullRead = vi.spyOn(file, "arrayBuffer");
+    const listing = await readZipDirectory(file, { maxEntries: MAX_CLASSIC_ZIP_ENTRIES });
+    expect(listing).toMatchObject({ skipped: 0, declaredEntries: 65_534 });
+    expect(listing?.issue).toBeUndefined();
+    expect(listing?.entries).toHaveLength(65_534);
+    expect(listing?.entries[2000].name).toBe("02001");
+    expect(listing?.entries.at(-1)?.name).toBe("65534");
+    const partial = await readZipDirectory(file, { maxEntries: MAX_CLASSIC_ZIP_ENTRIES, maxDirectoryBytes: entryWidth * 2 + 30 });
+    expect(partial).toMatchObject({ skipped: 65_532, issue: "directory-limit" });
+    expect(partial?.entries).toHaveLength(2);
+    expect(fullRead).not.toHaveBeenCalled();
   });
 });

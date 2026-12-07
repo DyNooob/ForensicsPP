@@ -31,6 +31,7 @@ function makeTriage(overrides: Partial<MemoryTriage> = {}): MemoryTriage {
     format: "Windows Minidump",
     rows: [],
     modules: [],
+    ranges: [],
     peHits: [],
     warnings: ["Memory triage parses Minidump metadata and performs bounded PE-header discovery; it is not a Volatility-compatible kernel object parser."],
     ...overrides

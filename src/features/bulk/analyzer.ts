@@ -39,6 +39,16 @@ export type BulkScanResult = {
   truncated: boolean;
   itemLimit: number;
 };
+export const MAX_BULK_FILES = 25;
+export type BulkBatchEntry =
+  | { path: string; size: number; result: BulkScanResult }
+  | { path: string; size: number; error: string };
+
+export function countBulkTypes(items: Iterable<BulkArtifact>): BulkScanResult["counts"] {
+  const counts: BulkScanResult["counts"] = {};
+  for (const item of items) counts[item.type] = (counts[item.type] ?? 0) + 1;
+  return counts;
+}
 export type BulkScanOptions = {
   signal?: AbortSignal;
   chunkSize?: number;
@@ -212,7 +222,5 @@ export async function scanBulkArtifacts(file: Blob, name: string, options: BulkS
   report(scannedBytes);
   signal?.throwIfAborted();
   items.sort(compareHits);
-  const counts: Record<string, number> = {};
-  for (const item of items) counts[item.type] = (counts[item.type] ?? 0) + 1;
-  return { name, size: file.size, scannedBytes, items, counts, truncated: firstOmitted !== undefined, itemLimit };
+  return { name, size: file.size, scannedBytes, items, counts: countBulkTypes(items), truncated: firstOmitted !== undefined, itemLimit };
 }

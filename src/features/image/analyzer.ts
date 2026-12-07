@@ -19,11 +19,21 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { decompressSync, strFromU8 } from "fflate";
-import type { BmpStructure, GifFrame, GifStructure, HeifStructure, ImageFinding, ImageFormatLayer, ImageInfo, JpegMarker, JpegStructure, PngChunkInfo, PngTextEntry, TiffEntry, TiffStructure, WebpChunk, WebpStructure } from "../../models";
-import { crc32, findEmbeddedFileSignatures, hexPreview, previewText, readAscii, shannonEntropy } from "../../utils/binary";
+import { strFromU8, unzlibSync } from "fflate";
+import type { GifFrame, GifStructure, ImageFinding, ImageFormatLayer, ImageInfo, ImagePixelScope, PngChunkInfo, PngTextEntry } from "../../models";
+import { findEmbeddedFileSignatures, hexPreview, previewText, readAscii, shannonEntropy } from "../../utils/binary";
+import { readZipEndRecord } from "../archive/zipDirectory";
 import { formatBytes } from "../../utils/files";
-import { inspectHeif } from "./heif";
+import { inspectHeif, parseHeifStructure, sniffHeifMime } from "./heif";
+import { inspectIsoMedia } from "../isobmff/media";
+import { inspectOgg } from "../ogg/framing";
+import { inspectFlac } from "../flac/framing";
+import { gifColorTableBytes, isWebp, walkGif, walkJpeg, walkWebp } from "./boundaries";
+import { getBmpLogicalEnd, guessBmpDimensions, parseBmpStructure } from "./bmp";
+import { buildPngChunk } from "../png/encode";
+import { guessTiffDimensions, parseTiffStructure } from "./tiff";
+import { parseJpegStructure } from "./jpeg";
+import { guessWebpDimensions, parseWebpStructure } from "./webp";
 import { pngChunkSeverity, knownPngChunks, parsePngFile, pngCriticalChunks } from "../png/parser";
 
 const imageObjectUrls = new Set<string>();
@@ -34,9 +44,12 @@ function imageMetadataFieldCount(metadata: ImageMetadata) {
   return typeof metadata === "number" ? metadata : Object.keys(metadata).length;
 }
 
-function revokeImageObjectUrls() {
-  imageObjectUrls.forEach((url) => URL.revokeObjectURL(url));
-  imageObjectUrls.clear();
+function revokeImageObjectUrls(keep?: string) {
+  for (const url of imageObjectUrls) {
+    if (url === keep) continue;
+    URL.revokeObjectURL(url);
+    imageObjectUrls.delete(url);
+  }
 }
 
 function bytesToDataUrl(bytes: Uint8Array, type: string) {
@@ -57,24 +70,6 @@ function bytesToDataUrl(bytes: Uint8Array, type: string) {
   });
 }
 
-function findJpegEnd(bytes: Uint8Array) {
-  for (let index = bytes.length - 2; index >= 0; index -= 1) {
-    if (bytes[index] === 0xff && bytes[index + 1] === 0xd9) return index + 2;
-  }
-  return -1;
-}
-
-function findGifEnd(bytes: Uint8Array) {
-  const index = bytes.lastIndexOf(0x3b);
-  return index >= 0 ? index + 1 : -1;
-}
-
-function findBmpEnd(bytes: Uint8Array) {
-  if (bytes.length < 6 || bytes[0] !== 0x42 || bytes[1] !== 0x4d) return -1;
-  const size = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(2, true);
-  return size >= 14 && size <= bytes.length ? size : -1;
-}
-
 function findPngEnd(bytes: Uint8Array) {
   try {
     const parsed = parsePngFile(bytes);
@@ -90,21 +85,21 @@ function detectImageFormat(bytes: Uint8Array, fileType: string) {
   if (head.startsWith("89 50 4E 47 0D 0A 1A 0A")) return "PNG";
   if (head.startsWith("FF D8 FF")) return "JPEG";
   if (readAscii(bytes, 0, 6) === "GIF87a" || readAscii(bytes, 0, 6) === "GIF89a") return "GIF";
-  if (readAscii(bytes, 0, 4) === "RIFF" && readAscii(bytes, 8, 4) === "WEBP") return "WEBP";
+  if (isWebp(bytes)) return "WEBP";
   if (head.startsWith("42 4D")) return "BMP";
   if (head.startsWith("49 49 2A 00") || head.startsWith("4D 4D 00 2A")) return "TIFF";
-  if (readAscii(bytes, 4, 4) === "ftyp" && inspectHeif(bytes).isHeif) return "HEIF/AVIF";
+  if (sniffHeifMime(bytes) || /^image\/(?:heic|heif|avif)(?:-sequence)?$/i.test(fileType)) return "HEIF/AVIF";
   return fileType || "unknown";
 }
 
-function imageMimeForFormat(format: string, fallback = "application/octet-stream") {
+function imageMimeForFormat(format: string, fallback = "application/octet-stream", bytes?: Uint8Array) {
   if (format === "JPEG") return "image/jpeg";
   if (format === "PNG") return "image/png";
   if (format === "GIF") return "image/gif";
   if (format === "WEBP") return "image/webp";
   if (format === "BMP") return "image/bmp";
   if (format === "TIFF") return "image/tiff";
-  if (format === "HEIF/AVIF") return "image/heif";
+  if (format === "HEIF/AVIF") return (bytes && sniffHeifMime(bytes)) || (/^image\/(?:heic|heif|avif)(?:-sequence)?$/i.test(fallback) ? fallback : "image/heif");
   return fallback;
 }
 
@@ -115,21 +110,20 @@ function imageExtensionForMime(mime: string, fallback = "bin") {
   if (/webp/i.test(mime)) return "webp";
   if (/bmp/i.test(mime)) return "bmp";
   if (/tiff?/i.test(mime)) return "tiff";
-  if (/hei[cf]|avif/i.test(mime)) return "heif";
+  if (/avif/i.test(mime)) return "avif";
+  if (/heic/i.test(mime)) return "heic";
+  if (/heif/i.test(mime)) return "heif";
   return fallback;
 }
 
 function getImageLogicalEnd(bytes: Uint8Array, format: string) {
   if (format === "PNG") return findPngEnd(bytes);
-  if (format === "JPEG") return findJpegEnd(bytes);
-  if (format === "GIF") return findGifEnd(bytes);
-  if (format === "WEBP" && bytes.length >= 12) {
-    const size = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(4, true) + 8;
-    return size <= bytes.length ? size : -1;
-  }
-  if (format === "BMP") return findBmpEnd(bytes);
+  if (format === "JPEG") return walkJpeg(bytes).end;
+  if (format === "GIF") return walkGif(bytes).end;
+  if (format === "WEBP") return walkWebp(bytes).end;
+  if (format === "BMP") return getBmpLogicalEnd(bytes);
   if (format === "HEIF/AVIF" && bytes.length >= 8) {
-    return inspectHeif(bytes).logicalEnd;
+    return inspectHeif(bytes, false).logicalEnd;
   }
   return -1;
 }
@@ -184,25 +178,13 @@ function emptyImageChannels(src: string): ImageInfo["channelDataUrls"] {
 
 function guessImageDimensions(bytes: Uint8Array, format: string) {
   try {
-    if (format === "HEIF/AVIF") { const { width, height } = inspectHeif(bytes); return { width, height }; }
+    if (format === "HEIF/AVIF") { const { width, height } = inspectHeif(bytes, false); return { width, height }; }
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     if (format === "PNG" && bytes.length >= 24) return { width: view.getUint32(16), height: view.getUint32(20) };
     if (format === "GIF" && bytes.length >= 10) return { width: view.getUint16(6, true), height: view.getUint16(8, true) };
-    if (format === "BMP" && bytes.length >= 26) return { width: Math.abs(view.getInt32(18, true)), height: Math.abs(view.getInt32(22, true)) };
-    if (format === "WEBP" && readAscii(bytes, 0, 4) === "RIFF") {
-      let offset = 12;
-      while (offset + 8 <= bytes.length) {
-        const type = readAscii(bytes, offset, 4);
-        const size = view.getUint32(offset + 4, true);
-        if (type === "VP8X" && offset + 18 <= bytes.length) {
-          return {
-            width: 1 + bytes[offset + 12] + (bytes[offset + 13] << 8) + (bytes[offset + 14] << 16),
-            height: 1 + bytes[offset + 15] + (bytes[offset + 16] << 8) + (bytes[offset + 17] << 16)
-          };
-        }
-        offset += 8 + size + (size % 2);
-      }
-    }
+    if (format === "BMP") return guessBmpDimensions(bytes);
+    if (format === "TIFF") return guessTiffDimensions(bytes);
+    if (format === "WEBP") return guessWebpDimensions(bytes);
     if (format === "JPEG" && bytes[0] === 0xff && bytes[1] === 0xd8) {
       let offset = 2;
       while (offset + 9 < bytes.length) {
@@ -225,24 +207,13 @@ function guessImageDimensions(bytes: Uint8Array, format: string) {
   return { width: 0, height: 0 };
 }
 
-function imageAnalysisDimensions(width: number, height: number, maxPixels = 2_000_000) {
-  const pixels = Math.max(1, width * height);
-  const scale = pixels > maxPixels ? Math.sqrt(maxPixels / pixels) : 1;
-  return {
-    width: Math.max(1, Math.round(width * scale)),
-    height: Math.max(1, Math.round(height * scale)),
-    scale
-  };
-}
-
-function buildPngChunk(type: string, data: Uint8Array) {
-  const output = new Uint8Array(12 + data.length);
-  const view = new DataView(output.buffer);
-  view.setUint32(0, data.length);
-  for (let index = 0; index < 4; index += 1) output[4 + index] = type.charCodeAt(index);
-  output.set(data, 8);
-  view.setUint32(8 + data.length, crc32(output.slice(4, 8 + data.length)));
-  return output;
+function topLeftPixelScope(image: HTMLImageElement, maxPixels: number, maxEdge = Infinity): ImagePixelScope {
+  const sourceWidth = image.naturalWidth;
+  const sourceHeight = image.naturalHeight;
+  if (!sourceWidth || !sourceHeight) throw new Error("Image pixels are not available");
+  const width = Math.min(sourceWidth, maxPixels, maxEdge);
+  const height = Math.min(sourceHeight, Math.floor(maxPixels / width), maxEdge);
+  return { width, height, sourceWidth, sourceHeight };
 }
 
 function concatBytes(parts: Uint8Array[]) {
@@ -296,11 +267,7 @@ function findImageSignatureOffset(bytes: Uint8Array) {
       if (offset + signature.bytes.length > bytes.length) continue;
       if (!signature.bytes.every((byte, index) => bytes[offset + index] === byte)) continue;
       if (signature.format === "WEBP" && readAscii(bytes, offset + 8, 4) !== "WEBP") continue;
-      if (signature.format === "BMP") {
-        if (offset + 6 > bytes.length) continue;
-        const declaredSize = new DataView(bytes.buffer, bytes.byteOffset + offset, bytes.byteLength - offset).getUint32(2, true);
-        if (declaredSize < 14 || offset + declaredSize > bytes.length) continue;
-      }
+      if (signature.format === "BMP" && getBmpLogicalEnd(bytes, offset) < 0) continue;
       return { offset, format: signature.format };
     }
   }
@@ -309,25 +276,19 @@ function findImageSignatureOffset(bytes: Uint8Array) {
 
 function buildImageRepairCandidates(bytes: Uint8Array, format: string) {
   const candidates: Array<{ label: string; bytes: Uint8Array; mime: string; note: string }> = [];
-  const embeddedImage = findImageSignatureOffset(bytes);
-  if (embeddedImage) {
-    candidates.push({
-      label: `Removed ${embeddedImage.offset} leading byte(s) before ${embeddedImage.format} signature`,
-      bytes: bytes.slice(embeddedImage.offset),
-      mime: imageMimeForFormat(embeddedImage.format),
-      note: `Found a ${embeddedImage.format} signature at offset ${embeddedImage.offset}; created a display candidate by removing leading bytes before the signature.`
-    });
-  }
-  const logicalEnd = getImageLogicalEnd(bytes, format);
+  const boundary = format === "JPEG" ? walkJpeg(bytes) : format === "GIF" ? walkGif(bytes) : undefined;
+  const logicalEnd = boundary?.end ?? getImageLogicalEnd(bytes, format);
   if (logicalEnd > 0 && logicalEnd < bytes.length) {
     candidates.push({
       label: "Trimmed at logical image end",
       bytes: bytes.slice(0, logicalEnd),
-      mime: imageMimeForFormat(format),
-      note: `Removed ${formatBytes(bytes.length - logicalEnd)} after the logical ${format} end marker.`
+      mime: imageMimeForFormat(format, undefined, bytes),
+      note: format === "HEIF/AVIF"
+        ? `Removed ${formatBytes(bytes.length - logicalEnd)} after the last complete HEIF box.`
+        : `Removed ${formatBytes(bytes.length - logicalEnd)} after the logical ${format} end marker.`
     });
   }
-  if (format === "JPEG" && logicalEnd < 0 && bytes.length > 2 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+  if (format === "JPEG" && boundary?.canAppendEnd && bytes.length > 2) {
     candidates.push({
       label: "Appended JPEG EOI marker",
       bytes: concatBytes([bytes, new Uint8Array([0xff, 0xd9])]),
@@ -335,7 +296,7 @@ function buildImageRepairCandidates(bytes: Uint8Array, format: string) {
       note: "Added a missing JPEG EOI marker (FF D9) so decoders can attempt to display the remaining scan data."
     });
   }
-  if (format === "GIF" && logicalEnd < 0 && readAscii(bytes, 0, 3) === "GIF") {
+  if (format === "GIF" && boundary?.canAppendEnd) {
     candidates.push({
       label: "Appended GIF trailer",
       bytes: concatBytes([bytes, new Uint8Array([0x3b])]),
@@ -351,20 +312,20 @@ function buildImageRepairCandidates(bytes: Uint8Array, format: string) {
       note: "Added a fresh PNG IEND chunk so decoders can attempt to display a PNG that appears truncated before its logical end."
     });
   }
+  const embeddedImage = format === "HEIF/AVIF" && sniffHeifMime(bytes) ? null : findImageSignatureOffset(bytes);
+  if (embeddedImage) {
+    candidates.push({
+      label: `Removed ${embeddedImage.offset} leading byte(s) before ${embeddedImage.format} signature`,
+      bytes: bytes.slice(embeddedImage.offset),
+      mime: imageMimeForFormat(embeddedImage.format),
+      note: `Found a ${embeddedImage.format} signature at offset ${embeddedImage.offset}; created a display candidate by removing leading bytes before the signature.`
+    });
+  }
   return candidates;
 }
 
-function decodeBitsToText(bits: number[], bitOrder: "msb" | "lsb", maxChars: number) {
-  const bytes: number[] = [];
-  for (let index = 0; index + 7 < bits.length && bytes.length < maxChars; index += 8) {
-    let value = 0;
-    for (let bit = 0; bit < 8; bit += 1) {
-      if (bitOrder === "msb") value = (value << 1) | bits[index + bit];
-      else value |= bits[index + bit] << bit;
-    }
-    bytes.push(value);
-  }
-  const text = new TextDecoder().decode(new Uint8Array(bytes)).replace(/\u0000/g, "");
+function previewLsbText(bytes: Uint8Array, maxChars: number) {
+  const text = new TextDecoder().decode(bytes).replace(/\u0000/g, "");
   const printable = text.match(/[\t\n\r -~\u00a0-\uffff]/g)?.join("") ?? "";
   const asciiPrintable = text.match(/[\t\n\r -~]/g)?.join("") ?? "";
   const printableRatio = text.length ? printable.length / text.length : 0;
@@ -393,16 +354,10 @@ function extractLsbCandidatesFromImageData(source: ImagePixelData, maxChars = 40
   ];
   const candidates: Array<{ mode: string; text: string }> = [];
   const seen = new Set<string>();
-  const maxPixels = Math.min(source.width * source.height, Math.ceil((maxChars * 8) / 3) + 4096);
   for (const channelSet of channelSets) {
     for (const bitPlane of [0, 1] as const) {
-      const bits: number[] = [];
-      for (let pixel = 0; pixel < maxPixels; pixel += 1) {
-        const base = pixel * 4;
-        for (const channel of channelSet.indexes) bits.push((source.data[base + channel] >> bitPlane) & 1);
-      }
       for (const order of ["msb", "lsb"] as const) {
-        const text = decodeBitsToText(bits, order, maxChars);
+        const text = previewLsbText(buildLsbByteStream(source, channelSet.indexes, bitPlane, order, maxChars), maxChars);
         const normalized = text.replace(/\s+/g, " ").slice(0, 200);
         if (text && !seen.has(normalized)) {
           seen.add(normalized);
@@ -415,7 +370,7 @@ function extractLsbCandidatesFromImageData(source: ImagePixelData, maxChars = 40
 }
 
 function payloadMetaForSignature(label: string) {
-  const normalized = label.replace(/^Trailer\s+/i, "").replace(/^PNG chunk\s+/i, "").replace(/^LSB .*? (ZIP empty|ZIP spanned|ZIP|RAR|7z|PDF|EXE\/DLL|ELF|SQLite|OLE|PNG|JPEG|GIF|WEBP|BMP|TIFF|ISO BMFF \/ MP4)$/i, "$1");
+  const normalized = label.replace(/^Trailer\s+/i, "").replace(/^PNG chunk\s+/i, "").replace(/^LSB .*? (ZIP empty|ZIP spanned|ZIP|RAR|7z|PDF|EXE\/DLL|ELF|SQLite|OLE|PNG|JPEG|GIF|WEBP|BMP|TIFF|HEIF|HEIC|AVIF|Ogg|FLAC|ISO BMFF \/ MP4)$/i, "$1");
   const map: Record<string, { extension: string; mime: string }> = {
     ZIP: { extension: "zip", mime: "application/zip" },
     "ZIP empty": { extension: "zip", mime: "application/zip" },
@@ -433,6 +388,11 @@ function payloadMetaForSignature(label: string) {
     WEBP: { extension: "webp", mime: "image/webp" },
     BMP: { extension: "bmp", mime: "image/bmp" },
     TIFF: { extension: "tiff", mime: "image/tiff" },
+    HEIF: { extension: "heif", mime: "image/heif" },
+    HEIC: { extension: "heic", mime: "image/heic" },
+    AVIF: { extension: "avif", mime: "image/avif" },
+    Ogg: { extension: "ogg", mime: "application/ogg" },
+    FLAC: { extension: "flac", mime: "audio/flac" },
     "ISO BMFF / MP4": { extension: "mp4", mime: "video/mp4" }
   };
   return map[normalized] ?? { extension: "bin", mime: "application/octet-stream" };
@@ -442,19 +402,17 @@ function inferPayloadLabel(bytes: Uint8Array) {
   return findEmbeddedFileSignatures(bytes, 0)[0]?.label ?? "Binary";
 }
 
-function normalizedEmbeddedOffset(label: string, offset: number) {
-  if (label === "ISO BMFF / MP4" && offset >= 4) return offset - 4;
-  return offset;
-}
-
 function findZipEnd(bytes: Uint8Array) {
-  for (let offset = bytes.length - 22; offset >= 0 && offset > bytes.length - 65580; offset -= 1) {
-    if (bytes[offset] === 0x50 && bytes[offset + 1] === 0x4b && bytes[offset + 2] === 0x05 && bytes[offset + 3] === 0x06) {
-      if (offset + 22 > bytes.length) continue;
-      const commentLength = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint16(offset + 20, true);
-      const end = offset + 22 + commentLength;
-      if (end <= bytes.length) return end;
+  // Embedded archives can be followed by the rest of the image or bit stream.
+  for (let marker = bytes.indexOf(0x50); marker >= 0 && marker + 22 <= bytes.length; marker = bytes.indexOf(0x50, marker + 1)) {
+    if (bytes[marker + 1] !== 0x4b || bytes[marker + 2] !== 0x05 || bytes[marker + 3] !== 0x06) continue;
+    const end = readZipEndRecord(bytes, marker, 0, bytes.length);
+    if (!end || end.archiveOffset !== 0) continue;
+    if (!end.declaredEntries) {
+      if (marker === 0) return end.endOffset;
+      continue;
     }
+    if (end.directoryOffset >= 30 && readAscii(bytes, end.directoryOffset, 4) === "PK\x01\x02") return end.endOffset;
   }
   return -1;
 }
@@ -471,53 +429,72 @@ function findPdfEnd(bytes: Uint8Array) {
   return -1;
 }
 
-function findRiffEnd(bytes: Uint8Array, expectedType = "") {
-  if (bytes.length < 12 || readAscii(bytes, 0, 4) !== "RIFF") return -1;
-  if (expectedType && readAscii(bytes, 8, 4) !== expectedType) return -1;
-  const size = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(4, true) + 8;
-  return size >= 12 && size <= bytes.length ? size : -1;
+function payloadEnd(label: string, bytes: Uint8Array) {
+  const normalized = label.replace(/^Trailer\s+/i, "").replace(/^LSB .*? (ZIP empty|ZIP spanned|ZIP|RAR|7z|PDF|EXE\/DLL|ELF|SQLite|OLE|PNG|JPEG|GIF|WEBP|BMP|TIFF|HEIF|HEIC|AVIF|Ogg|FLAC|ISO BMFF \/ MP4)$/i, "$1");
+  let end = -1;
+  if (normalized === "PNG") end = findPngEnd(bytes);
+  if (normalized === "JPEG") end = walkJpeg(bytes).end;
+  if (normalized === "GIF") end = walkGif(bytes).end;
+  if (normalized === "WEBP") end = walkWebp(bytes).end;
+  if (normalized === "BMP") end = getBmpLogicalEnd(bytes);
+  if (normalized === "ZIP" || normalized === "ZIP empty" || normalized === "ZIP spanned") end = findZipEnd(bytes);
+  if (normalized === "PDF") end = findPdfEnd(bytes);
+  if (["HEIF", "HEIC", "AVIF"].includes(normalized)) end = inspectHeif(bytes, false).logicalEnd;
+  if (normalized === "Ogg") {
+    const ogg = inspectOgg(bytes, 0, true);
+    if (ogg?.extent === "structural") end = ogg.size;
+  }
+  if (normalized === "FLAC") {
+    const flac = inspectFlac(bytes);
+    if (flac?.extent === "structural") end = flac.size;
+  }
+  if (normalized === "ISO BMFF / MP4") {
+    const media = inspectIsoMedia(bytes);
+    if (media?.extent === "structural") end = media.size;
+  }
+  return end;
 }
 
 function carvePayloadBytes(label: string, bytes: Uint8Array) {
-  const normalized = label.replace(/^Trailer\s+/i, "").replace(/^LSB .*? (ZIP empty|ZIP spanned|ZIP|RAR|7z|PDF|EXE\/DLL|ELF|SQLite|OLE|PNG|JPEG|GIF|WEBP|BMP|TIFF|ISO BMFF \/ MP4)$/i, "$1");
-  let end = -1;
-  if (normalized === "PNG") end = findPngEnd(bytes);
-  if (normalized === "JPEG") end = findJpegEnd(bytes);
-  if (normalized === "GIF") end = findGifEnd(bytes);
-  if (normalized === "WEBP") end = findRiffEnd(bytes, "WEBP");
-  if (normalized === "BMP") end = findBmpEnd(bytes);
-  if (normalized === "ZIP" || normalized === "ZIP empty" || normalized === "ZIP spanned" || normalized === "OLE") end = findZipEnd(bytes);
-  if (normalized === "PDF") end = findPdfEnd(bytes);
-  if (normalized === "ISO BMFF / MP4" && bytes.length >= 8) {
-    const size = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0);
-    end = size >= 8 && size <= bytes.length ? size : -1;
-  }
+  const end = payloadEnd(label, bytes);
   return end > 0 ? bytes.subarray(0, end) : bytes;
 }
 
-function collectHiddenPayloads(bytes: Uint8Array, logicalEnd: number, trailer: Uint8Array, embeddedHits: Array<{ label: string; offset: number }>) {
+function collectHiddenPayloads(bytes: Uint8Array, container: ReturnType<typeof inspectImageContainerBytes>) {
   const payloads: ImageInfo["hiddenPayloads"] = [];
   const addPayload = (label: string, source: string, offset: number, payloadBytes: Uint8Array) => {
     if (!payloadBytes.length) return;
-    const carvedBytes = carvePayloadBytes(label, payloadBytes);
-    if (payloads.some((item) => item.source === source && item.offset === offset && item.size === carvedBytes.length)) return;
+    if (payloads.some((item) => item.source === source && item.offset === offset && item.size === payloadBytes.length)) return;
     const meta = payloadMetaForSignature(label);
     payloads.push({
       label,
       source,
       offset,
-      size: carvedBytes.length,
+      offsetBasis: "file",
+      size: payloadBytes.length,
       extension: meta.extension,
       mime: meta.mime,
-      preview: previewText(carvedBytes, 4096),
-      bytes: carvedBytes
+      preview: previewText(payloadBytes, 4096),
+      bytes: payloadBytes
     });
   };
-  if (trailer.length && logicalEnd >= 0) addPayload(`Trailer ${inferPayloadLabel(trailer)}`, "Container trailer", logicalEnd, trailer);
+  const { trailer, logicalEnd, trailerHits, embeddedHits } = container;
+  if (trailer.length && logicalEnd >= 0) {
+    const candidates = trailerHits.flatMap(({ label, offset }) => {
+      const end = payloadEnd(label, trailer.subarray(offset));
+      return end > 0 ? [{ label, start: offset, end: offset + end }] : [];
+    });
+    const whole = candidates.find(({ start, end }) => start === 0 && end === trailer.length);
+    addPayload(`Trailer ${whole?.label ?? "Binary"}`, "Container trailer", logicalEnd, trailer);
+    for (const { label, start, end } of candidates) {
+      if (start === 0 && end === trailer.length) continue;
+      addPayload(label, "Embedded in trailer", logicalEnd + start, trailer.subarray(start, end));
+    }
+  }
   for (const hit of embeddedHits.slice(0, 12)) {
-    const offset = normalizedEmbeddedOffset(hit.label, hit.offset);
+    const offset = hit.offset;
     if (offset <= 16) continue;
-    addPayload(hit.label, "Embedded container bytes", offset, bytes.subarray(offset));
+    addPayload(hit.label, "Embedded container bytes", offset, carvePayloadBytes(hit.label, bytes.subarray(offset)));
   }
   return payloads;
 }
@@ -537,6 +514,7 @@ function collectPngChunkPayloads(bytes: Uint8Array, chunks: PngChunkInfo[]) {
       label,
       source: `PNG ancillary chunk ${chunk.type}`,
       offset: chunk.dataOffset,
+      offsetBasis: "file",
       size: carvedBytes.length,
       extension: meta.extension,
       mime: meta.mime,
@@ -548,11 +526,12 @@ function collectPngChunkPayloads(bytes: Uint8Array, chunks: PngChunkInfo[]) {
 }
 
 function buildLsbByteStream(source: ImagePixelData, channelIndexes: number[], bitPlane: number, bitOrder: "msb" | "lsb", maxBytes = 262_144) {
-  const bitLimit = Math.min(source.width * source.height * channelIndexes.length, maxBytes * 8);
-  const bytes: number[] = [];
+  const byteLimit = Math.min(Math.floor(source.width * source.height * channelIndexes.length / 8), maxBytes);
+  const bytes = new Uint8Array(byteLimit);
   let value = 0;
   let bitCount = 0;
-  for (let pixel = 0; pixel < source.width * source.height && bitCount < bitLimit; pixel += 1) {
+  let byteIndex = 0;
+  for (let pixel = 0; byteIndex < byteLimit; pixel += 1) {
     const base = pixel * 4;
     for (const channel of channelIndexes) {
       const bit = (source.data[base + channel] >> bitPlane) & 1;
@@ -560,13 +539,13 @@ function buildLsbByteStream(source: ImagePixelData, channelIndexes: number[], bi
       else value |= bit << (bitCount % 8);
       bitCount += 1;
       if (bitCount % 8 === 0) {
-        bytes.push(value);
+        bytes[byteIndex++] = value;
         value = 0;
-        if (bytes.length >= maxBytes) return new Uint8Array(bytes);
+        if (byteIndex === byteLimit) return bytes;
       }
     }
   }
-  return new Uint8Array(bytes);
+  return bytes;
 }
 
 function collectLsbPayloadsFromImageData(source: ImagePixelData) {
@@ -585,16 +564,17 @@ function collectLsbPayloadsFromImageData(source: ImagePixelData) {
         const hits = findEmbeddedFileSignatures(stream, 0);
         for (const hit of hits.slice(0, 3)) {
           if (hit.offset > 4096) continue;
-        const label = `LSB ${mode.label} bit ${bitPlane} ${bitOrder.toUpperCase()} ${hit.label}`;
-        const payloadOffset = normalizedEmbeddedOffset(hit.label, hit.offset);
-        const payloadBytes = carvePayloadBytes(hit.label, stream.slice(payloadOffset));
-        if (payloads.some((item) => item.label === label && item.offset === payloadOffset)) continue;
-        const meta = payloadMetaForSignature(hit.label);
-        payloads.push({
-          label,
-          source: `LSB byte stream (${mode.label} bit ${bitPlane} ${bitOrder.toUpperCase()})`,
-          offset: payloadOffset,
-          size: payloadBytes.length,
+          const label = `LSB ${mode.label} bit ${bitPlane} ${bitOrder.toUpperCase()} ${hit.label}`;
+          const payloadOffset = hit.offset;
+          const payloadBytes = carvePayloadBytes(hit.label, stream.slice(payloadOffset));
+          if (payloads.some((item) => item.label === label && item.offset === payloadOffset)) continue;
+          const meta = payloadMetaForSignature(hit.label);
+          payloads.push({
+            label,
+            source: `LSB byte stream (${mode.label} bit ${bitPlane} ${bitOrder.toUpperCase()})`,
+            offset: payloadOffset,
+            offsetBasis: "lsb-stream",
+            size: payloadBytes.length,
             extension: meta.extension,
             mime: meta.mime,
             preview: previewText(payloadBytes, 4096),
@@ -605,6 +585,13 @@ function collectLsbPayloadsFromImageData(source: ImagePixelData) {
     }
   }
   return payloads.slice(0, 12);
+}
+
+type FilePayloadDescriptor = Omit<ImageInfo["hiddenPayloads"][number], "bytes">;
+
+function describeImagePayload(payload: Pick<FilePayloadDescriptor, "label" | "offset" | "offsetBasis">) {
+  const offset = `0x${payload.offset.toString(16).toUpperCase()}`;
+  return `${payload.label} @ ${payload.offsetBasis === "lsb-stream" ? "LSB stream" : "file"} ${offset}`;
 }
 
 function loadBrowserImage(src: string) {
@@ -619,24 +606,23 @@ function loadBrowserImage(src: string) {
 function readUint16Le(bytes: Uint8Array, offset: number) {
   return bytes[offset] | (bytes[offset + 1] << 8);
 }
-function readUint16Be(bytes: Uint8Array, offset: number) {
-  return (bytes[offset] << 8) | bytes[offset + 1];
-}
-function readUint32Le(bytes: Uint8Array, offset: number) {
-  return (bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0;
-}
+const IMAGE_STRUCTURE_LIMIT = 512;
+const GIF_FRAME_INDEX_LIMIT = 10_000;
+const IMAGE_COMMENT_BYTES = 4096;
 
-function gifReadSubBlocks(bytes: Uint8Array, offset: number): { bytes: number[]; next: number } {
-  let cursor = offset;
-  const out: number[] = [];
-  while (cursor < bytes.length) {
-    const size = bytes[cursor];
-    cursor += 1;
-    if (size === 0) break;
-    for (let index = 0; index < size && cursor < bytes.length; index += 1) out.push(bytes[cursor + index]);
-    cursor += size;
+function readGifComment(bytes: Uint8Array, offset: number, end: number) {
+  const buffer = new Uint8Array(Math.min(end - offset, IMAGE_COMMENT_BYTES));
+  let size = 0;
+  for (let cursor = offset; cursor < end;) {
+    const length = bytes[cursor++];
+    if (length === 0) break;
+    const count = Math.min(length, buffer.length - size);
+    buffer.set(bytes.subarray(cursor, cursor + count), size);
+    size += count;
+    if (count < length) return `${new TextDecoder().decode(buffer.subarray(0, size), { stream: true })}…`;
+    cursor += length;
   }
-  return { bytes: out, next: cursor };
+  return new TextDecoder().decode(buffer.subarray(0, size));
 }
 
 function parseGifStructure(bytes: Uint8Array): { rows: Array<[string, string]>; findings: ImageFinding[]; gif: GifStructure } {
@@ -645,375 +631,110 @@ function parseGifStructure(bytes: Uint8Array): { rows: Array<[string, string]>; 
   const version = readAscii(bytes, 0, 6);
   const screenWidth = readUint16Le(bytes, 6);
   const screenHeight = readUint16Le(bytes, 8);
-  const packed = bytes[10];
-  const gctFlag = (packed & 0x80) !== 0;
-  const gctSize = gctFlag ? 2 << (packed & 0x07) : 0;
-  const backgroundIndex = bytes[11];
-  const aspect = bytes[12];
-  let cursor = 13;
-  if (gctFlag) cursor += gctSize * 3;
+  const globalColorTableSize = gifColorTableBytes(bytes[10]) / 3;
   const disposalNames = ["unspecified", "leave-in-place", "restore-background", "restore-previous", "4", "5", "6", "7"];
   const frames: GifFrame[] = [];
   const comments: string[] = [];
   const applicationExtensions: string[] = [];
   let loopCount: number | null = null;
-  let pendingGce: { disposal: number; transparentFlag: boolean; transparentIndex: number; delay: number } | null = null;
-  let frameIndex = 0;
-  while (cursor < bytes.length) {
-    const block = bytes[cursor];
-    if (block === 0x3b) { cursor += 1; break; }
-    if (block === 0x21) {
-      const label = bytes[cursor + 1];
+  let pendingControl: { offset: number; disposal: number; transparentFlag: boolean; transparentIndex: number; delay: number } | null = null;
+  let frameCount = 0;
+  let durationCentiseconds = 0;
+  let commentCount = 0;
+  let extensionCount = 0;
+  let minDelay = Infinity;
+  let maxDelay = 0;
+  let zeroDelayFrames = 0;
+  let usedTransparency = false;
+  const disposals = new Set<string>();
+  const { end: logicalEnd } = walkGif(bytes, 0, (kind, offset, blocks, end) => {
+    if (kind === "extension") {
+      const label = bytes[offset + 1];
       if (label === 0xf9) {
-        const gpacked = bytes[cursor + 3];
-        pendingGce = {
-          disposal: (gpacked >> 2) & 0x07,
-          transparentFlag: (gpacked & 0x01) !== 0,
-          transparentIndex: bytes[cursor + 6],
-          delay: readUint16Le(bytes, cursor + 4)
+        const packed = bytes[offset + 3];
+        pendingControl = {
+          offset,
+          disposal: (packed >> 2) & 7,
+          transparentFlag: Boolean(packed & 1),
+          transparentIndex: bytes[offset + 6],
+          delay: readUint16Le(bytes, offset + 4)
         };
-        cursor += 8;
-      } else if (label === 0xfe) {
-        const sub = gifReadSubBlocks(bytes, cursor + 2);
-        const text = new TextDecoder().decode(new Uint8Array(sub.bytes));
-        if (text) comments.push(text);
-        cursor = sub.next;
+      } else if (label === 0xfe && bytes[blocks] !== 0) {
+        commentCount += 1;
+        if (comments.length < IMAGE_STRUCTURE_LIMIT) comments.push(readGifComment(bytes, blocks, end));
       } else if (label === 0xff) {
-        const blockSize = bytes[cursor + 2];
-        const appId = readAscii(bytes, cursor + 3, Math.min(blockSize, 11));
-        const sub = gifReadSubBlocks(bytes, cursor + 3 + blockSize);
-        applicationExtensions.push(appId.trim());
-        if (/NETSCAPE/i.test(appId)) {
-          const lb = bytes.subarray(cursor + 3 + blockSize, cursor + 3 + blockSize + 3);
-          if (lb.length >= 3 && lb[0] === 0x03 && lb[1] === 0x01) loopCount = readUint16Le(lb, 2);
+        const appId = readAscii(bytes, blocks + 1, 11);
+        extensionCount += 1;
+        if (applicationExtensions.length < IMAGE_STRUCTURE_LIMIT) applicationExtensions.push(appId.trim());
+        const appBlocks = blocks + 12;
+        if (/NETSCAPE/i.test(appId) && appBlocks + 4 < end && bytes[appBlocks] === 3 && bytes[appBlocks + 1] === 1) {
+          loopCount = readUint16Le(bytes, appBlocks + 2);
         }
-        cursor = sub.next;
-      } else {
-        cursor = gifReadSubBlocks(bytes, cursor + 2).next;
+      } else if (label === 0x01) {
+        pendingControl = null; // A plain-text extension consumes the graphic control block.
       }
-    } else if (block === 0x2c) {
-      const left = readUint16Le(bytes, cursor + 1);
-      const top = readUint16Le(bytes, cursor + 3);
-      const width = readUint16Le(bytes, cursor + 5);
-      const height = readUint16Le(bytes, cursor + 7);
-      const ipacked = bytes[cursor + 9];
-      const lctFlag = (ipacked & 0x80) !== 0;
-      const lctSize = 2 << (ipacked & 0x07);
-      cursor += 10;
-      if (lctFlag) cursor += lctSize * 3;
-      const gce = pendingGce;
-      frames.push({
-        index: frameIndex,
-        left, top, width, height,
-        disposalMethod: gce ? disposalNames[gce.disposal] ?? `code ${gce.disposal}` : "n/a",
-        transparentFlag: gce ? gce.transparentFlag : false,
-        transparentColorIndex: gce ? gce.transparentIndex : -1,
-        delayCentiseconds: gce ? gce.delay : 0,
-        localColorTable: lctFlag
-      });
-      frameIndex += 1;
-      pendingGce = null;
-      cursor += 1;
-      cursor = gifReadSubBlocks(bytes, cursor).next;
-    } else {
-      cursor += 1;
+      return;
     }
-  }
-  const trailingBytes = cursor < bytes.length ? bytes.length - cursor : 0;
+
+    const delay = pendingControl?.delay ?? 0;
+    const disposal = pendingControl ? disposalNames[pendingControl.disposal] : "n/a";
+    if (frames.length < GIF_FRAME_INDEX_LIMIT) {
+      frames.push({
+        index: frameCount,
+        offset,
+        dataOffset: blocks - 1,
+        endOffset: end,
+        controlOffset: pendingControl?.offset ?? null,
+        startCentiseconds: durationCentiseconds,
+        left: readUint16Le(bytes, offset + 1),
+        top: readUint16Le(bytes, offset + 3),
+        width: readUint16Le(bytes, offset + 5),
+        height: readUint16Le(bytes, offset + 7),
+        disposalMethod: disposal,
+        transparentFlag: pendingControl?.transparentFlag ?? false,
+        transparentColorIndex: pendingControl?.transparentIndex ?? -1,
+        delayCentiseconds: delay,
+        localColorTable: gifColorTableBytes(bytes[offset + 9]) > 0
+      });
+    }
+    frameCount += 1;
+    durationCentiseconds += delay;
+    minDelay = Math.min(minDelay, delay);
+    maxDelay = Math.max(maxDelay, delay);
+    if (delay === 0) zeroDelayFrames += 1;
+    if (pendingControl?.transparentFlag) usedTransparency = true;
+    disposals.add(disposal);
+    pendingControl = null;
+  });
+  const trailingBytes = logicalEnd < 0 ? 0 : bytes.length - logicalEnd;
   const gif: GifStructure = {
-    version, screenWidth, screenHeight,
-    globalColorTable: gctFlag, globalColorTableSize: gctSize,
-    backgroundIndex, pixelAspectRatio: aspect,
-    loopCount, frameCount: frames.length, frames,
-    commentCount: comments.length, comments, applicationExtensions, trailingBytes
+    version, logicalEnd, screenWidth, screenHeight,
+    globalColorTable: globalColorTableSize > 0, globalColorTableSize,
+    backgroundIndex: bytes[11], pixelAspectRatio: bytes[12],
+    loopCount, frameCount, durationCentiseconds, frames, commentCount, comments, applicationExtensions, trailingBytes
   };
   rows.push(["GIF version", version]);
   rows.push(["Logical screen", `${screenWidth} × ${screenHeight}`]);
-  rows.push(["Global color table", gctFlag ? `${gctSize} entries` : "absent"]);
-  rows.push(["Frames", String(frames.length)]);
+  rows.push(["Global color table", globalColorTableSize ? `${globalColorTableSize} entries` : "absent"]);
+  rows.push(["Frames", String(frameCount)]);
   rows.push(["Loop count", loopCount === null ? "not specified (play once)" : loopCount === 0 ? "infinite" : String(loopCount)]);
-  rows.push(["Comment blocks", String(comments.length)]);
-  if (frames.length) {
-    const delays = frames.map((frame) => frame.delayCentiseconds);
-    rows.push(["Frame delays (cs)", `${Math.min(...delays)}–${Math.max(...delays)} (${frames.filter((frame) => frame.delayCentiseconds === 0).length} zero)`]);
-    rows.push(["Disposal methods", [...new Set(frames.map((frame) => frame.disposalMethod))].join(", ")]);
-    if (frames.some((frame) => frame.transparentFlag)) rows.push(["Transparent index used", "yes"]);
+  rows.push(["Comment blocks", String(commentCount)]);
+  if (frameCount) {
+    rows.push(["Frame delays (cs)", `${minDelay}–${maxDelay} (${zeroDelayFrames} zero)`]);
+    rows.push(["Disposal methods", [...disposals].join(", ")]);
+    if (usedTransparency) rows.push(["Transparent index used", "yes"]);
   }
-  if (comments.length) findings.push({ level: "info", title: "GIF comment extension", detail: `${comments.length} comment block(s); may carry annotation or hidden text.` });
+  if (commentCount) findings.push({ level: "info", title: "GIF comment extension", detail: `${commentCount} comment block(s); may carry annotation or hidden text.` });
   if (applicationExtensions.length) findings.push({ level: "info", title: "GIF application extension", detail: applicationExtensions.join(", ") });
+  if (frameCount > frames.length || commentCount > comments.length || extensionCount > applicationExtensions.length) findings.push({
+    level: "info", title: "GIF detail list limited",
+    detail: `Indexed ${frames.length} of ${frameCount} frames, ${comments.length} of ${commentCount} comments, and ${applicationExtensions.length} of ${extensionCount} application extensions.`
+  });
   if (trailingBytes) findings.push({ level: "warn", title: "Data after GIF trailer", detail: `${trailingBytes} byte(s) follow the 0x3B trailer; possible appended data.` });
   return { rows, findings, gif };
 }
 
-function parseJpegStructure(bytes: Uint8Array): { rows: Array<[string, string]>; findings: ImageFinding[]; jpeg: JpegStructure } {
-  const rows: Array<[string, string]> = [];
-  const findings: ImageFinding[] = [];
-  const markers: JpegMarker[] = [];
-  const comments: string[] = [];
-  let app0: JpegStructure["app0"] = null;
-  let hasExif = false;
-  let hasXmp = false;
-  let hasAdobe: boolean | null = null;
-  let sof: JpegStructure["sof"] = null;
-  let hasThumbnail = false;
-  if (!(bytes[0] === 0xff && bytes[1] === 0xd8)) return { rows, findings, jpeg: { markerCount: 0, markers, sof, app0, hasExif, hasXmp, hasAdobe, commentCount: 0, comments, hasThumbnail } };
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let offset = 2;
-  let appSegments = 0;
-  let commentCount = 0;
-  while (offset + 4 <= bytes.length && markers.length < 512) {
-    while (offset < bytes.length && bytes[offset] !== 0xff) offset += 1;
-    while (offset < bytes.length && bytes[offset] === 0xff) offset += 1;
-    if (offset >= bytes.length) break;
-    const marker = bytes[offset];
-    const markerOffset = offset - 1;
-    const hex = `0xFF${marker.toString(16).padStart(2, "0").toUpperCase()}`;
-    let label = "marker";
-    if (marker >= 0xe0 && marker <= 0xef) { label = `APP${(marker - 0xe0).toString()}`; appSegments += 1; }
-    else if (marker === 0xfe) label = "COM";
-    else if (marker === 0xda) label = "SOS";
-    else if (marker === 0xd9) label = "EOI";
-    else if (marker === 0xc0 || (marker >= 0xc1 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc)) label = "SOF";
-    else if (marker >= 0xc4 && marker <= 0xcf) label = `marker 0x${marker.toString(16)}`;
-    markers.push({ marker: hex, offset: markerOffset, label });
-    if (marker === 0xd9) break;
-    if (marker === 0xda) break;
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { offset += 1; continue; }
-    if (offset + 2 >= bytes.length) break;
-    const length = view.getUint16(offset + 1);
-    if (length < 2 || offset + 1 + length > bytes.length) break;
-    const segStart = offset + 1;
-    if (label === "APP0" && length >= 16 && readAscii(bytes, segStart + 2, 5) === "JFIF\0") {
-      const major = bytes[segStart + 7];
-      const minor = bytes[segStart + 8];
-      const unit = bytes[segStart + 9];
-      const dx = readUint16Be(bytes, segStart + 10);
-      const dy = readUint16Be(bytes, segStart + 12);
-      app0 = { version: `${major}.${minor}`, density: unit === 1 ? `${dx}×${dy} DPI` : unit === 2 ? `${dx}×${dy} DPCM` : "none" };
-      if (readUint16Be(bytes, segStart + 14) > 0 || readUint16Be(bytes, segStart + 16) > 0) hasThumbnail = true;
-    } else if (label === "APP1") {
-      const id = readAscii(bytes, segStart + 2, 6);
-      if (id.startsWith("Exif")) hasExif = true;
-      else if (readAscii(bytes, segStart + 2, 4) === "http") hasXmp = true;
-    } else if (label === "APP14" && readAscii(bytes, segStart + 2, 5) === "Adobe") {
-      hasAdobe = true;
-    } else if (label === "COM") {
-      commentCount += 1;
-      const text = new TextDecoder().decode(bytes.subarray(segStart + 2, segStart + length));
-      if (text) comments.push(text.replace(/\0+$/, ""));
-    } else if (label === "SOF") {
-      sof = { precision: bytes[segStart + 2], height: readUint16Be(bytes, segStart + 3), width: readUint16Be(bytes, segStart + 5), components: bytes[segStart + 7] };
-    }
-    offset += 1 + length;
-  }
-  rows.push(["JPEG markers", String(markers.length)]);
-  rows.push(["APP segments", String(appSegments)]);
-  rows.push(["Comments", String(commentCount)]);
-  if (sof) rows.push(["SOF dimensions", `${sof.width} × ${sof.height} @ ${sof.precision}-bit, ${sof.components} comp`]);
-  if (app0) rows.push(["JFIF", `${app0.version} (${app0.density})`]);
-  rows.push(["EXIF (APP1)", hasExif ? "present" : "absent"]);
-  rows.push(["XMP (APP1)", hasXmp ? "present" : "absent"]);
-  rows.push(["Adobe (APP14)", hasAdobe === null ? "absent" : `transform ${hasAdobe}`]);
-  if (hasThumbnail) findings.push({ level: "info", title: "JPEG embedded thumbnail", detail: "An APP0/APP1 thumbnail is present; it may diverge from the main image or carry separate metadata." });
-  if (hasExif) findings.push({ level: "info", title: "JPEG EXIF present", detail: "EXIF metadata is present (parsed separately on the EXIF tab)." });
-  if (commentCount) findings.push({ level: "info", title: "JPEG comment", detail: `${commentCount} COM segment(s); may carry annotation or hidden text.` });
-  return { rows, findings, jpeg: { markerCount: markers.length, markers, sof, app0, hasExif, hasXmp, hasAdobe, commentCount, comments, hasThumbnail } };
-}
-
-function parseWebpStructure(bytes: Uint8Array): { rows: Array<[string, string]>; findings: ImageFinding[]; webp: WebpStructure } {
-  const rows: Array<[string, string]> = [];
-  const findings: ImageFinding[] = [];
-  const chunks: WebpChunk[] = [];
-  let hasVp8x = false;
-  let canvasWidth = 0;
-  let canvasHeight = 0;
-  let hasAlpha = false;
-  let isAnimation = false;
-  let hasExif = false;
-  let hasXmp = false;
-  let hasIcc = false;
-  if (!(readAscii(bytes, 0, 4) === "RIFF" && readAscii(bytes, 8, 4) === "WEBP") || bytes.length < 12) {
-    return { rows, findings, webp: { chunkCount: 0, chunks, hasVp8x, canvasWidth, canvasHeight, hasAlpha, isAnimation, hasExif, hasXmp, hasIcc } };
-  }
-  let offset = 12;
-  while (offset + 8 <= bytes.length) {
-    const fourcc = readAscii(bytes, offset, 4);
-    const size = readUint32Le(bytes, offset + 4);
-    const dataOffset = offset + 8;
-    chunks.push({ fourcc, size, offset });
-    if (fourcc === "VP8X" && size >= 10) {
-      hasVp8x = true;
-      const flags = bytes[dataOffset];
-      hasIcc = (flags & 0x20) !== 0;
-      hasAlpha = (flags & 0x10) !== 0;
-      hasExif = (flags & 0x08) !== 0;
-      hasXmp = (flags & 0x04) !== 0;
-      isAnimation = (flags & 0x02) !== 0;
-      canvasWidth = 1 + bytes[dataOffset + 4] + (bytes[dataOffset + 5] << 8) + (bytes[dataOffset + 6] << 16);
-      canvasHeight = 1 + bytes[dataOffset + 7] + (bytes[dataOffset + 8] << 8) + (bytes[dataOffset + 9] << 16);
-    } else if (fourcc === "VP8 " || fourcc === "VP8L") {
-      if (!hasVp8x && fourcc === "VP8L" && dataOffset + 4 <= bytes.length) {
-        canvasWidth = 1 + ((bytes[dataOffset + 1] & 0x3f) | (bytes[dataOffset + 2] << 6) | ((bytes[dataOffset + 3] & 0x0f) << 14));
-        canvasHeight = 1 + ((bytes[dataOffset + 3] >> 4) | (bytes[dataOffset + 4] << 4) | ((bytes[dataOffset + 5] & 0x3f) << 12));
-      }
-    } else if (fourcc === "EXIF") hasExif = true;
-    else if (fourcc === "XMP ") hasXmp = true;
-    else if (fourcc === "ICCP") hasIcc = true;
-    offset = dataOffset + size + (size % 2);
-  }
-  rows.push(["WEBP chunks", String(chunks.length)]);
-  rows.push(["Chunk list", chunks.map((chunk) => chunk.fourcc.trim()).join(", ") || "--"]);
-  if (hasVp8x) {
-    rows.push(["Canvas", `${canvasWidth} × ${canvasHeight}`]);
-    rows.push(["Alpha", hasAlpha ? "yes" : "no"]);
-    rows.push(["Animation", isAnimation ? "yes" : "no"]);
-    rows.push(["EXIF/XMP/ICC", `${hasExif ? "EXIF " : ""}${hasXmp ? "XMP " : ""}${hasIcc ? "ICC" : ""}`.trim() || "none"]);
-  } else {
-    rows.push(["Canvas", canvasWidth ? `${canvasWidth} × ${canvasHeight}` : "simple profile (no VP8X)"]);
-  }
-  if (isAnimation) findings.push({ level: "info", title: "Animated WEBP", detail: "Animation flag is set in VP8X; frame timing lives in ANIM/ANMF chunks not parsed here." });
-  if (hasExif) findings.push({ level: "info", title: "WEBP EXIF present", detail: "EXIF metadata is present (parsed separately on the EXIF tab)." });
-  if (hasIcc) findings.push({ level: "info", title: "WEBP ICC profile", detail: "An embedded ICC color profile is present." });
-  return { rows, findings, webp: { chunkCount: chunks.length, chunks, hasVp8x, canvasWidth, canvasHeight, hasAlpha, isAnimation, hasExif, hasXmp, hasIcc } };
-}
-
-function parseBmpStructure(bytes: Uint8Array): { rows: Array<[string, string]>; findings: ImageFinding[]; bmp: BmpStructure } {
-  const rows: Array<[string, string]> = [];
-  const findings: ImageFinding[] = [];
-  if (bytes.length < 26 || bytes[0] !== 0x42 || bytes[1] !== 0x4d) {
-    return { rows, findings, bmp: { dibHeaderType: "not BMP", width: 0, height: 0, planes: 0, bpp: 0, compression: 0, compressionName: "n/a", importantColors: 0, colorMasks: null } };
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const headerSize = view.getUint32(14, true);
-  let dibHeaderType = "unknown";
-  if (headerSize === 12) dibHeaderType = "BITMAPCOREHEADER";
-  else if (headerSize === 40) dibHeaderType = "BITMAPINFOHEADER";
-  else if (headerSize === 56) dibHeaderType = "BITMAPV3INFOHEADER";
-  else if (headerSize === 64) dibHeaderType = "BITMAPV4HEADER";
-  else if (headerSize === 108) dibHeaderType = "BITMAPV4HEADER";
-  else if (headerSize === 124) dibHeaderType = "BITMAPV5HEADER";
-  let width = 0;
-  let height = 0;
-  let planes = 0;
-  let bpp = 0;
-  let compression = 0;
-  let importantColors = 0;
-  let colorMasks: BmpStructure["colorMasks"] = null;
-  if (dibHeaderType === "BITMAPCOREHEADER") {
-    width = readUint16Le(bytes, 18);
-    height = readUint16Le(bytes, 20);
-    planes = readUint16Le(bytes, 22);
-    bpp = readUint16Le(bytes, 24);
-  } else if (headerSize >= 40) {
-    width = view.getInt32(18, true);
-    height = view.getInt32(22, true);
-    planes = readUint16Le(bytes, 26);
-    bpp = readUint16Le(bytes, 28);
-    compression = view.getUint32(30, true);
-    importantColors = view.getUint32(50, true);
-    if (headerSize >= 56) {
-      colorMasks = {
-        red: view.getUint32(54, true),
-        green: view.getUint32(58, true),
-        blue: view.getUint32(62, true),
-        alpha: headerSize >= 108 ? view.getUint32(66, true) : 0
-      };
-    }
-  }
-  const compressionNames: Record<number, string> = { 0: "BI_RGB (none)", 1: "BI_RLE8", 2: "BI_RLE4", 3: "BI_BITFIELDS", 4: "BI_JPEG", 5: "BI_PNG", 6: "BI_ALPHABITFIELDS" };
-  const compressionName = compressionNames[compression] ?? `code ${compression}`;
-  rows.push(["DIB header", dibHeaderType]);
-  rows.push(["Dimensions", `${Math.abs(width)} × ${Math.abs(height)}`]);
-  rows.push(["Planes / BPP", `${planes} / ${bpp}`]);
-  rows.push(["Compression", compressionName]);
-  if (colorMasks) rows.push(["Color masks", `R 0x${colorMasks.red.toString(16)} G 0x${colorMasks.green.toString(16)} B 0x${colorMasks.blue.toString(16)}${colorMasks.alpha ? ` A 0x${colorMasks.alpha.toString(16)}` : ""}`]);
-  if (importantColors) rows.push(["Important colors", String(importantColors)]);
-  if (bpp <= 8) findings.push({ level: "info", title: "Indexed BMP", detail: `${bpp}-bit indexed palette; palette entries may carry hidden data.` });
-  if (compression !== 0) findings.push({ level: "info", title: "Compressed BMP", detail: `Compression is ${compressionName}; pixel recovery depends on decoder support.` });
-  return { rows, findings, bmp: { dibHeaderType, width: Math.abs(width), height: Math.abs(height), planes, bpp, compression, compressionName, importantColors, colorMasks } };
-}
-
-function parseTiffStructure(bytes: Uint8Array): { rows: Array<[string, string]>; findings: ImageFinding[]; tiff: TiffStructure } {
-  const rows: Array<[string, string]> = [];
-  const findings: ImageFinding[] = [];
-  if (bytes.length < 8) return { rows, findings, tiff: { endian: "little", magic: 0, ifd0Offset: 0, entryCount: 0, entries: [], width: null, height: null } };
-  const little = readAscii(bytes, 0, 2) === "II";
-  const big = readAscii(bytes, 0, 2) === "MM";
-  if (!little && !big) return { rows, findings, tiff: { endian: "little", magic: 0, ifd0Offset: 0, entryCount: 0, entries: [], width: null, height: null } };
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const le = little;
-  const magic = view.getUint16(2, le);
-  const ifd0Offset = view.getUint32(4, le);
-  const typeNames: Record<number, string> = { 1: "BYTE", 2: "ASCII", 3: "SHORT", 4: "LONG", 5: "RATIONAL", 7: "UNDEFINED", 9: "SLONG", 10: "SRATIONAL", 11: "FLOAT", 12: "DOUBLE" };
-  const tagNames: Record<number, string> = { 256: "ImageWidth", 257: "ImageLength", 258: "BitsPerSample", 259: "Compression", 262: "Photometric", 271: "Make", 272: "Model", 274: "Orientation", 277: "SamplesPerPixel", 282: "XResolution", 283: "YResolution", 296: "ResolutionUnit", 305: "Software", 306: "DateTime", 315: "Artist" };
-  const readValue = (type: number, count: number, valueOffset: number): string => {
-    if (type === 2) {
-      const end = bytes.indexOf(0, valueOffset);
-      return readAscii(bytes, valueOffset, end >= 0 ? end - valueOffset : Math.min(count, 64)).replace(/\0+$/, "");
-    }
-    if (type === 3) return String(view.getUint16(valueOffset, le));
-    if (type === 4) return String(view.getUint32(valueOffset, le));
-    if (type === 1) return String(bytes[valueOffset]);
-    if (type === 9) return String(view.getInt32(valueOffset, le));
-    if (type === 8) return String(bytes[valueOffset]);
-    if (type === 11) return view.getFloat32(valueOffset, le).toString();
-    return `(type ${type})`;
-  };
-  const entries: TiffEntry[] = [];
-  let width: number | null = null;
-  let height: number | null = null;
-  if (ifd0Offset + 2 <= bytes.length) {
-    const entryCount = view.getUint16(ifd0Offset, le);
-    for (let index = 0; index < entryCount && ifd0Offset + 2 + index * 12 + 12 <= bytes.length; index += 1) {
-      const entryOffset = ifd0Offset + 2 + index * 12;
-      const tag = view.getUint16(entryOffset, le);
-      const type = view.getUint16(entryOffset + 2, le);
-      const count = view.getUint32(entryOffset + 4, le);
-      const valueOffsetField = entryOffset + 8;
-      const inline = count * ({ 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 11: 4, 12: 8 }[type] ?? 1) <= 4;
-      const valueOffset = inline ? valueOffsetField : view.getUint32(valueOffsetField, le);
-      const value = readValue(type, count, valueOffset);
-      entries.push({ tag, tagName: tagNames[tag] ?? `0x${tag.toString(16)}`, type: typeNames[type] ?? `type ${type}`, count, value });
-      if (tag === 256) width = Number(value);
-      if (tag === 257) height = Number(value);
-    }
-  }
-  rows.push(["TIFF endian", little ? "little (II)" : "big (MM)"]);
-  rows.push(["TIFF magic", String(magic)]);
-  rows.push(["IFD0 entries", String(entries.length)]);
-  if (width) rows.push(["ImageWidth", String(width)]);
-  if (height) rows.push(["ImageLength", String(height)]);
-  const make = entries.find((entry) => entry.tag === 271);
-  const model = entries.find((entry) => entry.tag === 272);
-  if (make || model) rows.push(["Camera", `${make?.value ?? "?"} ${model?.value ?? "?"}`.trim()]);
-  if (magic !== 42) findings.push({ level: "warn", title: "TIFF magic mismatch", detail: `Expected 42, got ${magic}.` });
-  if (ifd0Offset >= bytes.length) findings.push({ level: "warn", title: "TIFF IFD offset out of range", detail: `First IFD offset ${ifd0Offset} is outside the file.` });
-  return { rows, findings, tiff: { endian: little ? "little" : "big", magic, ifd0Offset, entryCount: entries.length, entries, width, height } };
-}
-
-function parseHeifStructure(bytes: Uint8Array): { rows: Array<[string, string]>; findings: ImageFinding[]; heif: HeifStructure } {
-  const rows: Array<[string, string]> = [];
-  const findings: ImageFinding[] = [];
-  const inspected = inspectHeif(bytes);
-  const { majorBrand, minorVersion, compatibleBrands, hasMeta, hasMdia } = inspected;
-  const width = inspected.width || null;
-  const height = inspected.height || null;
-  rows.push(["Major brand", majorBrand || "--"]);
-  rows.push(["Minor version", String(minorVersion)]);
-  rows.push(["Compatible brands", compatibleBrands.join(", ") || "--"]);
-  if (width) rows.push(["Dimensions (ispe)", `${width} × ${height}`]);
-  if (hasMeta) rows.push(["meta box", "present"]);
-  if (hasMdia) rows.push(["mdia box", "present"]);
-  if (!hasMeta) findings.push({ level: "info", title: "No meta box", detail: "No meta box parsed; item-derived metadata may be limited." });
-  return { rows, findings, heif: { majorBrand, minorVersion, compatibleBrands, hasMeta, hasMdia, width, height } };
-}
-
-function viewSafe(bytes: Uint8Array, offset: number) {
-  if (offset + 8 > bytes.length) return 0;
-  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(offset, false);
-}
-
-function buildFormatLayer(bytes: Uint8Array, format: string, trailer: Uint8Array, pngChunks: PngChunkInfo[]): ImageFormatLayer | null {
+function buildFormatLayer(bytes: Uint8Array, format: string, pngChunks: PngChunkInfo[] = [], pngText?: PngTextEntry[]): ImageFormatLayer | null {
   if (format === "GIF") {
     const parsed = parseGifStructure(bytes);
     return { format: "GIF", rows: parsed.rows, findings: parsed.findings, gif: parsed.gif };
@@ -1041,13 +762,14 @@ function buildFormatLayer(bytes: Uint8Array, format: string, trailer: Uint8Array
   if (format === "PNG") {
     const badChunks = pngChunks.filter((chunk) => !chunk.ok);
     const riskChunks = pngChunks.filter((chunk) => chunk.risk.some(risk => risk !== "CRC mismatch"));
-    const textEntries = pngChunks.map((chunk) => decodePngTextChunk(bytes, chunk)).filter(Boolean) as PngTextEntry[];
+    const textEntries = pngText ?? pngChunks.map((chunk) => decodePngTextChunk(bytes, chunk)).filter(entry => entry !== null);
     const findings: ImageFinding[] = [];
     if (pngChunks[0]?.type !== "IHDR") findings.push({ level: "danger", title: "PNG IHDR is not first", detail: "Critical PNG chunk order is invalid; viewers may reject or recover differently." });
     if (!pngChunks.some((chunk) => chunk.type === "IEND")) findings.push({ level: "danger", title: "PNG IEND missing", detail: "The PNG logical end chunk was not parsed; the file may be truncated." });
     if (badChunks.length) findings.push({ level: "danger", title: "PNG CRC mismatch", detail: badChunks.map((chunk) => `${chunk.type}@${chunk.offset}`).join(", ") });
     if (riskChunks.length) findings.push({ level: riskChunks.some(chunk => pngChunkSeverity(chunk) === "danger") ? "danger" : "warn", title: riskChunks.some(chunk => pngChunkSeverity(chunk) === "danger") ? "Invalid PNG chunk structure" : "Risky / private PNG chunks", detail: riskChunks.map((chunk) => `${chunk.type}@${chunk.offset}`).join(", ") });
-    if (textEntries.length) findings.push({ level: "info", title: "PNG text metadata", detail: textEntries.map((entry) => `${entry.keyword}: ${entry.text.slice(0, 80)}`).join(" / ") });
+    if (textEntries.length) findings.push({ level: "info", title: "PNG text metadata", detail: textEntries.map((entry) =>
+      `${entry.keyword}: ${entry.decodeError ? "Text could not be decoded" : entry.text.slice(0, 80)}`).join(" / ") });
     const rows: Array<[string, string]> = [
       ["PNG chunks", String(pngChunks.length)],
       ["Critical chunks", pngChunks.filter((chunk) => pngCriticalChunks.has(chunk.type)).map((chunk) => chunk.type).join(", ") || "--"],
@@ -1162,10 +884,10 @@ async function createChannelPreviews(image: HTMLImageElement, shouldCancel: () =
   const context = canvas.getContext("2d", { willReadFrequently: true });
   if (!context) throw new Error("Canvas is not available");
 
-  const dimensions = imageAnalysisDimensions(image.naturalWidth, image.naturalHeight, 220_000);
-  canvas.width = dimensions.width;
-  canvas.height = dimensions.height;
-  context.drawImage(image, 0, 0, canvas.width, canvas.height);
+  const pixelScope = topLeftPixelScope(image, 220_000, 8192);
+  canvas.width = pixelScope.width;
+  canvas.height = pixelScope.height;
+  context.drawImage(image, 0, 0);
   const source = context.getImageData(0, 0, canvas.width, canvas.height);
   await yieldToBrowser();
   if (shouldCancel()) return cancel();
@@ -1282,7 +1004,7 @@ async function createChannelPreviews(image: HTMLImageElement, shouldCancel: () =
     }
     channels.bitPlanes.push({ label, src });
   }
-  return channels;
+  return { channels, pixelScope };
 }
 
 function buildAutoRevealPreviews(channels: ImageInfo["channelDataUrls"], hasAlphaSignal: boolean) {
@@ -1382,17 +1104,23 @@ function scoreImageBitPlanes(source: ImagePixelData) {
 
 function inspectImageContainerBytes(bytes: Uint8Array, fileType: string, exif: ImageMetadata) {
   const format = detectImageFormat(bytes, fileType);
-  const logicalEnd = getImageLogicalEnd(bytes, format);
+  const pictureLayer = format === "GIF" || format === "JPEG" || format === "WEBP" || format === "BMP" || format === "HEIF/AVIF" ? buildFormatLayer(bytes, format) : null;
+  const logicalEnd = pictureLayer?.format === "GIF"
+    ? pictureLayer.gif.logicalEnd
+    : pictureLayer?.format === "JPEG" ? pictureLayer.jpeg.logicalEnd
+      : pictureLayer?.format === "WEBP" ? pictureLayer.webp.logicalEnd
+        : pictureLayer?.format === "BMP" ? pictureLayer.bmp.logicalEnd
+          : pictureLayer?.format === "HEIF/AVIF" ? pictureLayer.heif.logicalEnd : getImageLogicalEnd(bytes, format);
   const trailer = logicalEnd >= 0 && logicalEnd < bytes.length ? bytes.slice(logicalEnd) : new Uint8Array();
   const rows: Array<[string, string]> = [
     ["Detected format", format],
     ["Header", hexPreview(bytes, 16)],
     ["File entropy", `${shannonEntropy(bytes).toFixed(4)} / 8`],
     ["Logical end", logicalEnd >= 0 ? String(logicalEnd) : "--"],
-    ["Trailing bytes", trailer.length ? formatBytes(trailer.length) : "0 B"]
+    ["Trailing bytes", logicalEnd >= 0 ? formatBytes(trailer.length) : "--"]
   ];
   const findings: Array<{ level: string; title: string; detail: string }> = [];
-  if (["PNG", "JPEG", "GIF", "WEBP"].includes(format) && logicalEnd < 0) {
+  if (["PNG", "JPEG", "GIF"].includes(format) && logicalEnd < 0) {
     findings.push({
       level: "warn",
       title: "Image end marker not found",
@@ -1410,7 +1138,7 @@ function inspectImageContainerBytes(bytes: Uint8Array, fileType: string, exif: I
     try {
       const parsed = parsePngFile(bytes);
       pngChunks = parsed.chunks;
-      pngTextEntries = parsed.chunks.map((chunk) => decodePngTextChunk(bytes, chunk)).filter(Boolean) as PngTextEntry[];
+      pngTextEntries = parsed.chunks.map((chunk) => decodePngTextChunk(bytes, chunk)).filter(entry => entry !== null);
     } catch (error) {
       findings.push({ level: "warn", title: "PNG structure parse failed", detail: error instanceof Error ? error.message : String(error) });
     }
@@ -1419,8 +1147,8 @@ function inspectImageContainerBytes(bytes: Uint8Array, fileType: string, exif: I
   // HEIF-AVIF) is surfaced through the dedicated format layer produced by
   // buildFormatLayer() and rendered on the Structure page, so it is intentionally
   // NOT duplicated into the generic container `rows`/`findings` below.
+  const trailerHits = trailer.length ? findEmbeddedFileSignatures(trailer, 0) : [];
   if (trailer.length) {
-    const trailerHits = findEmbeddedFileSignatures(trailer, 0);
     rows.push(["Trailer entropy", `${shannonEntropy(trailer).toFixed(4)} / 8`]);
     rows.push(["Trailer signatures", trailerHits.length ? trailerHits.map((hit) => `${hit.label}@${hit.offset}`).join(", ") : "--"]);
     findings.push({
@@ -1431,21 +1159,28 @@ function inspectImageContainerBytes(bytes: Uint8Array, fileType: string, exif: I
   }
   const metadataFields = imageMetadataFieldCount(exif);
   if (metadataFields > 20) findings.push({ level: "info", title: "Large metadata surface", detail: `${metadataFields} metadata fields were parsed.` });
-  const formatLayer = buildFormatLayer(bytes, format, trailer, pngChunks);
-  return { format, logicalEnd, trailer, rows, findings, embeddedHits, pngChunks, pngTextEntries, formatLayer };
+  const formatLayer = pictureLayer ?? buildFormatLayer(bytes, format, pngChunks, pngTextEntries);
+  return { format, logicalEnd, trailer, rows, findings, embeddedHits, trailerHits, pngChunks, pngTextEntries, formatLayer };
 }
 
-function analyzeUndecodedImageBytes(bytes: Uint8Array, fileType: string, exif: ImageMetadata, recoveryRows: Array<[string, string]>) {
-  const container = inspectImageContainerBytes(bytes, fileType, exif);
-  const hiddenPayloads = [
-    ...collectHiddenPayloads(bytes, container.logicalEnd, container.trailer, container.embeddedHits),
-    ...collectPngChunkPayloads(bytes, container.pngChunks)
-  ];
+type HiddenFileContext = Pick<ReturnType<typeof inspectImageContainerBytes>, "rows" | "findings" | "embeddedHits" | "pngChunks" | "pngTextEntries"> & {
+  trailerLength: number;
+  hiddenPayloads: FilePayloadDescriptor[];
+  metadataFields: number;
+};
+
+function hiddenFileContext(container: ReturnType<typeof inspectImageContainerBytes>, hiddenPayloads: FilePayloadDescriptor[], exif: ImageMetadata): HiddenFileContext {
+  const { rows, findings, embeddedHits, pngChunks, pngTextEntries } = container;
+  return { rows, findings, embeddedHits, pngChunks, pngTextEntries, trailerLength: container.trailer.length, hiddenPayloads, metadataFields: imageMetadataFieldCount(exif) };
+}
+
+function summarizeHiddenWithoutPixels(container: HiddenFileContext, attempts: number) {
+  const { hiddenPayloads } = container;
   const findings = [
     {
       level: "warn",
       title: "Pixel decode failed",
-      detail: `The browser could not decode the image pixels after ${recoveryRows.length} attempt(s). Container-level evidence is still available; original pixels cannot be reliably reconstructed in-browser.`
+      detail: `The browser could not decode the image pixels after ${attempts} attempt(s). Container-level evidence is still available; original pixels cannot be reliably reconstructed in-browser.`
     },
     ...container.findings
   ];
@@ -1453,24 +1188,32 @@ function analyzeUndecodedImageBytes(bytes: Uint8Array, fileType: string, exif: I
     findings.push({
       level: "warn",
       title: "Extractable payload candidate",
-      detail: hiddenPayloads.map((payload) => `${payload.label}@${payload.offset} (${formatBytes(payload.size)})`).join(", ")
+      detail: hiddenPayloads.map((payload) => `${describeImagePayload(payload)} (${formatBytes(payload.size)})`).join(", ")
     });
   }
   const hiddenRows: Array<[string, string]> = [
-    ["Trailing payload", container.trailer.length ? `${formatBytes(container.trailer.length)} after logical end` : "not detected"],
-    ["Extractable payloads", hiddenPayloads.length ? hiddenPayloads.map((payload) => `${payload.label}@${payload.offset}`).join(", ") : "not detected"],
+    ["Trailing payload", container.trailerLength ? `${formatBytes(container.trailerLength)} after logical end` : "not detected"],
+    ["Extractable payloads", hiddenPayloads.length ? hiddenPayloads.map(describeImagePayload).join(", ") : "not detected"],
     ["LSB binary payloads", "not available; pixel decode failed"],
     ["PNG extra chunks", container.pngChunks.filter((chunk) => !pngCriticalChunks.has(chunk.type) && chunk.risk.length).map((chunk) => `${chunk.type}@${chunk.offset}`).join(", ") || "not detected"],
     ["Embedded file signatures", container.embeddedHits.length ? container.embeddedHits.map((hit) => `${hit.label}@${hit.offset}`).join(", ") : "not detected"],
     ["Readable LSB candidates", "not available; pixel decode failed"],
     ["PNG text metadata", container.pngTextEntries.length ? container.pngTextEntries.map((entry) => `${entry.keyword}@${entry.offset}`).join(", ") : "not detected"],
     ["Alpha anomaly", "not available; pixel decode failed"],
-    ["Metadata fields", String(imageMetadataFieldCount(exif))]
+    ["Metadata fields", String(container.metadataFields)]
+  ];
+  return { findings, hiddenRows };
+}
+
+function analyzeUndecodedImageBytes(bytes: Uint8Array, fileType: string, exif: ImageMetadata, recoveryRows: Array<[string, string]>) {
+  const container = inspectImageContainerBytes(bytes, fileType, exif);
+  const hiddenPayloads = [
+    ...collectHiddenPayloads(bytes, container),
+    ...collectPngChunkPayloads(bytes, container.pngChunks)
   ];
   return {
     rows: container.rows,
-    findings,
-    hiddenRows,
+    ...summarizeHiddenWithoutPixels(hiddenFileContext(container, hiddenPayloads, exif), recoveryRows.length),
     stegoRows: [["Pixel-level LSB analysis", "not available; image pixels could not be decoded"]] as Array<[string, string]>,
     trailerBytes: container.trailer,
     trailerPreview: container.trailer.length ? hexPreview(container.trailer, 256) : "",
@@ -1486,6 +1229,9 @@ function analyzeUndecodedImageBytes(bytes: Uint8Array, fileType: string, exif: I
 
 function analyzeImageBasics(bytes: Uint8Array, fileType: string, exif: ImageMetadata) {
   const container = inspectImageContainerBytes(bytes, fileType, exif);
+  const tiffFile = container.formatLayer?.format === "TIFF"
+    ? hiddenFileContext(container, collectHiddenPayloads(bytes, container).map(({ bytes: _view, ...payload }) => payload), exif)
+    : undefined;
   return {
     rows: container.rows,
     findings: container.findings,
@@ -1499,7 +1245,8 @@ function analyzeImageBasics(bytes: Uint8Array, fileType: string, exif: ImageMeta
     hiddenPayloads: [],
     pngTextEntries: container.pngTextEntries,
     pngChunks: container.pngChunks,
-    formatLayer: container.formatLayer
+    formatLayer: container.formatLayer,
+    tiffHidden: tiffFile ? { file: tiffFile, noPixels: summarizeHiddenWithoutPixels(tiffFile, 1) } : undefined
   };
 }
 
@@ -1507,16 +1254,43 @@ function createImageAnalysisPixels(image: HTMLImageElement): ImagePixelData {
   const canvas = document.createElement("canvas");
   const context = canvas.getContext("2d", { willReadFrequently: true });
   if (!context) throw new Error("Canvas is not available");
-  const dimensions = imageAnalysisDimensions(image.naturalWidth, image.naturalHeight, 1_000_000);
-  canvas.width = dimensions.width;
-  canvas.height = dimensions.height;
-  context.drawImage(image, 0, 0, canvas.width, canvas.height);
-  return context.getImageData(0, 0, canvas.width, canvas.height);
+  const { width, height } = topLeftPixelScope(image, 1_000_000);
+  const tileSize = 8192;
+  try {
+    if (width <= tileSize && height <= tileSize) {
+      canvas.width = width;
+      canvas.height = height;
+      context.drawImage(image, 0, 0);
+      return context.getImageData(0, 0, width, height);
+    }
+    // Read in native tiles for unusually wide or tall images. Joining whole
+    // rows preserves the byte order expected by the LSB stream.
+    const data = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y += tileSize) {
+      for (let x = 0; x < width; x += tileSize) {
+        const tileWidth = Math.min(tileSize, width - x);
+        const tileHeight = Math.min(tileSize, height - y);
+        canvas.width = tileWidth;
+        canvas.height = tileHeight;
+        context.drawImage(image, x, y, tileWidth, tileHeight, 0, 0, tileWidth, tileHeight);
+        const tile = context.getImageData(0, 0, tileWidth, tileHeight).data;
+        const rowBytes = tileWidth * 4;
+        for (let row = 0; row < tileHeight; row += 1) {
+          data.set(tile.subarray(row * rowBytes, (row + 1) * rowBytes), ((y + row) * width + x) * 4);
+        }
+      }
+    }
+    return { data, width, height };
+  } finally {
+    canvas.width = 1;
+    canvas.height = 1;
+  }
 }
 
-function analyzeImagePixels(bytes: Uint8Array, fileType: string, imageData: ImagePixelData, exif: ImageMetadata) {
-  const container = inspectImageContainerBytes(bytes, fileType, exif);
-  const { rows, findings, pngTextEntries, pngChunks, embeddedHits, logicalEnd, trailer, formatLayer } = container;
+function analyzeHiddenPixels(file: HiddenFileContext, imageData: ImagePixelData) {
+  const { pngTextEntries, pngChunks, embeddedHits } = file;
+  const rows = [...file.rows];
+  const findings = [...file.findings];
   let alphaTransparent = 0;
   let alphaNon255 = 0;
   let redOnes = 0;
@@ -1562,30 +1336,26 @@ function analyzeImagePixels(bytes: Uint8Array, fileType: string, imageData: Imag
   }
   if (!findings.length) findings.push({ level: "info", title: "No obvious hidden-data marker", detail: "No trailer, CRC error, readable LSB text, or major alpha anomaly was detected by quick checks." });
   const lsbPayloads = collectLsbPayloadsFromImageData(imageData);
-  const hiddenPayloads = [
-    ...collectHiddenPayloads(bytes, logicalEnd, trailer, embeddedHits),
-    ...collectPngChunkPayloads(bytes, pngChunks),
-    ...lsbPayloads
-  ];
+  const hiddenPayloads = [...file.hiddenPayloads, ...lsbPayloads];
   if (hiddenPayloads.length) {
     const cleanIndex = findings.findIndex((finding) => finding.title === "No obvious hidden-data marker");
     if (cleanIndex >= 0) findings.splice(cleanIndex, 1);
     findings.push({
       level: "warn",
       title: "Extractable payload candidate",
-      detail: hiddenPayloads.map((payload) => `${payload.label}@${payload.offset} (${formatBytes(payload.size)})`).join(", ")
+      detail: hiddenPayloads.map((payload) => `${describeImagePayload(payload)} (${formatBytes(payload.size)})`).join(", ")
     });
   }
   const hiddenRows: Array<[string, string]> = [
-    ["Trailing payload", trailer.length ? `${formatBytes(trailer.length)} after logical end` : "not detected"],
-    ["Extractable payloads", hiddenPayloads.length ? hiddenPayloads.map((payload) => `${payload.label}@${payload.offset}`).join(", ") : "not detected"],
-    ["LSB binary payloads", lsbPayloads.length ? lsbPayloads.map((payload) => `${payload.label}@${payload.offset}`).join(", ") : "not detected"],
+    ["Trailing payload", file.trailerLength ? `${formatBytes(file.trailerLength)} after logical end` : "not detected"],
+    ["Extractable payloads", hiddenPayloads.length ? hiddenPayloads.map(describeImagePayload).join(", ") : "not detected"],
+    ["LSB binary payloads", lsbPayloads.length ? lsbPayloads.map(describeImagePayload).join(", ") : "not detected"],
     ["PNG extra chunks", pngChunks.filter((chunk) => !pngCriticalChunks.has(chunk.type) && chunk.risk.length).map((chunk) => `${chunk.type}@${chunk.offset}`).join(", ") || "not detected"],
     ["Embedded file signatures", embeddedHits.length ? embeddedHits.map((hit) => `${hit.label}@${hit.offset}`).join(", ") : "not detected"],
     ["Readable LSB candidates", lsbCandidates.length ? lsbCandidates.map((candidate) => candidate.mode).join(", ") : "not detected"],
     ["PNG text metadata", pngTextEntries.length ? pngTextEntries.map((entry) => `${entry.keyword}@${entry.offset}`).join(", ") : "not detected"],
     ["Alpha anomaly", alphaNon255 ? `${alphaNon255} non-opaque pixels` : "not detected"],
-    ["Metadata fields", String(imageMetadataFieldCount(exif))]
+    ["Metadata fields", String(file.metadataFields)]
   ];
 
   return {
@@ -1593,12 +1363,28 @@ function analyzeImagePixels(bytes: Uint8Array, fileType: string, imageData: Imag
     findings,
     hiddenRows,
     stegoRows: [...bitPlaneScore.rows, ...noiseScore.rows],
+    lsbText,
+    lsbCandidates,
+    lsbPayloads
+  };
+}
+
+export function analyzeTiffHiddenPixels(file: HiddenFileContext, imageData: ImagePixelData) {
+  const { findings, hiddenRows, lsbCandidates, lsbPayloads } = analyzeHiddenPixels(file, imageData);
+  return { findings, hiddenRows, lsbCandidates, hiddenPayloads: lsbPayloads };
+}
+
+function analyzeImagePixels(bytes: Uint8Array, fileType: string, imageData: ImagePixelData, exif: ImageMetadata) {
+  const container = inspectImageContainerBytes(bytes, fileType, exif);
+  const { trailer, pngTextEntries, pngChunks, formatLayer } = container;
+  const filePayloads = [...collectHiddenPayloads(bytes, container), ...collectPngChunkPayloads(bytes, pngChunks)];
+  const { lsbPayloads, ...pixels } = analyzeHiddenPixels(hiddenFileContext(container, filePayloads, exif), imageData);
+  return {
+    ...pixels,
     trailerBytes: trailer,
     trailerPreview: trailer.length ? hexPreview(trailer, 256) : "",
     trailerText: trailer.length ? previewText(trailer, 4096) : "",
-    lsbText,
-    lsbCandidates,
-    hiddenPayloads,
+    hiddenPayloads: [...filePayloads, ...lsbPayloads],
     pngTextEntries,
     pngChunks,
     formatLayer
@@ -1609,36 +1395,44 @@ function analyzeImageBytes(bytes: Uint8Array, fileType: string, image: HTMLImage
   return analyzeImagePixels(bytes, fileType, createImageAnalysisPixels(image), exif);
 }
 
+const pngUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 function decodePngTextChunk(bytes: Uint8Array, chunk: PngChunkInfo): PngTextEntry | null {
-  const data = bytes.slice(chunk.dataOffset, chunk.dataOffset + chunk.length);
-  const nul = data.indexOf(0);
-  if (nul < 0) return null;
-  const keyword = strFromU8(data.slice(0, nul)) || "--";
+  const type = chunk.type;
+  if (type !== "tEXt" && type !== "zTXt" && type !== "iTXt") return null;
+  const data = bytes.subarray(chunk.dataOffset, chunk.dataOffset + chunk.length);
+  const separator = data.indexOf(0);
+  const validKeyword = separator >= 1 && separator <= 79;
+  const entry: PngTextEntry = {
+    chunk: type, offset: chunk.offset, keyword: validKeyword ? strFromU8(data.subarray(0, separator), true) : "--", text: "",
+    compressed: type === "zTXt" || (validKeyword && type === "iTXt" && data[separator + 1] === 1)
+  };
+  if (!validKeyword) return { ...entry, decodeError: "header" };
+  const afterKeyword = separator + 1;
   try {
-    if (chunk.type === "tEXt") {
-      return { chunk: chunk.type, offset: chunk.offset, keyword, text: strFromU8(data.slice(nul + 1)), compressed: false };
+    if (type === "tEXt") return { ...entry, text: strFromU8(data.subarray(afterKeyword), true) };
+    if (type === "zTXt") {
+      if (afterKeyword >= data.length) return { ...entry, decodeError: "header" };
+      if (data[afterKeyword] !== 0) return { ...entry, decodeError: "compression" };
+      return { ...entry, text: strFromU8(unzlibSync(data.subarray(afterKeyword + 1)), true) };
     }
-    if (chunk.type === "zTXt") {
-      const method = data[nul + 1];
-      const payload = data.slice(nul + 2);
-      const text = method === 0 ? strFromU8(decompressSync(payload)) : `Unsupported compression method ${method}`;
-      return { chunk: chunk.type, offset: chunk.offset, keyword, text, compressed: true };
-    }
-    if (chunk.type === "iTXt") {
-      const compressionFlag = data[nul + 1];
-      let cursor = nul + 3;
-      const langEnd = data.indexOf(0, cursor);
-      cursor = langEnd >= 0 ? langEnd + 1 : cursor;
-      const translatedEnd = data.indexOf(0, cursor);
-      cursor = translatedEnd >= 0 ? translatedEnd + 1 : cursor;
-      const payload = data.slice(cursor);
-      const text = compressionFlag ? strFromU8(decompressSync(payload)) : strFromU8(payload);
-      return { chunk: chunk.type, offset: chunk.offset, keyword, text, compressed: Boolean(compressionFlag) };
-    }
-  } catch (error) {
-    return { chunk: chunk.type, offset: chunk.offset, keyword, text: error instanceof Error ? error.message : String(error), compressed: chunk.type !== "tEXt" };
+
+    const compressionFlag = data[afterKeyword];
+    const languageStart = afterKeyword + 2;
+    const languageEnd = data.indexOf(0, languageStart);
+    const translatedEnd = languageEnd < 0 ? -1 : data.indexOf(0, languageEnd + 1);
+    if (translatedEnd < 0 || (compressionFlag !== 0 && compressionFlag !== 1)) return { ...entry, decodeError: "header" };
+    if (entry.compressed && data[afterKeyword + 1] !== 0) return { ...entry, decodeError: "compression" };
+    const content = data.subarray(translatedEnd + 1);
+    return {
+      ...entry,
+      languageTag: strFromU8(data.subarray(languageStart, languageEnd), true),
+      translatedKeyword: pngUtf8Decoder.decode(data.subarray(languageEnd + 1, translatedEnd)),
+      text: pngUtf8Decoder.decode(entry.compressed ? unzlibSync(content) : content)
+    };
+  } catch {
+    return { ...entry, decodeError: "data" };
   }
-  return null;
 }
 
 export { analyzeImageBasics, analyzeImageBytes, analyzeImagePixels, analyzeUndecodedImageBytes, buildAutoRevealPreviews, buildImageRepairCandidates, bytesToDataUrl, buildFormatLayer, parseGifStructure, parseJpegStructure, parseWebpStructure, parseBmpStructure, parseTiffStructure, parseHeifStructure, carvePayloadBytes, createChannelPreviews, createImageAnalysisPixels, detectImageFormat, emptyImageChannels, getImageLogicalEnd, guessImageDimensions, imageExtensionForMime, imageMimeForFormat, imagePlaceholderDataUrl, loadBrowserImage, payloadMetaForSignature, revokeImageObjectUrls, revokeImagePreviewUrl, revokeImagePreviewUrls, tryRebuildPngContainer, decodePngTextChunk };

@@ -44,6 +44,7 @@ const ROW_LABEL_ZH: Record<string, string> = {
   "header": "文件头",
   "logical end": "逻辑结束位置",
   "trailing bytes": "尾部字节",
+  "tiff bytes beyond known references": "TIFF 已知引用之后的字节数",
   "trailer entropy": "尾部熵",
   "trailer signatures": "尾部文件特征",
   "embedded signatures": "内嵌文件特征",
@@ -90,10 +91,31 @@ const ROW_LABEL_ZH: Record<string, string> = {
   "color masks": "颜色掩码",
   "important colors": "重要颜色数",
   "tiff endian": "TIFF 字节序",
+  "tiff analysis page": "TIFF 分析页",
   "tiff magic": "TIFF 标识",
   "ifd0 entries": "IFD0 条目数",
   "imagewidth": "图像宽度",
   "imagelength": "图像高度",
+  "payload type": "内容类型",
+  characters: "字符数",
+  bytes: "字节数",
+  lines: "行数",
+  scheme: "协议",
+  host: "主机",
+  "query params": "查询参数数",
+  "top-left": "左上角",
+  "top-right": "右上角",
+  "bottom-left": "左下角",
+  "bottom-right": "右下角",
+  "bounding box": "边界框",
+  "box size": "边界框尺寸",
+  coverage: "覆盖率",
+  center: "中心坐标",
+  rotation: "旋转角度",
+  "top edge": "上边长度",
+  "bottom edge": "下边长度",
+  "left edge": "左边长度",
+  "right edge": "右边长度",
   "camera": "相机",
   "major brand": "主兼容品牌",
   "minor version": "次版本",
@@ -313,9 +335,8 @@ const ROW_LABEL_ZH: Record<string, string> = {
 };
 
 /** Localizes a `InfoTable` row label for the active locale; falls back to the raw label. */
-export function localizeRowLabel(label: string): string {
+export function localizeRowLabel(label: string, lang = getUiLang()): string {
   if (!label) return label;
-  const lang = getUiLang();
   if (lang === "en") return label;
   const normalized = label.trim().toLowerCase();
   const lastRun = /^last run(?: (\d+))?$/.exec(normalized);

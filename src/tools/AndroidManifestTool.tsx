@@ -20,12 +20,13 @@
  */
 
 import { copyText } from "../utils/clipboard";
-import { ErrorNotice } from "../components/AnalysisNotice";
+import { FileOpenFeedback } from "../components/AnalysisNotice";
 import React from "react";
 import { AutoTextarea } from "../components/AutoTextarea";
 import { zipSync } from "fflate";
 import { subscribeToolHandoff, takeToolHandoff } from "../core/toolHandoff";
-import { useStaleRunGuard } from "../core/runtime";
+import { useStaleRunGuard, useToolRuntime } from "../core/runtime";
+import { useWorkspaceSessionData } from "../core/runtime/workspaceActivity";
 import { AButton, ALinearProgress, ASegmentedButton, ASegmentedGroup, InfoTable, ToolPanelHeader } from "../components/ui";
 import { copy } from "../i18n";
 import type { AndroidApkEntry, AndroidComponent, AndroidManifestInfo } from "../models";
@@ -34,17 +35,17 @@ import { androidPermissionApiRanges, androidPermissionSeverity, hasAndroidPermis
 import { hexPreview } from "../utils/binary";
 import { downloadBlob, downloadJsonFile, downloadTextFile, formatBytes } from "../utils/files";
 import { createTemporaryRepairIdentity, importRepairIdentity, resignApkV2 } from "../features/android/signingRepair";
-import { verifyAndroidV4Idsig, type AndroidV4Verification } from "../features/android/v4Verify";
+import { createAndroidV4Verification, verifyAndroidV4Idsig, type AndroidV4Verification } from "../features/android/v4Verify";
 import { runWorkerTask } from "../utils/workerTask";
 import { useStoredState } from "../utils/storage";
 import { useToolWorkspace } from "../utils/useToolWorkspace";
+import { takeToolDropFiles } from "../utils/droppedFiles";
 import { clearAnalysisResult, publishAnalysisResult } from "../features/analysis/resultStore";
 import { buildAndroidEnvelope } from "../features/android/envelope";
-import { AndroidSigningDetails } from "../features/android/AndroidSigningDetails";
+import { AndroidSigningDetails, AndroidV4Details } from "../features/android/AndroidSigningDetails";
 import { AndroidApkEntries, type AndroidEntryDirectory } from "../features/android/AndroidApkEntries";
 import { AndroidComponentsDirectory, defaultComponentDirectory } from "../features/android/AndroidComponentsDirectory";
 import { androidTargetApi, reconcileAndroidComponentExposure, summarizeAndroidComponentExposure } from "../features/android/componentExposure";
-import { CopyableValue } from "../components/CertificateDetails";
 import {
   androidManifestXmlForUtf8Download,
   reconcileAndroidManifestSource,
@@ -81,7 +82,13 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
   const [severityFilter, setSeverityFilter] = React.useState<PermSeverity | "all">("all");
   const [entryDirectory, setEntryDirectory] = React.useState<AndroidEntryDirectory>({ query: "", page: 1 });
   const [dropActive, setDropActive] = React.useState(false);
-  const [pendingImport, setPendingImport] = React.useState<File | null>(null);
+  const [importAttempt, setImportAttempt] = React.useState<File | null>(null);
+  const importRuntime = useToolRuntime("android", active, { background: true });
+  const pendingImport = importRuntime.status === "running" ? importAttempt : null;
+  const importCancelled = importRuntime.status === "cancelled";
+  const importError = importRuntime.error && importAttempt
+    ? `${t.androidImportFailedForFile.replace("{name}", () => importAttempt.name)}\n${importRuntime.error.error}`
+    : "";
   const [error, setError] = React.useState("");
   const [sourceFile, setSourceFile] = React.useState<File | null>(null);
   const [repairKeyFile, setRepairKeyFile] = React.useState<File | null>(null);
@@ -90,13 +97,13 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
   const [repairStatus, setRepairStatus] = React.useState("");
   const [stripV1OnRepair, setStripV1OnRepair] = React.useState(true);
   const [v4File, setV4File] = React.useState<File | null>(null);
+  useWorkspaceSessionData(Boolean(sourceFile || importAttempt || repairKeyFile || repairCertFile || v4File));
   const [v4Busy, setV4Busy] = React.useState(false);
   const [v4Result, setV4Result] = React.useState<AndroidV4Verification | null>(null);
   const inputRef = React.useRef<HTMLInputElement | null>(null);
   const permissionSearchRef = React.useRef<HTMLInputElement>(null);
-  const abortRef = React.useRef<AbortController | null>(null);
   const guard = useStaleRunGuard(active);
-  const hasSource = Boolean(info || draftXml.trim() || error);
+  const hasSource = Boolean(info || draftXml.trim() || error || importError);
   const signing = info?.signing;
   const jarSignerPresent = Boolean(signing?.verification?.jarV1?.present);
   const signingAvailable = Boolean(signing?.present || jarSignerPresent);
@@ -137,11 +144,6 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
     setSeverityFilter("all");
   };
 
-  const abortImport = React.useCallback(() => {
-    abortRef.current?.abort();
-    abortRef.current = null;
-  }, []);
-
   const resetSigningActions = React.useCallback(() => {
     setRepairBusy(false);
     setRepairStatus("");
@@ -150,10 +152,10 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
     setV4Result(null);
   }, []);
 
-  const cancelImport = () => {
+  const resetImport = () => {
     guard.next();
-    abortImport();
-    setPendingImport(null);
+    importRuntime.reset();
+    setImportAttempt(null);
   };
 
   const workspace = useToolWorkspace<AndroidWorkspace>({
@@ -176,7 +178,7 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
   });
 
   const editManifest = (text: string) => {
-    if (abortRef.current) cancelImport();
+    if (importAttempt) resetImport();
     workspace.clear();
     setDraftXml(text);
     setError("");
@@ -184,7 +186,7 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
   };
 
   const parseText = () => {
-    cancelImport();
+    resetImport();
     setSourceFile(null);
     resetSigningActions();
     setError("");
@@ -205,8 +207,9 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
 
   const handleFile = async (file?: File) => {
     if (!file || !active) return;
-    const requestId = guard.next();
-    abortImport();
+    guard.next();
+    importRuntime.cancel();
+    setImportAttempt(file);
     if (repairBusy) {
       setRepairBusy(false);
       setRepairStatus("");
@@ -218,62 +221,53 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
     }
     setDropActive(false);
     setError("");
-    const reportImportError = (detail: string) => setError(
-      `${t.androidImportFailedForFile.replace("{name}", () => file.name)}\n${detail}`
-    );
-    if (file.size > MAX_ARCHIVE_SIZE) {
-      setPendingImport(null);
-      reportImportError(t.files_larger_than_256_mib_are_not_opened_in_the_browser);
-      return;
-    }
-    setPendingImport(file);
-    const controller = new AbortController();
-    abortRef.current = controller;
-    let manifestValidation: MessageChannel | undefined;
+    const oversized = file.size > MAX_ARCHIVE_SIZE;
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      if (!guard.isCurrent(requestId) || controller.signal.aborted) return;
-      const channel = new MessageChannel();
-      manifestValidation = channel;
-      channel.port1.onmessage = ({ data: xml }: MessageEvent<string>) => {
-        if (controller.signal.aborted) return;
+      await importRuntime.run(async ({ signal, requestId }) => {
+        if (oversized) throw new Error(t.files_larger_than_256_mib_are_not_opened_in_the_browser);
+        let manifestValidation: MessageChannel | undefined;
         try {
-          services.readAndroidManifestDocument(xml);
-        } catch {
-          channel.port1.postMessage(false);
-          return;
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          signal.throwIfAborted();
+          const channel = new MessageChannel();
+          manifestValidation = channel;
+          channel.port1.onmessage = ({ data: xml }: MessageEvent<string>) => {
+            if (signal.aborted) return;
+            try {
+              services.readAndroidManifestDocument(xml);
+            } catch {
+              channel.port1.postMessage(false);
+              return;
+            }
+            channel.port1.postMessage(true);
+          };
+          const result = await runWorkerTask<AndroidManifestWorkerRequest, AndroidManifestWorkerResult>({
+            createWorker: () => new Worker(new URL("../workers/android.worker.ts", import.meta.url), { type: "module" }),
+            request: { bytes, manifestValidation: channel.port2 },
+            transfer: [bytes.buffer, channel.port2],
+            signal,
+            timeoutMs: 180_000
+          });
+          signal.throwIfAborted();
+          const next = services.parseAndroidManifest(result.xml, file.name, file.size, result.sourceInfo);
+          importRuntime.commit(requestId, () => {
+            setSourceFile(file);
+            setImportAttempt(null);
+            resetSigningActions();
+            const analyzed = { info: next, xml: result.xml };
+            setSnapshot(analyzed);
+            setDraftXml("");
+            publishAnalysisResult("android", buildAndroidEnvelope(next), [file]);
+            workspace.save(analyzed);
+            resetReview();
+          });
+        } finally {
+          manifestValidation?.port1.close();
+          manifestValidation?.port2.close();
         }
-        channel.port1.postMessage(true);
-      };
-      const result = await runWorkerTask<AndroidManifestWorkerRequest, AndroidManifestWorkerResult>({
-        createWorker: () => new Worker(new URL("../workers/android.worker.ts", import.meta.url), { type: "module" }),
-        request: { bytes, manifestValidation: channel.port2 },
-        transfer: [bytes.buffer, channel.port2],
-        signal: controller.signal,
-        timeoutMs: 180_000
-      });
-      if (!guard.isCurrent(requestId) || controller.signal.aborted) return;
-      const next = services.parseAndroidManifest(result.xml, file.name, file.size, result.sourceInfo);
-      guard.commit(requestId, () => {
-        setSourceFile(file);
-        resetSigningActions();
-        const analyzed = { info: next, xml: result.xml };
-        setSnapshot(analyzed);
-        setDraftXml("");
-        publishAnalysisResult("android", buildAndroidEnvelope(next), [file]);
-        workspace.save(analyzed);
-        resetReview();
-      });
-    } catch (caught) {
-      if (controller.signal.aborted || !guard.isCurrent(requestId)) return;
-      reportImportError(caught instanceof Error ? caught.message : String(caught));
-    } finally {
-      manifestValidation?.port1.close();
-      manifestValidation?.port2.close();
-      if (abortRef.current === controller) {
-        abortRef.current = null;
-        setPendingImport(null);
-      }
+      }, { recovery: oversized ? "reset" : "retry" });
+    } catch {
+      // The runtime reports import failures and cancellations.
     }
   };
 
@@ -290,7 +284,7 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
   }, [active]);
 
   const resetWorkspace = (keepDraft = false) => {
-    cancelImport();
+    resetImport();
     workspace.clear();
     if (!keepDraft) setDraftXml("");
     setSnapshot(null);
@@ -304,18 +298,14 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
     if (inputRef.current) inputRef.current.value = "";
   };
 
-  React.useEffect(() => () => {
-    guard.next();
-    abortImport();
-  }, [abortImport, guard]);
+  React.useEffect(() => () => { guard.next(); }, [guard]);
 
   React.useEffect(() => {
     if (active) return;
     guard.next();
-    abortImport();
-    setPendingImport(null);
+    setDropActive(false);
     resetSigningActions();
-  }, [abortImport, active, guard, resetSigningActions]);
+  }, [active, guard, resetSigningActions]);
 
   const exportInfoJson = () => {
     if (!info) return;
@@ -349,12 +339,9 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
       const result = await verifyAndroidV4Idsig(new Uint8Array(apkBuffer), new Uint8Array(idsigBuffer));
       guard.commit(requestId, () => setV4Result(result));
     } catch (caught) {
-      guard.commit(requestId, () => setV4Result({
-        present: true, verified: false, version: null, complete: false, signatureAlgorithmId: null, signatureAlgorithm: "--",
-        signatureVerified: false, publicKeyMatchesCertificate: false, rootHashVerified: false, treeVerified: null,
-        apkDigestMatchesV2V3: false, certificateMatchesV2V3: false, certificateSha256: "", expectedRootHash: "", actualRootHash: "",
-        errors: [caught instanceof Error ? caught.message : String(caught)], warnings: []
-      }));
+      const failed = createAndroidV4Verification(file.size > 0);
+      failed.errors.push(caught instanceof Error ? caught.message : String(caught));
+      guard.commit(requestId, () => setV4Result(failed));
     } finally {
       guard.commit(requestId, () => setV4Busy(false));
     }
@@ -427,7 +414,7 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
       <section className="tool-panel wide-panel android-simple-source-panel manifest-input-panel">
         <ToolPanelHeader
           title={t.open_apk_or_manifest}
-          actions={<AButton variant="text" disabled={!draftXml && !info && !error && !pendingImport} onClick={() => resetWorkspace()}>{t.clear}</AButton>}
+          actions={<AButton variant="text" disabled={!draftXml && !info && !error && !importAttempt} onClick={() => resetWorkspace()}>{t.clear}</AButton>}
         />
         <input
           className="hidden-file-input"
@@ -450,7 +437,11 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
           }}
           onDragOver={(event) => { event.preventDefault(); setDropActive(true); }}
           onDragLeave={() => setDropActive(false)}
-          onDrop={(event) => { event.preventDefault(); setDropActive(false); void handleFile(event.dataTransfer.files?.[0]); }}
+          onDrop={(event) => {
+            setDropActive(false);
+            const file = takeToolDropFiles(event)?.[0];
+            if (file) void handleFile(file);
+          }}
         >
           <strong>{info ? info.name : t.uploadManifest}</strong>
           <span>{info ? `${localizedSourceFormat} · ${formatBytes(info.size)}` : (t.apk_xml_or_binary_axml)}</span>
@@ -459,11 +450,13 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
           <div className="android-import-progress">
             <div>
               <span role="status">{t.androidImportingFile.replace("{name}", () => pendingImport.name)}</span>
-              <AButton variant="text" onClick={cancelImport}>{t.androidCancelImport}</AButton>
+              <AButton variant="text" onClick={importRuntime.cancel}>{t.androidCancelImport}</AButton>
             </div>
             <ALinearProgress />
           </div>
         )}
+        {importCancelled && <FileOpenFeedback fileName={importAttempt?.name ?? ""} currentName={info?.name}
+          loading={false} cancelled error="" t={t} />}
         {!snapshot && <AutoTextarea
           className="single-textarea android-simple-editor manifest-textarea"
           aria-label={t.androidmanifest_xml_input}
@@ -485,11 +478,13 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
         <div className="android-simple-primary-action">
           {!info && <AButton variant="filled" disabled={!draftXml.trim()} onClick={parseText}>{t.parseManifest}</AButton>}
           <AButton variant="outlined" onClick={() => inputRef.current?.click()}>{t.uploadManifest}</AButton>
+          {importAttempt && (importCancelled || importRuntime.error?.recovery === "retry") && <AButton variant="outlined"
+            onClick={() => void handleFile(importAttempt)}>{t.retryLocalFile}</AButton>}
           <AButton variant="text" disabled={!displayedXml} onClick={() => void copyText(displayedXml)}>{t.copy} XML</AButton>
           <AButton variant="text" disabled={!displayedXml} onClick={() => downloadTextFile(`decoded-android-manifest-${Date.now()}.xml`, androidManifestXmlForUtf8Download(displayedXml), "application/xml;charset=utf-8")}>{t.download_xml}</AButton>
         </div>
         {workspace.state === "failed" && <div className="forensic-inline-note" role="status">{t.androidWorkspaceStorageFailed}</div>}
-        {error && <pre className="result-box android-simple-error" role="alert">{error}</pre>}
+        {(error || importError) && <pre className="result-box android-simple-error" role="alert">{error || importError}</pre>}
       </section>
 
       {info && (
@@ -573,22 +568,7 @@ export function AndroidManifestTool({ t, services, active = true }: { t: (typeof
                   {v4File ? <span className="muted">{v4File.name}</span> : null}
                 </div>
                 {v4Busy ? <ALinearProgress /> : null}
-                {v4Result ? <>
-                  <InfoTable rows={[
-                    [t.v4_result, v4Result.verified ? (t.verified) : (t.failed)],
-                    [t.format, `v${v4Result.version ?? "?"} · ${v4Result.complete ? (t.complete) : (t.stripped)}`],
-                    [t.signature, `${v4Result.signatureAlgorithm} · ${v4Result.signatureVerified ? "✓" : "✗"}`],
-                    [t.certificate_public_key, v4Result.publicKeyMatchesCertificate ? "✓" : "✗"],
-                    [t.merkle_root, v4Result.rootHashVerified ? "✓" : "✗"],
-                    [t.merkle_tree, v4Result.treeVerified == null ? (t.recalculated_stripped_idsig) : v4Result.treeVerified ? "✓" : "✗"],
-                    [t.apk_digest_v2_v3, v4Result.apkDigestMatchesV2V3 ? "✓" : "✗"],
-                    [t.signer_cert_v2_v3, v4Result.certificateMatchesV2V3 ? "✓" : "✗"]
-                  ]} />
-                  {v4Result.certificateSha256 && <CopyableValue label={t.signer_certificate_sha_256} value={v4Result.certificateSha256}
-                    copyLabel={t.copySha256} t={t} />}
-                  {v4Result.errors.length ? <ErrorNotice message={v4Result.errors.join(" · ")} /> : null}
-                  {v4Result.warnings.length ? <div className="forensic-inline-note">{v4Result.warnings.join(" · ")}</div> : null}
-                </> : null}
+                {v4Result && <AndroidV4Details t={t} result={v4Result} />}
               </div>
               <div className="tool-panel android-signing-signer">
                 <ToolPanelHeader title={t.re_sign_signature_repair} subtitle={t.creates_a_new_valid_v2_signature_it_never_restores_an_unknown_original_private_key} />

@@ -20,9 +20,10 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { analysisResultText, type AnalysisEnvelope } from "../src/features/analysis/result";
+import { analysisResultText, envelopeReportMarkdown, type AnalysisEnvelope } from "../src/features/analysis/result";
 import { clearAnalysisResult, currentAnalysisResult, publishAnalysisResult } from "../src/features/analysis/resultStore";
 import { analysisSummaryForExport, serializeAnalysisSnapshot } from "../src/features/analysis/snapshot";
+import { copy } from "../src/i18n";
 
 describe("structured analysis result", () => {
   it("publishes a result independently from the rendered DOM", () => {
@@ -59,5 +60,29 @@ describe("structured analysis result", () => {
       typed: { type: "Uint16Array", byteLength: 4, retained: false },
       blob: { type: "Blob", byteLength: 4, retained: false },
     });
+  });
+
+  it("reports the text and Markdown artifact limits without reducing the JSON summary", () => {
+    const artifacts = Array.from({ length: 201 }, (_, index) => ({
+      id: String(index), label: `Artifact-${String(index + 1).padStart(3, "0")}`, kind: "extracted", offset: index
+    }));
+    const result = {
+      schemaVersion: "1", id: "test-limit",
+      analyzer: { id: "binary", version: "test" },
+      source: [],
+      run: { startedAt: "2026-01-01T00:00:00.000Z", completedAt: "2026-01-01T00:00:01.000Z" },
+      summary: { title: "Binary analysis", text: "Artifacts" },
+      findings: [], indicators: [], artifacts, timeline: [], limitations: [], data: {}
+    } satisfies AnalysisEnvelope;
+    const text = analysisResultText(result);
+    const markdown = envelopeReportMarkdown(result, copy.zh);
+    expect(text).toContain("first 100 of 201 artifacts");
+    expect(text).toContain("Artifact-100");
+    expect(text).not.toContain("Artifact-101");
+    expect(markdown).toContain("前 200 项产物，共 201 项");
+    expect(markdown).toContain("Artifact-200");
+    expect(markdown).not.toContain("Artifact-201");
+    expect(analysisSummaryForExport(result).artifacts).toEqual(artifacts);
+    expect(envelopeReportMarkdown({ ...result, artifacts: artifacts.slice(1) }, copy.zh)).not.toContain("收录本次分析");
   });
 });

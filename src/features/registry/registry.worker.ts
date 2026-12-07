@@ -19,11 +19,18 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { parseRegistryHive } from "./analyzer";
+import { sha256Bytes } from "../../utils/sha256";
+import { parseRegistryHive, type RegistryHive } from "./analyzer";
 
-self.onmessage = (event: MessageEvent<{ bytes: ArrayBuffer }>) => {
+export type RegistryWorkerRequest = { bytes: ArrayBuffer; fingerprint: boolean };
+export type RegistryWorkerResult = { hive: RegistryHive; sha256?: string };
+
+self.onmessage = (event: MessageEvent<RegistryWorkerRequest>) => {
   try {
-    self.postMessage({ type: "result", result: parseRegistryHive(new Uint8Array(event.data.bytes)) });
+    const bytes = new Uint8Array(event.data.bytes);
+    const result: RegistryWorkerResult = { hive: parseRegistryHive(bytes) };
+    if (event.data.fingerprint) result.sha256 = sha256Bytes(bytes);
+    self.postMessage({ type: "result", result });
   } catch (caught) {
     self.postMessage({ type: "error", error: caught instanceof Error ? caught.message : String(caught) });
   }

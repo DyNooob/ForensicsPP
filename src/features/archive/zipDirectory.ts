@@ -56,6 +56,7 @@ export type ZipExpansionPolicy = {
 const END_RECORD_BYTES = 22;
 const END_SEARCH_BYTES = 65_535 + END_RECORD_BYTES;
 const MAX_DIRECTORY_BYTES = 16 * 1024 * 1024;
+export const MAX_CLASSIC_ZIP_ENTRIES = 0xfffe;
 const utf8Decoder = new TextDecoder();
 const legacyDecoder = new TextDecoder("windows-1252");
 
@@ -80,7 +81,7 @@ export function readZipEndRecord(bytes: Uint8Array, offset: number, windowOffset
   const archiveOffset = eocdOffset - directoryOffset - directorySize;
   const endOffset = eocdOffset + END_RECORD_BYTES + view.getUint16(20, true);
   if (archiveOffset < 0 || endOffset > sourceSize || view.getUint16(8, true) !== declaredEntries ||
-      declaredEntries === 0xffff || directorySize === 0xffffffff || directoryOffset === 0xffffffff ||
+      declaredEntries > MAX_CLASSIC_ZIP_ENTRIES || directorySize === 0xffffffff || directoryOffset === 0xffffffff ||
       (declaredEntries > 0 && directorySize < 46)) return null;
   return { archiveOffset, eocdOffset, endOffset, directoryOffset, directorySize, declaredEntries };
 }

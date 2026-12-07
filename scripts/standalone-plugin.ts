@@ -20,6 +20,8 @@
  */
 
 import type { Plugin } from "vite";
+import { gzipSync } from "node:zlib";
+import deferredWorkerNames from "./portable-workers.json";
 
 /** Bundle analyzers as self-contained Blob workers, including nested PDF workers. */
 export function offlineRuntimePlugin(): Plugin {
@@ -30,24 +32,51 @@ export function offlineRuntimePlugin(): Plugin {
       if (!/\.[cm]?[jt]sx?$/.test(id) || id.includes("node_modules")) return;
       let code = source;
       const imports: string[] = [];
-      code = code.replace(/new Worker\(new URL\((['"])([^'"]+\.worker\.ts)\1, import\.meta\.url\),\s*\{\s*type:\s*['"]module['"]\s*\}\)/g,
-        (_match, _quote, path: string) => {
+      code = code.replace(/(createWorker:\s*\(\)\s*=>\s*)?new Worker\(new URL\((['"])([^'"]+\.worker\.ts)\2, import\.meta\.url\),\s*\{\s*type:\s*['"]module['"]\s*\}\)/g,
+        (_match, factory: string | undefined, _quote, path: string) => {
           const name = `OfflineWorker${imports.length}`;
+          const deferred = factory && deferredWorkerNames.some((id) => path.endsWith(`/${id}.worker.ts`));
+          if (deferred) {
+            imports.push(
+              `import ${name} from ${JSON.stringify(`${path}?worker&url`)};`,
+              `import { createDeferredOfflineWorker as create${name} } from "/src/core/runtime/offlineWorker";`,
+            );
+            return `createWorker: (signal) => create${name}(${name}, signal)`;
+          }
           imports.push(`import ${name} from ${JSON.stringify(`${path}?worker&inline`)};`);
-          return `new ${name}()`;
+          return `${factory ?? ""}new ${name}()`;
         });
       if (id.endsWith("/features/document/pdfjs.worker.ts")) {
         // With inlineDynamicImports the PDF engine initializes in a microtask
         // before the worker receives requests; classic workers cannot use TLA.
         code = code.replace('await import("pdfjs-dist/build/pdf.worker.mjs")', 'void import("pdfjs-dist/build/pdf.worker.mjs")');
       }
-      if (id.endsWith("/features/document/pdf.ts")) {
-        code = code.replace('import pdfWorkerUrl from "./pdfjs.worker.ts?worker&url";', 'import OfflinePdfWorker from "./pdfjs.worker.ts?worker&inline";');
-        code = code.replace('pdfjs.GlobalWorkerOptions.workerSrc = typeof window === "undefined"', 'if (typeof Worker !== "undefined") pdfjs.GlobalWorkerOptions.workerPort = new OfflinePdfWorker();\n    else pdfjs.GlobalWorkerOptions.workerSrc = typeof window === "undefined"');
-        code = code.replace(': pdfWorkerUrl;', ': "";');
-      }
       return code === source ? undefined : { code: imports.join("\n") + "\n" + code, map: null };
     }
+  };
+}
+
+/** Wrap the large workers as classic scripts so the browser can read them on demand under file://. */
+export function deferredOfflineWorkersPlugin(): Plugin {
+  return {
+    name: "forensicspp-deferred-offline-workers",
+    generateBundle: {
+      order: "post",
+      handler(_options, bundle) {
+        const html = bundle["index.html"];
+        if (!html || html.type !== "asset" || typeof html.source !== "string") throw new Error("Missing offline application entry");
+        const files = deferredWorkerNames.map((name) => {
+          const pattern = new RegExp(`^(?:assets/)?${name}\\.worker-[\\w-]+\\.js$`);
+          const matches = Object.values(bundle).filter((output) => pattern.test(output.fileName));
+          const worker = matches[0];
+          if (matches.length !== 1 || worker.type !== "asset") throw new Error(`Expected one deferred offline worker for ${name}`);
+          const compressed = gzipSync(worker.source, { level: 9 });
+          worker.source = `document.currentScript.dataset.fppWorkerGzip = "${compressed.toString("base64")}";\n`;
+          return worker.fileName;
+        });
+        html.source = html.source.replace("</head>", `<meta name="offline-workers" content="${files.join(",")}">\n</head>`);
+      },
+    },
   };
 }
 
@@ -59,8 +88,7 @@ export function standalonePlugin(): Plugin {
     config: () => ({
       base: "./",
       build: {
-        // Keep remaining static resources beside index.html. Worker payloads
-        // are embedded separately by offlineRuntimePlugin and run as Blobs.
+        // Workers run as Blobs. Larger engines load from sibling scripts.
         assetsDir: "",
         assetsInlineLimit: () => true,
         cssCodeSplit: false,

@@ -19,7 +19,7 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import type { ExtractedStringRow, TimelineEvent, WindowsArtifactAnalysis, WindowsArtifactFinding, WindowsArtifactRecord } from "../../models";
+import type { ExtractedStringRow, WindowsArtifactAnalysis, WindowsArtifactFinding, WindowsArtifactRecord } from "../../models";
 import { hexPreview, previewText, readAscii } from "../../utils/binary";
 import { formatBytes } from "../../utils/files";
 import { isPrivateHost } from "../../utils/forensics";
@@ -94,7 +94,7 @@ export function analyzeWindowsArtifact(bytes: Uint8Array, name: string): Windows
   const rows: Array<[string, string]> = [["Name", name], ["Size", formatBytes(bytes.length)], ["Header", hexPreview(bytes, 16)]];
   const findings: WindowsArtifactFinding[] = [];
   let artifactType = "Generic Windows-related File";
-  let timeline: TimelineEvent[] = [];
+  let timeline: WindowsArtifactAnalysis["timeline"] = [];
   let records: WindowsArtifactRecord[] = [];
   let structuredPaths: ExtractedStringRow[] | undefined;
   let textPreviewValue = "";

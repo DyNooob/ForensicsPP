@@ -49,7 +49,7 @@ export function defaultCaseReportMeta(): CaseReportMeta {
   };
 }
 
-export function compactReportText(value: string, limit = 24000) {
+export function compactReportText(value: string, limit = 24000, marker = "[内容已截断]") {
   const normalized = value.replace(/\n{3,}/g, "\n\n").trim();
-  return normalized.length > limit ? `${normalized.slice(0, limit)}\n\n[内容已截断]` : normalized;
+  return normalized.length > limit ? `${normalized.slice(0, limit)}\n\n${marker}` : normalized;
 }

@@ -23,9 +23,10 @@ import { copyText } from "../utils/clipboard";
 import React from "react";
 import { statusPresentation } from "../core/analysisPresentation";
 import { localizeRowLabel } from "../i18nRowLabels";
+import { useUiLang } from "../uiLang";
 import { Button, Checkbox, Input, InputNumber, Progress, Select } from "antd";
 import { CopyOutlined } from "@ant-design/icons";
-import type { ButtonProps, CheckboxProps, InputNumberProps, InputProps, SelectProps } from "antd";
+import type { ButtonProps, CheckboxProps, InputNumberProps, InputProps, InputRef, SelectProps } from "antd";
 
 export type AButtonProps = Omit<ButtonProps, "type" | "variant"> & {
   variant?: "filled" | "outlined" | "text" | string;
@@ -42,8 +43,9 @@ export function AButton({ variant, className, ...props }: AButtonProps) {
   );
 }
 
-export function ALinearProgress() {
-  return <Progress className="app-linear-progress" percent={100} showInfo={false} status="active" />;
+export function ALinearProgress({ percent, label }: { percent?: number; label?: string } = {}) {
+  return <Progress className="app-linear-progress" percent={percent ?? 100} showInfo={false}
+    status={percent === undefined ? "active" : "normal"} aria-label={label} />;
 }
 
 type SegmentedContextValue = {
@@ -99,12 +101,12 @@ export function ATextField({
   variant: _variant,
   onInput,
   ...props
-}: InputProps & { clearable?: boolean; label?: string; variant?: string }) {
+}: InputProps & { clearable?: boolean; label?: string; variant?: string; ref?: React.Ref<InputRef> }) {
   return <Input {...props} allowClear={clearable ?? props.allowClear} onInput={onInput} />;
 }
 
 export function APasswordField(props: InputProps) {
-  return <Input.Password {...props} />;
+  return <Input.Password {...props} data-report-private />;
 }
 
 export function ACheckbox({ className, ...props }: CheckboxProps) {
@@ -136,31 +138,28 @@ export function AListSubheader({ children }: React.HTMLAttributes<HTMLDivElement
 export function AListItem({
   className,
   active,
-  description,
   children,
   onClick,
+  href,
   title,
   "aria-current": ariaCurrent,
   "data-tool-nav-id": toolId
-}: React.HTMLAttributes<HTMLButtonElement> & {
+}: React.AnchorHTMLAttributes<HTMLAnchorElement> & {
   active?: boolean;
-  rounded?: boolean;
-  description?: React.ReactNode;
-  "description-line"?: number;
+  href: string;
   "data-tool-nav-id"?: string;
 }) {
   return (
-    <button
+    <a
       className={["app-list-item", active ? "active" : "", className].filter(Boolean).join(" ")}
-      type="button"
+      href={href}
       title={title}
       aria-current={ariaCurrent}
       data-tool-nav-id={toolId}
       onClick={onClick}
     >
       <span>{children}</span>
-      {description && <small>{description}</small>}
-    </button>
+    </a>
   );
 }
 
@@ -294,13 +293,14 @@ export function ToolWorkspaceFrame({ children }: { children: React.ReactNode }) 
 }
 
 export function InfoTable({ rows }: { rows: Array<[string, string]> }) {
+  const lang = useUiLang();
   return (
     <table className="info-table">
       <tbody>
         {rows.map(([label, value], index) => {
-          const presentation = statusPresentation(label, value);
+          const presentation = statusPresentation(label, value, lang === "en");
           return <tr key={`${label}-${index}`} data-severity={presentation.level}>
-            <th scope="row">{localizeRowLabel(label)}</th>
+            <th scope="row">{localizeRowLabel(label, lang)}</th>
             <td>{presentation.value}</td>
           </tr>;
         })}
@@ -309,21 +309,30 @@ export function InfoTable({ rows }: { rows: Array<[string, string]> }) {
   );
 }
 
-export function ResponsiveDataTable({ headings, rows, className, label, pagination }: {
+export function ResponsiveDataTable({ headings, rows, className, label, pagination, scrollClassName, scrollRef }: {
   headings: string[];
-  rows: Array<{ key: React.Key; cells: React.ReactNode[] }>;
+  rows: Array<{
+    key: React.Key;
+    cells: React.ReactNode[];
+    selected?: boolean;
+    severity?: "info" | "warn" | "danger";
+    onClick?: React.MouseEventHandler<HTMLTableRowElement>;
+  }>;
   className?: string;
   label?: string;
   pagination?: { first: number; total: number };
+  scrollClassName?: string;
+  scrollRef?: React.Ref<HTMLDivElement>;
 }) {
   return (
-    <div className="table-scroll compact-scroll">
+    <div className={["table-scroll", "compact-scroll", scrollClassName].filter(Boolean).join(" ")} ref={scrollRef}>
       <table className={["data-table", "responsive-data-table", className].filter(Boolean).join(" ")} role="table"
         aria-label={label} aria-rowcount={pagination && pagination.total + 1}>
         <thead role="rowgroup"><tr role="row" aria-rowindex={pagination && 1}>{headings.map((heading) => <th key={heading} scope="col" role="columnheader">{heading}</th>)}</tr></thead>
         <tbody role="rowgroup">
-          {rows.map(({ key, cells }, rowIndex) => (
-            <tr key={key} role="row" aria-rowindex={pagination && pagination.first + rowIndex + 2}>
+          {rows.map(({ key, cells, selected, severity, onClick }, rowIndex) => (
+            <tr key={key} role="row" aria-rowindex={pagination && pagination.first + rowIndex + 2}
+              className={selected ? "selected-row" : undefined} data-severity={severity} onClick={onClick}>
               {cells.map((cell, index) => (
                 <td key={headings[index]} role="cell">
                   <span className="responsive-data-label" aria-hidden="true">{headings[index]}</span>

@@ -24,7 +24,7 @@ import type {
   AndroidSigningSignerVerification,
   AndroidSigningVerification
 } from "../../models";
-import { inspectApkSigningBlock } from "./signing";
+import { checkApkSignedDataEnd, inspectApkSigningBlock } from "./signing";
 import { verifyJarV1Signature } from "./v1Verify";
 
 const APK_SIG_MAGIC = "APK Sig Block 42";
@@ -139,9 +139,8 @@ function parseRawSignedData(bytes: Uint8Array, signedData: Slice, scheme: "v2" |
     maxSdk = readU32(bytes, cursor + 4);
     cursor += 8;
   }
-  const attrs = readLengthPrefixed(bytes, cursor, signedData.end); cursor = attrs.next;
-  if (cursor !== signedData.end) throw new Error(`APK ${scheme} signed-data has trailing bytes.`);
-  void attrs;
+  const attrs = readLengthPrefixed(bytes, cursor, signedData.end);
+  checkApkSignedDataEnd(bytes, attrs.next, signedData.end, scheme);
   return {
     digests: rawAlgorithmRecords(bytes, digests.slice),
     certificates: rawCertificates(bytes, certificates.slice),
@@ -306,7 +305,7 @@ async function digest(hash: "SHA-256" | "SHA-512", bytes: Uint8Array) {
 }
 
 async function apkContentDigest(bytes: Uint8Array, layout: ApkLayout, hash: "SHA-256" | "SHA-512") {
-  const eocd = bytes.slice(layout.eocdOffset);
+  const eocd = Uint8Array.from(bytes.subarray(layout.eocdOffset));
   new DataView(eocd.buffer, eocd.byteOffset, eocd.byteLength).setUint32(16, layout.blockOffset, true);
   const sections = [
     bytes.subarray(0, layout.blockOffset),

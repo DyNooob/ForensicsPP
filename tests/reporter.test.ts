@@ -23,9 +23,10 @@ import { File } from "node:buffer";
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { buildReportHtml, buildReportMarkdown, caseNoteRiskLevel } from "../src/features/reporter/CaseReporter";
+import { caseReportTimelineEntries, caseReportTimelineRows, findTimelineEvidence } from "../src/features/reporter/reportDocument";
 import { rememberedTimelineEvents, rememberTimelineEvents, timelineBounds } from "../src/features/reporter/timeline";
 import { normalizeCaseBundle, recoverStoredCaseNotes } from "../src/features/reporter/importer";
-import { verifyEvidenceRegister } from "../src/features/reporter/verification";
+import { selectEvidenceVerificationFiles, verifyEvidenceRegister } from "../src/features/reporter/verification";
 import { copy } from "../src/i18n";
 import { fingerprintEvidenceFiles } from "../src/features/reporter/evidence";
 import { evidenceIdForFile } from "../src/core/evidence/identity";
@@ -33,6 +34,24 @@ import type { CaseNote } from "../src/models";
 import { envelopeReportMarkdown, type AnalysisEnvelope } from "../src/features/analysis/result";
 
 describe("report evidence registration", () => {
+  it("links a timeline event by evidence identity while keeping the exported timeline shape and digest", () => {
+    const first = { name: "sample.log", id: "evid:first", size: 1, type: "text/plain" };
+    const second = { ...first, id: "evid:second", size: 2 };
+    const event = { iso: "2025-01-01T00:00:00.000Z", local: "", raw: "original", format: "ISO", line: 2,
+      source: first.name, sourceId: second.id, context: "Recorded event" };
+    const note: CaseNote = { id: "report-item", title: "Sample", tool: "Timeline", content: "Sample report",
+      createdAt: "2025-02-01T00:00:00.000Z", timelineEvents: [event], evidenceFiles: [first, second] };
+    expect(findTimelineEvidence(note, event)).toBe(second);
+    expect(findTimelineEvidence(note, { ...event, sourceId: undefined })).toBeUndefined();
+    expect(findTimelineEvidence({ ...note, evidenceFiles: [first] }, event)).toBeUndefined();
+    expect(findTimelineEvidence({ ...note, evidenceFiles: [first] }, { ...event, sourceId: undefined })).toBe(first);
+    expect(caseReportTimelineEntries([note]).map(({ note, eventIndex }) => [note.id, eventIndex])).toEqual([[note.id, 0], [note.id, -1]]);
+    const [exported] = caseReportTimelineRows([note]);
+    expect(exported).toEqual({ index: 1, at: event.iso, tool: note.tool, title: event.context,
+      detail: "ISO · sample.log · 2", risk: "normal",
+      digest: createHash("sha256").update(`${note.id}:${event.iso}:${event.raw}:${event.context}:0`).digest("hex") });
+  });
+
   it("does not promote ordinary evidence text to a review item", () => {
     const note = {
       id: "note-risk-normal",
@@ -123,6 +142,8 @@ describe("report evidence registration", () => {
       sourceId: "evid:06fb8002-29cf-46e0-9f24-3bd5c017d04d",
       context: "user login from 192.0.2.10",
       contextTruncated: true,
+      matchingContext: { text: "remote keyword", column: 6_201 },
+      timeBasis: { kind: "assumed", zone: "+08:00", offsetMinutes: 480 },
       epochMs: 1_752_503_230_000
     }]);
 
@@ -132,7 +153,9 @@ describe("report evidence registration", () => {
       sourceId: "evid:06fb8002-29cf-46e0-9f24-3bd5c017d04d",
       column: 7,
       context: "user login from 192.0.2.10",
-      contextTruncated: true
+      contextTruncated: true,
+      matchingContext: { text: "remote keyword", column: 6_201 },
+      timeBasis: { kind: "assumed", zone: "+08:00", offsetMinutes: 480 },
     })]);
 
     const markdown = buildReportMarkdown([{
@@ -145,7 +168,10 @@ describe("report evidence registration", () => {
     }], copy.zh);
 
     expect(markdown).toContain("## Parsed Timeline Events");
+    expect(markdown).toContain("按 UTC+08:00 解释");
     expect(markdown).toContain("auth.log · evid:06fb8002-29cf-46e0-9f24-3bd5c017d04d | 4:7 | user login from 192.0.2.10 […]");
+    expect(markdown).toContain("关键词附近摘录，起于原行第 6201 列。");
+    expect(markdown).toContain("remote keyword");
   });
 
   it("calculates timeline bounds by event time rather than source order", () => {
@@ -178,7 +204,13 @@ describe("report evidence registration", () => {
           source: "auth.log",
           sourceId: "evid:06fb8002-29cf-46e0-9f24-3bd5c017d04d",
           context: "login event",
-          contextTruncated: true
+          contextTruncated: true,
+          matchingContext: { text: "trace token", column: 5_000 },
+          timeBasis: { kind: "explicit", zone: "UTC", offsetMinutes: 0 },
+        }, {
+          iso: "2025-01-02T00:05:00.000Z",
+          format: "Syslog (RFC 3164)",
+          timeBasis: { kind: "assumed", zone: "+08:00", offsetMinutes: 480, assumedYear: 2025 },
         }],
         digest: "ignored"
       }]
@@ -189,9 +221,15 @@ describe("report evidence registration", () => {
     expect(bundle.notes[0].evidenceFiles?.[0].sha256).toBe("b".repeat(64));
     expect(bundle.notes[0].timelineEvents?.[0]).toMatchObject({
       context: "login event", contextTruncated: true, column: 15,
-      sourceId: "evid:06fb8002-29cf-46e0-9f24-3bd5c017d04d"
+      sourceId: "evid:06fb8002-29cf-46e0-9f24-3bd5c017d04d",
+      matchingContext: { text: "trace token", column: 5_000 },
+      timeBasis: { kind: "explicit", zone: "UTC", offsetMinutes: 0 },
     });
     expect(bundle.notes[0]).not.toHaveProperty("digest");
+    expect(bundle.notes[0].timelineEvents?.[1].timeBasis).toEqual({
+      kind: "assumed", zone: "+08:00", offsetMinutes: 480, assumedYear: 2025,
+    });
+    expect(buildReportMarkdown(bundle.notes, copy.zh)).toContain("按 2025 年、UTC+08:00 解释");
   });
 
   it("rejects a non-bundle JSON value", () => {
@@ -254,6 +292,59 @@ describe("report evidence registration", () => {
     expect(result.rows.map((row) => row.status)).toEqual(["missing", "match", "match"]);
     expect(result.rows.map((row) => row.uploaded)).toEqual([undefined, uploadA, uploadB]);
     expect(result.unregisteredCount).toBe(0);
+  });
+
+  it("keeps same-name acquisitions paired to their exact directory when their contents are swapped", () => {
+    const file = new File(["abcd"], "evidence.bin");
+    const first = { name: "capture\\a\\evidence.bin", size: file.size, type: file.type, id: evidenceIdForFile(file), sha256: "a".repeat(64) };
+    const second = { ...first, name: "capture/b/evidence.bin", id: evidenceIdForFile(new File(["efgh"], file.name)), sha256: "b".repeat(64) };
+    const uploadA = { name: "capture/a/evidence.bin", size: 4, type: "", sha256: second.sha256 };
+    const uploadB = { ...uploadA, name: second.name, sha256: first.sha256 };
+    const other = { ...uploadA, name: "capture/A/evidence.bin", sha256: first.sha256 };
+    const result = verifyEvidenceRegister([first, second, { ...first }], [uploadB, other, uploadA]);
+    expect(result.rows.map((row) => row.status)).toEqual(["mismatch", "mismatch", "mismatch"]);
+    expect(result.rows.map((row) => row.uploaded)).toEqual([uploadA, uploadB, uploadA]);
+    expect(result.unregisteredCount).toBe(1);
+    expect(verifyEvidenceRegister([first], [other]).rows[0].status).toBe("missing");
+  });
+
+  it("reserves an exact path for its registered acquisition before pairing a legacy basename", () => {
+    const legacy = { name: "evidence.bin", size: 4, type: "", sha256: "a".repeat(64) };
+    const registered = { ...legacy, name: "capture/a/evidence.bin" };
+    const upload = { ...registered, sha256: "b".repeat(64) };
+    const result = verifyEvidenceRegister([legacy, registered], [upload, legacy]);
+    expect(result.rows.map((row) => row.status)).toEqual(["match", "mismatch"]);
+    expect(result.rows.map((row) => row.uploaded)).toEqual([legacy, upload]);
+    expect(verifyEvidenceRegister([legacy], [registered]).rows[0].status).toBe("match");
+  });
+
+  it("selects only uploads that can participate in verification and counts distinct File objects", () => {
+    const record = { name: "capture/a/evidence.bin", size: 4, type: "" };
+    const selectedFile = (name: string, path: string) => {
+      const file = new File(["abcd"], name);
+      Object.defineProperty(file, "webkitRelativePath", { value: path });
+      return file;
+    };
+    const correct = selectedFile("evidence.bin", record.name);
+    const wrongDirectory = selectedFile("evidence.bin", "capture/extra/evidence.bin");
+    const wrongCase = selectedFile("evidence.bin", "capture/A/evidence.bin");
+    const loose = selectedFile("EVIDENCE.BIN", "");
+    const legacy = selectedFile("legacy.bin", "capture/a/legacy.bin");
+    const extra = selectedFile("extra.bin", "");
+    const selected = [wrongDirectory, wrongCase, correct, loose, loose, legacy, extra];
+    expect(selectEvidenceVerificationFiles([record, { ...record, name: "legacy.bin" }], selected))
+      .toEqual({ files: [correct, loose, legacy], unregisteredCount: 3 });
+    expect(selectEvidenceVerificationFiles([{ ...record, name: loose.name }], [correct, wrongDirectory, wrongCase]))
+      .toEqual({ files: [correct, wrongDirectory, wrongCase], unregisteredCount: 0 });
+  });
+
+  it("preserves whitespace in imported evidence paths and excludes invalid byte counts", () => {
+    const file = { name: " capture/evidence.bin ", size: 0, type: "" };
+    const evidenceFiles = [
+      file, { ...file, name: " " }, { ...file, size: 4.5 }, { ...file, size: Number.MAX_SAFE_INTEGER + 1 }
+    ];
+    const note = { id: "imported", tool: "Timeline", title: "Evidence", content: "Imported", createdAt: "2026-12-01T00:00:00.000Z", evidenceFiles };
+    expect(normalizeCaseBundle({ notes: [note] }).notes[0].evidenceFiles).toEqual([file]);
   });
 
   it("verifies repeated references to the same acquisition while counting extra copies separately", () => {

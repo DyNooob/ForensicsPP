@@ -20,6 +20,7 @@
  */
 
 import React from "react";
+import { useWorkspaceSessionData } from "../core/runtime/workspaceActivity";
 import { AutoTextarea } from "../components/AutoTextarea";
 import { AButton, ALinearProgress, InfoTable, ToolPanelHeader } from "../components/ui";
 import { copy } from "../i18n";
@@ -28,6 +29,7 @@ import { previewText } from "../utils/binary";
 import { downloadTextFile, formatBytes } from "../utils/files";
 import { useStoredState } from "../utils/storage";
 import { runWorkerTask } from "../utils/workerTask";
+import { takeToolDropFiles } from "../utils/droppedFiles";
 
 type RuleTemplate = { id: string; label: string; rule: string };
 
@@ -47,6 +49,7 @@ export function YaraTool({ t, services, active = true }: { t: (typeof copy)["zh"
   const [sampleBytes, setSampleBytes] = React.useState<Uint8Array>(() => new TextEncoder().encode(sample));
   const [result, setResult] = React.useState<YaraScanResult | null>(null);
   const [batchRows, setBatchRows] = React.useState<YaraBatchRow[]>([]);
+  useWorkspaceSessionData(Boolean(result || batchRows.length));
   const [selectedRule, setSelectedRule] = React.useState("");
   const [hitFilter, setHitFilter] = React.useState("");
   const [dropActive, setDropActive] = React.useState(false);
@@ -247,7 +250,11 @@ export function YaraTool({ t, services, active = true }: { t: (typeof copy)["zh"
           }}
           onDragOver={(event) => { event.preventDefault(); setDropActive(true); }}
           onDragLeave={() => setDropActive(false)}
-          onDrop={(event) => { event.preventDefault(); setDropActive(false); void handleFiles(event.dataTransfer.files); }}
+          onDrop={(event) => {
+            setDropActive(false);
+            const files = takeToolDropFiles(event, true);
+            if (files) void handleFiles(files);
+          }}
         >
           <strong>{sampleName === "text sample" ? (t.text_sample) : sampleName}</strong>
           <span>{sampleBytes.length ? formatBytes(sampleBytes.length) : (t.drop_up_to_25_files)}</span>

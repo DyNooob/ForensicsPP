@@ -28,6 +28,7 @@ import type { FileSignatureDef } from "../models";
 import { fileSignatures, hexPreview } from "../utils/binary";
 import { formatBytes } from "../utils/files";
 import { useToolWorkspace } from "../utils/useToolWorkspace";
+import { takeToolDropFiles } from "../utils/droppedFiles";
 
 type FileIdResult = {
   name: string;
@@ -184,9 +185,9 @@ export function FileIdTool({ t, active = true }: { t: (typeof copy)["zh"]; activ
           }}
           onDragLeave={() => setDropActive(false)}
           onDrop={(event) => {
-            event.preventDefault();
             setDropActive(false);
-            void handleFile(event.dataTransfer.files?.[0]);
+            const file = takeToolDropFiles(event)?.[0];
+            if (file) void handleFile(file);
           }}
         >
           <strong>{result?.name || t.dropFileTitle}</strong>

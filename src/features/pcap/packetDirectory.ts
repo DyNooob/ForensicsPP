@@ -19,7 +19,7 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import type { PcapConversation, PcapPacket } from "../../models";
+import type { PcapConversation, PcapPacket, PcapTimelineBucket } from "../../models";
 import { pcapConversationPacketMatch } from "./analyzer";
 import { createPcapEndpointMatcher, createPcapIpv6Search, networkEndpoint } from "./endpoint";
 import { pcapPacketApplications, pcapPacketTransport, type PcapPacketTransport } from "./packetProtocols";
@@ -27,15 +27,29 @@ import { pcapPacketApplications, pcapPacketTransport, type PcapPacketTransport }
 export const PACKETS_PER_PAGE = 250;
 
 export type PcapPacketSort = "no" | "time" | "size" | "protocol";
+export type PcapEndpointDirection = "source" | "destination";
+export type PcapTimeRange = { from: number; through: number };
 export type PcapPacketFilters = {
   query: string;
   conversation: PcapConversation | null;
   protocols: string[];
   transports?: PcapPacketTransport[];
   endpoint: string | null;
+  endpointDirection?: PcapEndpointDirection;
+  timeRange?: PcapTimeRange;
 };
 
 export const emptyPacketFilters: PcapPacketFilters = { query: "", conversation: null, protocols: [], endpoint: null };
+
+export function pcapTimelineRange(bucket: PcapTimelineBucket, next?: PcapTimelineBucket): PcapTimeRange {
+  // A packet exactly at the next bucket's start belongs to that next bucket.
+  return { from: Date.parse(bucket.startTimestamp), through: next ? Date.parse(next.startTimestamp) - 1 : Date.parse(bucket.endTimestamp) };
+}
+
+function matchesTime(packet: PcapPacket, range: PcapTimeRange) {
+  const time = Date.parse(packet.timestamp);
+  return time >= range.from && time <= range.through;
+}
 
 export function sortPcapPackets(packets: readonly PcapPacket[], order: PcapPacketSort) {
   const rows = [...packets];
@@ -64,9 +78,9 @@ function createPacketQuery(query: string) {
   ].join(" ").toLowerCase().includes(value);
 }
 
-function createPacketEndpointMatch(matches: (address: string) => boolean) {
-  return (packet: PcapPacket) => matches(networkEndpoint(packet.source, packet.sourcePort))
-    || matches(networkEndpoint(packet.destination, packet.destinationPort));
+function createPacketEndpointMatch(matches: (address: string) => boolean, direction?: PcapEndpointDirection) {
+  return (packet: PcapPacket) => (direction !== "destination" && matches(networkEndpoint(packet.source, packet.sourcePort)))
+    || (direction !== "source" && matches(networkEndpoint(packet.destination, packet.destinationPort)));
 }
 
 function matchesTransport(packet: PcapPacket, transports: readonly PcapPacketTransport[]) {
@@ -80,10 +94,11 @@ function matchesProtocol(packet: PcapPacket, protocols: readonly string[]) {
 
 export function filterPcapPackets(packets: readonly PcapPacket[], filters: PcapPacketFilters) {
   const query = createPacketQuery(filters.query);
-  const endpoint = filters.endpoint && createPacketEndpointMatch(createPcapEndpointMatcher(filters.endpoint));
-  if (!query && !filters.conversation && !filters.protocols.length && !filters.transports?.length && !endpoint) return packets;
+  const endpoint = filters.endpoint && createPacketEndpointMatch(createPcapEndpointMatcher(filters.endpoint), filters.endpointDirection);
+  if (!query && !filters.conversation && !filters.protocols.length && !filters.transports?.length && !endpoint && !filters.timeRange) return packets;
   return packets.filter((packet) =>
-    (!filters.transports?.length || matchesTransport(packet, filters.transports))
+    (!filters.timeRange || matchesTime(packet, filters.timeRange))
+    && (!filters.transports?.length || matchesTransport(packet, filters.transports))
     && (!filters.protocols.length || matchesProtocol(packet, filters.protocols))
     && (!filters.conversation || pcapConversationPacketMatch(filters.conversation, packet))
     && (!endpoint || endpoint(packet))
@@ -94,13 +109,18 @@ export function locatePcapPacket(ordered: readonly PcapPacket[], visible: readon
   const existing = visible.findIndex((packet) => packet.no === target.no);
   if (existing >= 0) return { page: Math.floor(existing / PACKETS_PER_PAGE), filters };
 
+  const matchEndpoint = filters.endpoint ? createPcapEndpointMatcher(filters.endpoint) : null;
+  const keepEndpoint = matchEndpoint && createPacketEndpointMatch(matchEndpoint)(target);
+  const keepDirection = keepEndpoint && createPacketEndpointMatch(matchEndpoint, filters.endpointDirection)(target);
   const compatible = {
     ...filters,
     query: createPacketQuery(filters.query)?.(target) ? filters.query : "",
     conversation: filters.conversation && pcapConversationPacketMatch(filters.conversation, target) ? filters.conversation : null,
     protocols: matchesProtocol(target, filters.protocols) ? filters.protocols : [],
     ...(filters.transports?.length && !matchesTransport(target, filters.transports) ? { transports: [] } : {}),
-    endpoint: filters.endpoint && createPacketEndpointMatch(createPcapEndpointMatcher(filters.endpoint))(target) ? filters.endpoint : null,
+    endpoint: keepEndpoint ? filters.endpoint : null,
+    ...(filters.endpointDirection && !keepDirection ? { endpointDirection: undefined } : {}),
+    ...(filters.timeRange && !matchesTime(target, filters.timeRange) ? { timeRange: undefined } : {}),
   };
   const next = filterPcapPackets(ordered, compatible).findIndex((packet) => packet.no === target.no);
   if (next < 0) return null;

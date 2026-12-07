@@ -19,7 +19,7 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import type { CaseEvidenceFile, CaseNote, CaseReportMeta, CaseTimelineEvent } from "../../models";
+import type { CaseEvidenceFile, CaseNote, CaseReportMeta, CaseTimelineEvent, TimelineTimeBasis } from "../../models";
 import { isResolvedEvidenceId } from "../../core/evidence/identity";
 import type { AnalysisArtifact, AnalysisCoverage, AnalysisFinding, AnalysisIndicator, AnalysisLimitation } from "../analysis/result";
 import { assertCaseBundleCounts, MAX_CASE_BUNDLE_BYTES } from "./caseLimits";
@@ -56,9 +56,9 @@ function normalizeEvidenceFiles(value: unknown): CaseEvidenceFile[] {
   return value.slice(0, MAX_IMPORTED_FILES).flatMap((item) => {
     const source = record(item);
     if (!source) return [];
-    const name = stringValue(source.name).trim();
-    const size = typeof source.size === "number" && Number.isFinite(source.size) && source.size >= 0 ? source.size : null;
-    if (!name || size == null) return [];
+    const name = stringValue(source.name, "", 4096);
+    const size = typeof source.size === "number" && Number.isSafeInteger(source.size) && source.size >= 0 ? source.size : null;
+    if (!name.trim() || size == null) return [];
     const sha256 = stringValue(source.sha256).trim();
     const id = stringValue(source.id).trim();
     const sourceKind = stringValue(source.source).trim();
@@ -66,7 +66,7 @@ function normalizeEvidenceFiles(value: unknown): CaseEvidenceFile[] {
     const lineage = record(source.lineage);
     const originEvidenceId = lineage ? stringValue(lineage.originEvidenceId).trim() : "";
     return [{
-      name: name.slice(0, 1000),
+      name,
       size,
       type: stringValue(source.type, "application/octet-stream", 300),
       ...(stringValue(source.lastModified).trim() ? { lastModified: stringValue(source.lastModified).trim().slice(0, 80) } : {}),
@@ -92,6 +92,23 @@ function normalizeEvidenceFiles(value: unknown): CaseEvidenceFile[] {
   });
 }
 
+function normalizeTimeBasis(value: unknown): TimelineTimeBasis | undefined {
+  const basis = record(value);
+  if (!basis) return;
+  const { kind, zone, offsetMinutes, alternatives, assumedYear } = basis;
+  if (kind === "inferred" && typeof alternatives === "number" && Number.isSafeInteger(alternatives) && alternatives >= 2) {
+    return { kind, alternatives };
+  }
+  if ((kind === "explicit" || kind === "assumed" || kind === "date-only") && typeof zone === "string"
+    && /^[a-z\d+_:/-]{1,100}$/i.test(zone) && typeof offsetMinutes === "number"
+    && Number.isInteger(offsetMinutes) && Math.abs(offsetMinutes) < 1_440) {
+    if (kind === "assumed" && typeof assumedYear === "number" && Number.isInteger(assumedYear) && assumedYear > 0 && assumedYear <= 9999) {
+      return { kind, zone, offsetMinutes, assumedYear };
+    }
+    return { kind, zone, offsetMinutes };
+  }
+}
+
 function normalizeTimelineEvents(value: unknown): CaseTimelineEvent[] {
   if (!Array.isArray(value)) return [];
   return value.slice(0, MAX_IMPORTED_EVENTS).flatMap((item) => {
@@ -104,6 +121,11 @@ function normalizeTimelineEvents(value: unknown): CaseTimelineEvent[] {
       ? source.column : undefined;
     const sourceId = typeof source.sourceId === "string" && isResolvedEvidenceId(source.sourceId) ? source.sourceId : undefined;
     const epochMs = typeof source.epochMs === "number" && Number.isFinite(source.epochMs) ? source.epochMs : undefined;
+    const timeBasis = normalizeTimeBasis(source.timeBasis);
+    const excerpt = record(source.matchingContext);
+    const matchingContext = excerpt && typeof excerpt.text === "string" && excerpt.text.length > 0
+      && typeof excerpt.column === "number" && Number.isSafeInteger(excerpt.column) && excerpt.column > 0
+      ? { text: excerpt.text.slice(0, 4000), column: excerpt.column } : undefined;
     return [{
       iso: iso.slice(0, 100),
       local: stringValue(source.local, iso, 100),
@@ -116,6 +138,8 @@ function normalizeTimelineEvents(value: unknown): CaseTimelineEvent[] {
       context: stringValue(source.context, iso, 4000),
       ...(source.contextTruncated === true || (typeof source.context === "string" && source.context.length > 4000)
         ? { contextTruncated: true } : {}),
+      ...(matchingContext ? { matchingContext } : {}),
+      ...(timeBasis ? { timeBasis } : {}),
       ...(epochMs == null ? {} : { epochMs })
     }];
   });

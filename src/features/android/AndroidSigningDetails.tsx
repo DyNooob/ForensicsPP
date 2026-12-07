@@ -25,6 +25,11 @@ import { InfoTable, ToolPanelHeader } from "../../components/ui";
 import type { Translation } from "../../i18n";
 import type { AndroidSigningInfo, AndroidSigningSigner, AndroidSigningSignerVerification } from "../../models";
 import { formatBytes } from "../../utils/files";
+import type { AndroidV4Verification } from "./v4Verify";
+
+function signingCheckLabel(t: Translation, passed: boolean | null) {
+  return passed === null ? t.androidSigningNotChecked : passed ? t.verified : t.failed;
+}
 
 function SigningChecks({ t, checks }: { t: Translation; checks: Array<[string, boolean | null]> }) {
   return (
@@ -33,7 +38,7 @@ function SigningChecks({ t, checks }: { t: Translation; checks: Array<[string, b
         <div key={label}>
           <dt>{label}</dt>
           <dd data-status={passed === null ? "pending" : passed ? "passed" : "failed"}>
-            {passed === null ? t.androidSigningNotChecked : passed ? t.verified : t.failed}
+            {signingCheckLabel(t, passed)}
           </dd>
         </div>
       ))}
@@ -64,6 +69,33 @@ function SignerVerification({ t, result, certificatePresent }: {
 }
 
 const signerKey = (scheme: AndroidSigningSigner["scheme"], index: number) => `${scheme}:${index}`;
+
+export function AndroidV4Details({ result, t }: { result: AndroidV4Verification; t: Translation }) {
+  const check = (passed: boolean | null) => signingCheckLabel(t, passed);
+  const format = [result.version == null ? null : `v${result.version}`,
+    result.complete == null ? null : result.complete ? t.complete : t.stripped].filter(Boolean).join(" · ");
+  const recalculated = result.complete === false && Boolean(result.actualRootHash);
+  return <>
+    <InfoTable rows={[
+      [t.v4_result, check(result.verified)],
+      [t.format, format || "--"],
+      [t.androidV4Signature, result.signatureAlgorithmId == null ? check(result.signatureVerified)
+        : `${result.signatureAlgorithm} · ${check(result.signatureVerified)}`],
+      [t.certificate_public_key, check(result.publicKeyMatchesCertificate)],
+      [t.merkle_root, check(result.rootHashVerified)],
+      [t.merkle_tree, recalculated ? t.recalculated_stripped_idsig : check(result.treeVerified)],
+      [t.apk_digest_v2_v3, check(result.apkDigestMatchesV2V3)],
+      [t.signer_cert_v2_v3, check(result.certificateMatchesV2V3)],
+    ]} />
+    {result.certificateSha256 && <CopyableValue label={t.signer_certificate_sha_256} value={result.certificateSha256}
+      copyLabel={t.copySha256} t={t} />}
+    {result.expectedRootHash && <CopyableValue label={t.androidV4ExpectedRootHash} value={result.expectedRootHash}
+      copyLabel={`${t.copy} · ${t.androidV4ExpectedRootHash}`} t={t} />}
+    {result.actualRootHash && <CopyableValue label={t.androidV4CalculatedRootHash} value={result.actualRootHash}
+      copyLabel={`${t.copy} · ${t.androidV4CalculatedRootHash}`} t={t} />}
+    {result.errors.length > 0 && <ErrorNotice message={result.errors.join(" · ")} />}
+  </>;
+}
 
 export function AndroidSigningDetails({ signing, t }: { signing: AndroidSigningInfo; t: Translation }) {
   const verification = signing.verification;

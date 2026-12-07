@@ -30,6 +30,16 @@ export type ExpectedHashTarget = {
   escapedFileName?: boolean;
 };
 
+export type HashCheckStatus = "match" | "mismatch" | "ambiguous" | "missing" | "not-calculated";
+export type HashFileVerification = Exclude<HashCheckStatus, "missing"> | "not-listed";
+export type NamedHashCheck = {
+  target: ExpectedHashTarget & { fileName: string };
+  status: HashCheckStatus;
+  /** Positions in the batch resolved by the manifest path, in import order. */
+  rowPositions: readonly number[];
+};
+export type VerifiedHashRow = BatchHashRow & { verification?: HashFileVerification };
+
 const digestLengths = new Set([96, ...HASH_ALGORITHMS.map((item) => item.hexLength)]);
 
 function comparablePath(path: string) {
@@ -97,7 +107,7 @@ export function parseExpectedHashSet(input: string) {
 
 type RowIndexes = Map<string, number[]>;
 
-function addRow(index: RowIndexes, path: string, row: number) {
+function addRow<Key>(index: Map<Key, number[]>, path: Key, row: number) {
   const existing = index.get(path);
   if (existing) existing.push(row);
   else index.set(path, [row]);
@@ -120,11 +130,15 @@ function matchingAlgorithms(digests: Partial<Record<HashAlgorithm, string>>, tar
     digests[id]?.toLowerCase() === target.hash).map(({ id }) => id);
 }
 
+export function comparableHashAlgorithms(target: ExpectedHashTarget) {
+  return HASH_ALGORITHMS.filter(({ id, hexLength }) => target.algorithm ? target.algorithm === id : target.hash.length === hexLength);
+}
+
 export function matchesTextHash(digests: Partial<Record<HashAlgorithm, string>>, targets: readonly ExpectedHashTarget[]) {
   return targets.some((target) => !target.fileName && matchingAlgorithms(digests, target).length > 0);
 }
 
-export function annotateBatchHashMatches(rows: BatchHashRow[], expectedHash: string | readonly ExpectedHashTarget[]) {
+export function verifyBatchHashTargets(rows: readonly BatchHashRow[], expectedHash: string | readonly ExpectedHashTarget[]) {
   const targets = typeof expectedHash === "string" ? parseExpectedHashSet(expectedHash) : expectedHash;
   const paths: RowIndexes = new Map();
   const relative: RowIndexes = new Map();
@@ -138,30 +152,42 @@ export function annotateBatchHashMatches(rows: BatchHashRow[], expectedHash: str
 
   const namedTargets = new Map<number, number[]>();
   const unscopedTargets = new Map<string, number[]>();
+  const unscopedAlgorithms = new Set<HashAlgorithm>();
+  const unscopedLengths = new Set<number>();
+  const namedChecks: (NamedHashCheck | undefined)[] = [];
   const ambiguousRows = new Set<number>();
   targets.forEach((target, targetIndex) => {
     if (!target.fileName) {
       addRow(unscopedTargets, target.hash, targetIndex);
+      if (target.algorithm) unscopedAlgorithms.add(target.algorithm);
+      else unscopedLengths.add(target.hash.length);
       return;
     }
-    const matched = resolvePathTarget({ ...target, fileName: target.fileName }, paths, relative, names);
-    if (!matched) return;
-    if (matched.length > 1) {
+    const named = { ...target, fileName: target.fileName };
+    const matched = resolvePathTarget(named, paths, relative, names);
+    if (!matched) {
+      namedChecks[targetIndex] = { target: named, status: "missing", rowPositions: [] };
+    } else if (matched.length > 1) {
+      namedChecks[targetIndex] = { target: named, status: "ambiguous", rowPositions: matched };
       matched.forEach((row) => ambiguousRows.add(row));
-      return;
+    } else {
+      const row = rows[matched[0]];
+      const comparable = comparableHashAlgorithms(target).some(({ id }) => Boolean(row[id]));
+      const status = matchingAlgorithms(row, target).length > 0 ? "match" : comparable ? "mismatch" : "not-calculated";
+      namedChecks[targetIndex] = { target: named, status, rowPositions: matched };
+      addRow(namedTargets, matched[0], targetIndex);
     }
-    const list = namedTargets.get(matched[0]);
-    if (list) list.push(targetIndex);
-    else namedTargets.set(matched[0], [targetIndex]);
   });
 
-  return rows.map((row, index) => {
+  const verifiedRows = rows.map((row, index): VerifiedHashRow => {
+    const named = namedTargets.get(index) ?? [];
+    const namedStatuses = named.map((targetIndex) => namedChecks[targetIndex]?.status);
     const matchingIndexes = new Set<number>();
     const matchedAlgorithms = HASH_ALGORITHMS.filter(({ id }) => {
       const digest = row[id]?.toLowerCase();
       if (!digest) return false;
       let matched = false;
-      for (const targetIndex of namedTargets.get(index) ?? []) {
+      for (const targetIndex of named) {
         const target = targets[targetIndex];
         if (target.hash !== digest || (target.algorithm && target.algorithm !== id)) continue;
         matchingIndexes.add(targetIndex);
@@ -176,15 +202,41 @@ export function annotateBatchHashMatches(rows: BatchHashRow[], expectedHash: str
       return matched;
     }).map(({ id }) => id);
     const matching = Array.from(matchingIndexes).sort((a, b) => a - b).map((targetIndex) => targets[targetIndex]);
+    let verification: HashFileVerification | undefined;
+    if (namedStatuses.includes("mismatch")) verification = "mismatch";
+    else if (ambiguousRows.has(index)) verification = "ambiguous";
+    else if (namedStatuses.includes("not-calculated")) verification = "not-calculated";
+    else if (matching.length) verification = "match";
+    else if (unscopedTargets.size) {
+      verification = HASH_ALGORITHMS.some(({ id, hexLength }) =>
+        Boolean(row[id]) && (unscopedAlgorithms.has(id) || unscopedLengths.has(hexLength))) ? "mismatch" : "not-calculated";
+    } else if (targets.length) verification = "not-listed";
     return {
       ...row,
-      matched: targets.length ? matchedAlgorithms.length > 0 : undefined,
+      index: row.index ?? index + 1,
+      verification,
+      matched: targets.length ? verification === "match" : undefined,
       ambiguousExpectedPath: ambiguousRows.has(index),
       matchedAlgorithms,
       matchedExpectedHashes: matching.map((target) => target.hash),
       matchedExpectedLabels: matching.map((target) => target.label),
     };
   });
+  return { rows: verifiedRows, checks: namedChecks.filter((check): check is NamedHashCheck => Boolean(check)) };
+}
+
+export function annotateBatchHashMatches(rows: BatchHashRow[], expectedHash: string | readonly ExpectedHashTarget[]) {
+  return verifyBatchHashTargets(rows, expectedHash).rows;
+}
+
+export function duplicateSha256ManifestName(rows: readonly BatchHashRow[]) {
+  const names = new Set<string>();
+  for (const row of rows) {
+    if (!row.sha256) continue;
+    const path = comparablePath(row.name);
+    if (names.has(path)) return row.name;
+    names.add(path);
+  }
 }
 
 export function formatSha256Manifest(rows: BatchHashRow[], hashCase: "lower" | "upper") {

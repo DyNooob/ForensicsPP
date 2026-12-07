@@ -21,11 +21,11 @@
 
 import type { EvidenceReader } from "../../core/evidence/reader";
 import { formatBytes } from "../../utils/files";
-import { readMinidumpMetadata, type MemoryModule } from "./minidump";
+import { readMinidumpMetadata, type MemoryModule, type MemoryRange } from "./minidump";
 
-export type { MemoryModule } from "./minidump";
+export type { MemoryModule, MemoryRange } from "./minidump";
 export type MemoryPeHit={offset:number;peOffset:number;machine:string;sections:number};
-export type MemoryTriage={name:string;size:number;format:string;rows:Array<[string,string]>;modules:MemoryModule[];peHits:MemoryPeHit[];warnings:string[]};
+export type MemoryTriage={name:string;size:number;format:string;rows:Array<[string,string]>;modules:MemoryModule[];ranges:MemoryRange[];peHits:MemoryPeHit[];warnings:string[]};
 
 export const PE_SIGNATURE_AND_COFF_BYTES = 24;
 
@@ -42,7 +42,9 @@ export function memoryWarningLevel(warning: string): "info" | "warn" {
   return /^(?:The Minidump |Minidump )/.test(warning) ? "warn" : "info";
 }
 
-export async function analyzeMemoryTriage(reader: EvidenceReader, name: string, signal?: AbortSignal): Promise<MemoryTriage> {
+export async function analyzeMemoryTriage(
+  reader: EvidenceReader, name: string, signal?: AbortSignal, onProgress?: (scanned: number, scope: number) => void
+): Promise<MemoryTriage> {
   const chunkSize = 8 * 1024 * 1024;
   const maxPeOffset = 1024 * 1024;
   const maxScan = Math.min(reader.size, 512 * 1024 * 1024);
@@ -52,7 +54,7 @@ export async function analyzeMemoryTriage(reader: EvidenceReader, name: string, 
   if (minidump) {
     if (header.length < 32) return {
       name, size: reader.size, format: "Windows Minidump",
-      rows: [["Size", formatBytes(reader.size)]], modules: [], peHits: [],
+      rows: [["Size", formatBytes(reader.size)]], modules: [], ranges: [], peHits: [],
       warnings: ["Minidump header is incomplete. Expected at least 32 bytes."],
     };
     const metadata = await readMinidumpMetadata(reader, header, signal);
@@ -63,24 +65,26 @@ export async function analyzeMemoryTriage(reader: EvidenceReader, name: string, 
       name, size: reader.size, format: "Raw memory / unknown dump",
       rows: [["Size", formatBytes(reader.size)], ["Header", Array.from(header.subarray(0, 16), (byte) =>
         byte.toString(16).padStart(2, "0")).join(" ").toUpperCase()]],
-      modules: [], peHits: [],
+      modules: [], ranges: [], peHits: [],
       warnings: ["Raw-memory mode performs bounded signature triage only; OS symbol-based process/VAD/network reconstruction is outside this browser-native parser."],
     };
   }
   const resultLimit = 2048;
   let scanned = 0;
+  onProgress?.(scanned, maxScan);
   for (let base = 0; base < maxScan && result.peHits.length < resultLimit; base += chunkSize) {
     const bytes = await reader.read(base, Math.min(maxScan - base, chunkSize + maxPeOffset + PE_SIGNATURE_AND_COFF_BYTES), { signal });
     const chunk = view(bytes);
     const candidates = Math.min(chunkSize, Math.max(0, bytes.length - 64 + 1));
-    let i = 0;
-    for (; i < candidates && result.peHits.length < resultLimit; i += 1) {
-      if (bytes[i] !== 0x4d || bytes[i + 1] !== 0x5a) continue;
+    for (let i = bytes.indexOf(0x4d); i !== -1 && i < candidates; i = bytes.indexOf(0x4d, i + 1)) {
+      if (bytes[i + 1] !== 0x5a) continue;
       const pe = chunk.getUint32(i + 0x3c, true);
       if (pe < 64 || pe > maxPeOffset || i + pe + PE_SIGNATURE_AND_COFF_BYTES > bytes.length || chunk.getUint32(i + pe, true) !== 0x4550) continue;
       result.peHits.push({ offset: base + i, peOffset: pe, machine: machine(chunk.getUint16(i + pe + 4, true)), sections: chunk.getUint16(i + pe + 6, true) });
+      if (result.peHits.length >= resultLimit) break;
     }
-    scanned = result.peHits.length >= resultLimit ? base + i : Math.min(maxScan, base + chunkSize);
+    scanned = result.peHits.length >= resultLimit ? result.peHits.at(-1)!.offset + 1 : Math.min(maxScan, base + chunkSize);
+    onProgress?.(scanned, maxScan);
   }
   if (scanned < reader.size) result.warnings.push(`PE candidate scan stopped after ${formatBytes(scanned)} of ${formatBytes(reader.size)}.`);
   result.rows.push(["PE headers found", String(result.peHits.length)], ["PE scan scope", formatBytes(scanned)]);

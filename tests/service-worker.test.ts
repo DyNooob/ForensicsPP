@@ -33,6 +33,14 @@ const SCOPE = "http://127.0.0.1:4173/";
 
 type FetchListener = (event: unknown) => void;
 
+function contentType(url: string): string {
+  const path = new URL(url, SCOPE).pathname;
+  if (path.endsWith(".js")) return "text/javascript";
+  if (path.endsWith(".css")) return "text/css";
+  if (path.endsWith(".wasm")) return "application/wasm";
+  return /\/$|\.html$/.test(path) ? "text/html" : "text/plain";
+}
+
 class FakeCache {
   private readonly entries = new Map<string, Response>();
 
@@ -41,23 +49,19 @@ class FakeCache {
   }
 
   async match(input: unknown): Promise<Response | undefined> {
-    return this.entries.get(FakeCache.key(input));
+    return this.entries.get(FakeCache.key(input))?.clone();
   }
 
   async put(input: unknown, response: Response): Promise<void> {
     this.entries.set(FakeCache.key(input), response);
   }
 
-  async addAll(urls: string[]): Promise<void> {
-    for (const url of urls) this.entries.set(new URL(url, SCOPE).href, new Response(""));
-  }
-
   async delete(input: unknown): Promise<boolean> {
     return this.entries.delete(FakeCache.key(input));
   }
 
-  seed(url: string, body: string): void {
-    this.entries.set(new URL(url, SCOPE).href, new Response(body));
+  seed(url: string, body: string, mime = contentType(url)): void {
+    this.entries.set(new URL(url, SCOPE).href, new Response(body, { headers: { "Content-Type": mime } }));
   }
 }
 
@@ -66,8 +70,17 @@ class FakeCache {
  * returns the registered fetch listener plus the cache it writes through, so the
  * offline fallback can be exercised for real instead of pattern-matched.
  */
-function loadServiceWorker(options: { online?: boolean; cacheUnavailable?: boolean; writeFailure?: boolean; fetch?: () => Promise<Response>; bootstrap?: string[] } = {}): { dispatchFetch: (request: unknown) => Promise<Response>; cache: FakeCache; install: () => Promise<void> } {
+function loadServiceWorker(options: { online?: boolean; cacheUnavailable?: boolean; writeFailure?: boolean; fetch?: (request: string | { url: string }) => Promise<Response>; bootstrap?: string[] } = {}) {
   const cache = new FakeCache();
+  const caches = new Map([["forensicspp-dev", cache]]);
+  const openCache = (key: string) => {
+    let stored = caches.get(key);
+    if (!stored) {
+      stored = new FakeCache();
+      caches.set(key, stored);
+    }
+    return stored;
+  };
   const listeners = new Map<string, FetchListener>();
   if (options.writeFailure) cache.put = async () => { throw new Error("quota exceeded"); };
   const sandbox = {
@@ -79,15 +92,14 @@ function loadServiceWorker(options: { online?: boolean; cacheUnavailable?: boole
       clients: { claim: () => undefined }
     },
     caches: {
-      open: async () => { if (options.cacheUnavailable) throw new Error("cache unavailable"); return cache; },
-      keys: async () => [] as string[],
-      delete: async () => true,
-      match: async (input: unknown) => cache.match(input)
+      open: async (key: string) => { if (options.cacheUnavailable) throw new Error("cache unavailable"); return openCache(key); },
+      keys: async () => [...caches.keys()],
+      delete: async (key: string) => caches.delete(key)
     },
     // Offline: every network attempt rejects, which is exactly the state that
     // produced the reported synthetic 504 storm.
-    fetch: options.fetch ?? (async () => {
-      if (options.online) return new Response("network response");
+    fetch: options.fetch ?? (async (input: string | { url: string }) => {
+      if (options.online) return new Response("network response", { headers: { "Content-Type": contentType(typeof input === "string" ? input : input.url) } });
       throw new TypeError("Failed to fetch");
     }),
     setTimeout,
@@ -99,11 +111,13 @@ function loadServiceWorker(options: { online?: boolean; cacheUnavailable?: boole
   runInNewContext(serviceWorkerSource.replace("const BUILD_ASSETS = [];", `const BUILD_ASSETS = ${JSON.stringify(options.bootstrap ?? [])};`), sandbox);
   const fetchListener = listeners.get("fetch");
   if (!fetchListener) throw new Error("sw.js registered no fetch listener");
+  const runLifecycle = (type: string) => new Promise<void>((resolve, reject) => listeners.get(type)?.({
+    waitUntil: (promise: Promise<void>) => promise.then(resolve, reject)
+  }));
   return {
-    cache,
-    install: () => new Promise<void>((resolve, reject) => listeners.get("install")?.({
-      waitUntil: (promise: Promise<void>) => promise.then(resolve, reject)
-    })),
+    cache, caches, openCache,
+    install: () => runLifecycle("install"),
+    activate: () => runLifecycle("activate"),
     dispatchFetch: (request: unknown) =>
       new Promise<Response>((resolve, reject) => {
         let settled = false;
@@ -149,6 +163,26 @@ describe("service worker cache version contract", () => {
 });
 
 describe("service worker offline shell fallback", () => {
+  it("returns a healthy navigation even when reading the fallback cache has stalled", async () => {
+    const { cache, dispatchFetch } = loadServiceWorker({ online: true });
+    let resumeCache: (() => void) | undefined;
+    const waiting = new Promise<undefined>(resolve => { resumeCache = () => resolve(undefined); });
+    cache.match = () => waiting;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const navigation = dispatchFetch(navigateRequest);
+    try {
+      const result = await Promise.race([
+        navigation.then(response => response.text()),
+        new Promise(resolve => { timer = setTimeout(() => resolve("still waiting"), 200); }),
+      ]);
+      expect(result).toBe("network response");
+    } finally {
+      clearTimeout(timer);
+      resumeCache?.();
+      await navigation;
+    }
+  });
+
   it("leaves query-busted clock requests to the network without caching them", async () => {
     const { dispatchFetch } = loadServiceWorker();
     await expect(dispatchFetch({ ...navigateRequest, url: `${SCOPE}clock-probe.json?_=sample`, mode: "same-origin" }))
@@ -199,6 +233,22 @@ describe("service worker offline shell fallback", () => {
     });
     expect(response.status).toBe(504);
   });
+
+  it("replays the cached legal document and does not replace it with the workbench shell", async () => {
+    const { cache, dispatchFetch } = loadServiceWorker();
+    cache.seed("./legal.html", "<title>Terms of use</title>");
+    const result = await dispatchFetch({ ...navigateRequest, url: `${SCOPE}legal.html?lang=en` });
+    expect(await result.text()).toBe("<title>Terms of use</title>");
+  });
+
+  it("uses a bootable cached shell during a temporary HTTP outage", async () => {
+    const { cache, dispatchFetch } = loadServiceWorker({ fetch: async () => new Response("upstream down", { status: 503 }) });
+    cache.seed("./index.html", '<script type="module" src="./assets/index-12345678.js"></script>');
+    cache.seed("./assets/index-12345678.js", "// cached entry");
+    expect((await dispatchFetch(navigateRequest)).status).toBe(200);
+    cache.seed("./assets/index-12345678.js", "<html>Missing file</html>", "text/html");
+    expect((await dispatchFetch(navigateRequest)).status).toBe(503);
+  });
 });
 
 describe("service worker registration gate", () => {
@@ -238,10 +288,83 @@ describe("service worker degraded storage", () => {
   });
 
   it("pre-caches the application shell during installation", async () => {
-    const { cache, install } = loadServiceWorker();
+    const { cache, install } = loadServiceWorker({ online: true });
     await install();
     expect(await cache.match(`${SCOPE}index.html`)).toBeTruthy();
     expect(serviceWorkerSource).toContain("...BUILD_ASSETS");
+  });
+});
+
+describe("service worker runtime asset integrity", () => {
+  it("rejects an HTML fallback and can load the real module as soon as it becomes available", async () => {
+    const url = `${SCOPE}assets/Tool-12345678.js`;
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response("<html>SPA fallback</html>", { headers: { "Content-Type": "text/html", "Cache-Control": "no-store" } }))
+      .mockResolvedValueOnce(new Response("export const result = 42", { headers: { "Content-Type": "text/javascript; charset=utf-8" } }));
+    const { cache, dispatchFetch } = loadServiceWorker({ fetch });
+    cache.seed(url, "<html>Leftover fallback from old worker</html>", "text/html");
+    const request = { method: "GET", url, mode: "cors" };
+
+    expect((await dispatchFetch(request)).status).toBe(502);
+    expect(await cache.match(url)).toBeUndefined();
+    expect(await (await dispatchFetch(request)).text()).toBe("export const result = 42");
+    expect(await (await dispatchFetch(request)).text()).toBe("export const result = 42");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("bypasses the HTTP cache when it replays a negative asset response", async () => {
+    const url = `${SCOPE}assets/Tool-12345678.js`;
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response("not found", { status: 404, headers: { "Cache-Control": "public, max-age=3600" } }))
+      .mockResolvedValueOnce(new Response("export const restored = true", { headers: { "Content-Type": "application/javascript" } }));
+    const { dispatchFetch } = loadServiceWorker({ fetch });
+    const request = { method: "GET", url, mode: "cors" };
+    expect(await (await dispatchFetch(request)).text()).toBe("export const restored = true");
+    expect(fetch.mock.calls).toEqual([[request], [request, { cache: "reload" }]]);
+  });
+
+  it("keeps the last build's immutable modules for open tabs without using its shell", async () => {
+    const { cache, openCache, caches, activate, dispatchFetch } = loadServiceWorker();
+    openCache("forensicspp-v1.0.1-older").seed("./assets/Tool-11111111.js", "// older build");
+    const previous = openCache("forensicspp-v1.0.2-previous");
+    const oldChunk = `${SCOPE}assets/Tool-22222222.js`;
+    previous.seed(oldChunk, "export const version = 'previous'");
+    previous.seed("./index.html", '<script type="module" src="./assets/Tool-22222222.js"></script>');
+    openCache("forensicspp-lookup-data-test");
+    await activate();
+
+    expect([...caches.keys()]).toEqual(["forensicspp-dev", "forensicspp-v1.0.2-previous", "forensicspp-lookup-data-test"]);
+    const response = await dispatchFetch({ method: "GET", url: oldChunk, mode: "cors" });
+    expect(await response.text()).toBe("export const version = 'previous'");
+    expect((await dispatchFetch(navigateRequest)).status).toBe(504);
+    cache.seed("./index.html", '<script type="module" src="./assets/Tool-22222222.js"></script>');
+    expect((await dispatchFetch(navigateRequest)).status).toBe(200);
+  });
+
+  it("loads current same-origin worker bridges even when a previous build cached the same URL", async () => {
+    const url = `${SCOPE}assets/image.worker-12345678.js`;
+    const fetch = vi.fn(async () => new Response("import 'https://cdn.example/current.js'", { headers: { "Content-Type": "text/javascript" } }));
+    const { openCache, dispatchFetch } = loadServiceWorker({ fetch });
+    openCache("forensicspp-v1.0.2-previous").seed(url, "// previous local worker");
+    const response = await dispatchFetch({ method: "GET", url, mode: "cors" });
+    expect(await response.text()).toContain("current.js");
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("does not install an incomplete bootstrap or cache a partial asset response", async () => {
+    const path = "./assets/Entry-12345678.js";
+    const { caches, dispatchFetch, install } = loadServiceWorker({
+      bootstrap: [path],
+      fetch: async (request) => new Response("<html>Not an entry module</html>", {
+        headers: { "Content-Type": typeof request === "string" ? "text/html" : "text/javascript", "Cache-Control": "no-store" },
+        status: typeof request === "string" ? 200 : 206
+      })
+    });
+    caches.delete("forensicspp-dev");
+    await expect(install()).rejects.toThrow("Could not cache application resource: /assets/Entry-12345678.js");
+    expect(caches.has("forensicspp-dev")).toBe(false);
+    await expect(dispatchFetch({ method: "GET", url: new URL(path, SCOPE).href, headers: new Headers({ Range: "bytes=0-3" }) })).rejects.toThrow("did not respond");
+    expect((await dispatchFetch({ method: "GET", url: new URL(path, SCOPE).href })).status).toBe(502);
   });
 });
 

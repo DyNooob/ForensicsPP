@@ -116,7 +116,7 @@ async function probeFilesystem(reader: EvidenceReader, partition: DiskPartition,
   } else if (fat) {
     const fat32 = fat === "FAT32";
     filesystem = fat;
-    const root = await readFatRoot(v, fat32, partition.size, (offset, length) =>
+    const root = await readFatRoot(v, fat32, partition, (offset, length) =>
       readPartitionBytes(reader, partition, offset, length, signal), signal);
     partition.entries = root.entries;
     partition.fatRoot = root.coverage;
@@ -305,7 +305,9 @@ async function detectGpt(reader:EvidenceReader,hasProtectiveMbr:boolean,hasLegac
   return {gpt:null,sectorSize:512,warnings:observed};
 }
 
-export async function analyzeDiskImage(reader:EvidenceReader,name:string,signal?:AbortSignal):Promise<DiskAnalysis>{
+export async function analyzeDiskImage(
+  reader: EvidenceReader, name: string, signal?: AbortSignal, onProgress?: (checked: number, total: number) => void
+): Promise<DiskAnalysis> {
   const warnings: string[] = [];
   const head = await reader.read(0, 512, { signal });
   if (head.length < 512) throw new Error("Disk image is smaller than one sector.");
@@ -346,11 +348,19 @@ export async function analyzeDiskImage(reader:EvidenceReader,name:string,signal?
     }
   }
   if(!partitions.length){partitions=[{index:1,scheme:"whole-disk",type:"Whole image",typeCode:"--",name:name,bootable:false,startLba:0,sectors:Math.floor(reader.size/sectorSize),startOffset:0,size:reader.size,filesystem:"Unknown",rows:[],entries:[]}];}
-  for(const partition of partitions){
-    if(partition.startOffset>=reader.size){warnings.push(`Partition ${partition.index} starts beyond image size.`);continue;}
-    if(partition.startOffset+partition.size>reader.size){warnings.push(`Partition ${partition.index} extends beyond image size; filesystem probe is bounded to available bytes.`);partition.size=Math.max(0,reader.size-partition.startOffset);}
-    if(isExtendedMbrPartition(partition))continue;
-    await probeFilesystem(reader,partition,warnings,signal);
+  onProgress?.(0, partitions.length);
+  for (const [index, partition] of partitions.entries()) {
+    signal?.throwIfAborted();
+    if (partition.startOffset >= reader.size) {
+      warnings.push(`Partition ${partition.index} starts beyond image size.`);
+    } else {
+      if (partition.startOffset + partition.size > reader.size) {
+        warnings.push(`Partition ${partition.index} extends beyond image size; filesystem probe is bounded to available bytes.`);
+        partition.size = Math.max(0, reader.size - partition.startOffset);
+      }
+      if (!isExtendedMbrPartition(partition)) await probeFilesystem(reader, partition, warnings, signal);
+    }
+    onProgress?.(index + 1, partitions.length);
   }
   rows.push(["Partition scheme",scheme],["Partitions",String(partitions.length)]); return {name,size:reader.size,sectorSize,scheme,rows,partitions,warnings};
 }

@@ -21,11 +21,12 @@
 
 import { describe, expect, it } from "vitest";
 import * as CFB from "cfb";
+import initSqlJs from "sql.js";
 import { parseMsg } from "../src/features/email/msg";
 import { parsePlist } from "../src/features/plist/analyzer";
 import { parseRegistryHive } from "../src/features/registry/analyzer";
 import { inspectSqliteDatabase } from "../src/features/sqlite/forensic";
-import { runSqliteQuery, sqliteObjectRisk, sqliteSensitiveHits, sqliteValueRisk } from "../src/features/sqlite/analyzer";
+import { planSqliteQuery, runSqliteQuery, sqliteObjectRisk, sqliteSensitiveHits, sqliteValueRisk } from "../src/features/sqlite/analyzer";
 import { applySqliteWal, inspectSqliteWal } from "../src/features/sqlite/wal";
 import { selectSqliteInputFiles } from "../src/features/sqlite/inputFiles";
 
@@ -230,38 +231,79 @@ describe("SQLite forensic pages", () => {
 });
 
 describe("SQLite triage markers", () => {
-  it("bounds large read-only query results before they reach the UI", () => {
-    const calls: string[] = [];
-    const result = runSqliteQuery({
-      exec: (sql) => {
-        calls.push(sql);
-        return [{ columns: ["id"], values: Array.from({ length: 2001 }, (_, index) => [index]) }];
-      }
-    }, "SELECT id FROM evidence ORDER BY id;");
-
-    expect(calls[0]).toBe("SELECT * FROM (SELECT id FROM evidence ORDER BY id) LIMIT 2001");
-    expect(result.values).toHaveLength(2000);
-    expect(result.truncated).toBe(true);
+  it("stops evaluating read-only rows at the limit, including with comments and quoted semicolons", async () => {
+    const SQL = await initSqlJs();
+    const db = new SQL.Database();
+    try {
+      let evaluated = 0;
+      db.create_function("observe", (id) => { evaluated += 1; return id; });
+      const result = runSqliteQuery(db, `-- UPDATE not a command
+        WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<10000)
+        SELECT 'UPDATE; END' AS [DROP], observe(n) AS n FROM numbers; -- trailing comment`);
+      expect(evaluated).toBe(2001);
+      expect(result.columns).toEqual(["DROP", "n"]);
+      expect(result.values).toHaveLength(2000);
+      expect(result.truncated).toBe(true);
+    } finally {
+      db.close();
+    }
   });
 
-  it("does not mark exactly 2,000 returned rows as truncated", () => {
-    const result = runSqliteQuery({ exec: () => [
-      { columns: ["id"], values: Array.from({ length: 2000 }, (_, index) => [index]) },
-    ] }, "SELECT id FROM evidence");
-    expect(result.truncated).toBe(false);
+  it("does not mark exactly 2,000 rows as truncated and keeps the last empty result", async () => {
+    const SQL = await initSqlJs();
+    const db = new SQL.Database();
+    try {
+      const values = runSqliteQuery(db, `WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<2000)
+        SELECT n FROM numbers;`);
+      expect(values.values).toHaveLength(2000);
+      expect(values.truncated).toBe(false);
+      const empty = runSqliteQuery(db, "SELECT 1 AS prior; SELECT 'literal; quote''s' AS last WHERE 0;");
+      expect(empty.columns).toEqual(["last"]);
+      expect(empty.values).toEqual([]);
+    } finally {
+      db.close();
+    }
   });
 
-  it("does not rewrite modifying CTE statements", () => {
-    const calls: string[] = [];
-    const sql = "WITH changed AS (SELECT id FROM evidence) DELETE FROM evidence WHERE id IN (SELECT id FROM changed)";
-    runSqliteQuery({
-      exec: (statement) => {
-        calls.push(statement);
-        return [];
-      }
-    }, sql);
+  it("distinguishes inspection from a write, including CTEs, PRAGMAs and ANALYZE", () => {
+    expect(planSqliteQuery("PRAGMA main.user_version; PRAGMA [main].[table_info]('evidence'); SELECT 'DELETE';").mode).toBe("read");
+    expect(planSqliteQuery("EXPLAIN QUERY PLAN DELETE FROM evidence").mode).toBe("read");
+    expect(planSqliteQuery("WITH x(v) AS MATERIALIZED (VALUES(1)), y AS NOT MATERIALIZED (SELECT v FROM x) DELETE FROM evidence;").mode).toBe("write");
+    expect(planSqliteQuery("ANALYZE").mode).toBe("write");
+    expect(planSqliteQuery("\uFEFF UPDATE evidence SET id=2").mode).toBe("write");
+    expect(planSqliteQuery("-- comment\r UPDATE skipped\nSELECT 1;").mode).toBe("read");
+    expect(planSqliteQuery("PRAGMA main.user_version(2)").mode).toBe("write");
+    expect(planSqliteQuery("PRAGMA foreign_keys=1; VACUUM;").mode).toBe("isolated");
+    expect(planSqliteQuery("BEGIN; UPDATE evidence SET id=2; COMMIT;").mode).toBe("isolated");
+  });
 
-    expect(calls[0]).toBe(sql);
+  it("rolls back an entire write batch after a SQL error or partial constraint failure", async () => {
+    const SQL = await initSqlJs();
+    const db = new SQL.Database();
+    try {
+      db.run("CREATE TABLE evidence(n INTEGER CHECK(n > 0)); INSERT INTO evidence VALUES(1);");
+      expect(() => runSqliteQuery(db, "UPDATE evidence SET n = 5; SELECT missing FROM evidence")).toThrow("missing");
+      expect(() => runSqliteQuery(db, "INSERT OR FAIL INTO evidence VALUES(3),(0)")).toThrow("CHECK constraint");
+      expect(() => runSqliteQuery(db, "UPDATE evidence SET n = 5; INSERT OR ROLLBACK INTO evidence VALUES(0)")).toThrow("CHECK constraint");
+      expect(runSqliteQuery(db, "SELECT n FROM evidence").values).toEqual([[1]]);
+      const explanation = runSqliteQuery(db, `EXPLAIN CREATE TEMP TRIGGER no_change BEFORE UPDATE ON evidence BEGIN
+        SELECT 'semicolon;'; SELECT CASE WHEN new.n > 0 THEN 1 ELSE 0 END;
+        END;`);
+      expect(explanation.columns).toContain("opcode");
+      expect(runSqliteQuery(db, "SELECT name FROM sqlite_temp_master").values).toEqual([]);
+      const result = runSqliteQuery(db, `CREATE TABLE audit(n INTEGER);
+        CREATE TRIGGER evidence_check AFTER INSERT ON evidence BEGIN
+          INSERT INTO audit VALUES(CASE WHEN new.n > 0 THEN new.n ELSE 0 END);
+          UPDATE audit SET n = n + 1 WHERE n = new.n;
+        END;
+        WITH RECURSIVE rows(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM rows WHERE n<2100)
+        INSERT INTO evidence SELECT n FROM rows RETURNING n;`);
+      expect(result.values).toHaveLength(2000);
+      expect(result.truncated).toBe(true);
+      expect(runSqliteQuery(db, "SELECT count(*) FROM audit").values).toEqual([[2099]]);
+    } finally {
+      db.close();
+    }
   });
 
   it("marks only useful high-signal values", () => {
@@ -313,6 +355,33 @@ describe("Registry Hive", () => {
     expect(result.keys[0].name).toBe("ROOT");
     expect(result.keys[0].values).toContainEqual({ name: "Test", type: "REG_DWORD", value: "42", size: 4 });
     expect(result.warnings).toEqual([]);
+  });
+
+  it("treats a small binary value beginning with db as literal bytes", () => {
+    const bytes = registryFixture();
+    const view = new DataView(bytes.buffer);
+    const payload = new TextEncoder().encode("db binary value");
+    view.setUint32(0x10b8, payload.length, true);
+    view.setUint32(0x10bc, 0xd8, true);
+    view.setUint32(0x10c0, 3, true);
+    view.setInt32(0x10d8, -0x18, true);
+    bytes.set(payload, 0x10dc);
+    expect(parseRegistryHive(bytes).keys[0].values).toEqual([
+      { name: "Test", type: "REG_BINARY", value: "64 62 20 62 69 6e 61 72 79 20 76 61 6c 75 65", size: payload.length },
+    ]);
+  });
+
+  it("marks a short data cell as incomplete", () => {
+    const bytes = registryFixture();
+    const view = new DataView(bytes.buffer);
+    view.setUint32(0x10b8, 16, true);
+    view.setUint32(0x10bc, 0xd8, true);
+    view.setUint32(0x10c0, 3, true);
+    view.setInt32(0x10d8, -8, true);
+    bytes.set([1, 2, 3, 4], 0x10dc);
+    expect(parseRegistryHive(bytes).keys[0].values).toEqual([
+      { name: "Test", type: "REG_BINARY", value: "01 02 03 04", size: 16, incomplete: true },
+    ]);
   });
 
   it("reports a dirty hive sequence without rejecting readable data", () => {

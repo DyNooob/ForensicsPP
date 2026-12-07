@@ -19,17 +19,25 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
+import { spreadsheetCsvCell } from "../../utils/csv";
 import type { YaraBatchRow, YaraRuleDef, YaraRuleResult, YaraScanResult, YaraStringDef, YaraStringHit } from "../../models";
 import { hexPreview, previewText } from "../../utils/binary";
 import { formatBytes } from "../../utils/files";
 import { readYaraRuleDefinitions } from "./ruleSource";
 
 export const MAX_YARA_SAMPLE_BYTES = 32 * 1024 * 1024;
+export const MAX_YARA_BATCH_FILES = 25;
 export const YARA_ENGINE_MATCH_LIMIT = 16_384;
 export const YARA_OFFSET_LIMIT = 200;
 const YARA_CONTEXT_LIMIT = 12;
 
 export type YaraSample = { sourceBytes: number; sampleOffset: number };
+
+export type YaraBatchFileResult = YaraBatchRow & {
+  scannedBytes: number;
+  countIsLowerBound: boolean;
+  error?: string;
+};
 
 export type YaraXPatternMatch = { offset: number; length: number; xorKey?: number };
 export type YaraXPattern = {
@@ -156,7 +164,8 @@ export function normalizeYaraXScan(
   name: string,
   output: YaraXScanOutput,
   compilerWarnings: string[] = [],
-  sample: YaraSample = { sourceBytes: data.length, sampleOffset: 0 }
+  sample: YaraSample = { sourceBytes: data.length, sampleOffset: 0 },
+  definitions = readYaraRuleDefinitions(ruleText),
 ): YaraScanResult {
   if (!output.valid) throw new Error(output.errors?.join("\n") || "YARA-X could not complete the scan.");
   const coverage = {
@@ -165,7 +174,6 @@ export function normalizeYaraXScan(
     engineMatchLimit: YARA_ENGINE_MATCH_LIMIT,
     countConditionsMayBeLimited: data.length >= YARA_ENGINE_MATCH_LIMIT
   };
-  const definitions = readYaraRuleDefinitions(ruleText);
   const definitionByName = new Map(definitions.map((rule) => [rule.name, rule]));
   const matchByName = new Map(output.matches.map((match) => [match.identifier, match]));
   const results = definitions.map((rule) => {
@@ -209,10 +217,6 @@ export function normalizeYaraXScan(
 }
 
 export function yaraHitsToCsv(results: YaraRuleResult[]) {
-  const escape = (value: unknown) => {
-    const text = String(value);
-    return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
-  };
   return [
     ["rule", "matched", "string_id", "pattern", "count", "offsets", "contexts", "count_is_lower_bound", "retained_offsets"].join(","),
     ...results.flatMap((result) => result.hits.map((hit) => [
@@ -225,7 +229,7 @@ export function yaraHitsToCsv(results: YaraRuleResult[]) {
       hit.contexts.join(" | "),
       hit.countIsLowerBound ? "yes" : "no",
       hit.offsets.length
-    ].map(escape).join(",")))
+    ].map(spreadsheetCsvCell).join(",")))
   ].join("\n");
 }
 
@@ -237,6 +241,17 @@ export function yaraBatchRowsToCsv(rows: YaraBatchRow[]) {
   return [
     ["name", "size_bytes", "matched_rules", "match_count", "string_hits", "warnings"].join(","),
     ...rows.map((row) => [row.name, row.size, row.matchedRules.join("; "), row.matchCount, row.stringHits, row.warnings.join("; ")].map(escape).join(","))
+  ].join("\n");
+}
+
+export function yaraBatchResultsToCsv(rows: YaraBatchFileResult[]) {
+  return [
+    "name,size_bytes,scanned_bytes,status,matched_rules,match_count,string_hits,count_is_lower_bound,warnings,error",
+    ...rows.map((row) => [
+      row.name, row.size, row.scannedBytes, row.error ? "error" : row.matchCount ? "matched" : "unmatched",
+      row.matchedRules.join("; "), row.matchCount, row.stringHits, row.countIsLowerBound ? "yes" : "no",
+      row.warnings.join("; "), row.error ?? "",
+    ].map(spreadsheetCsvCell).join(",")),
   ].join("\n");
 }
 

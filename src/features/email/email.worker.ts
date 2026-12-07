@@ -20,23 +20,38 @@
  */
 
 import type { EmailAnalysis } from "../../models";
+import { zipSync } from "fflate";
 import { parseMsg } from "./msg";
 import { parseEmail } from "./workbench";
 
-type EmailWorkerRequest =
+export type EmailWorkerRequest =
   | { format: "eml"; source: string }
-  | { format: "msg"; bytes: ArrayBuffer };
+  | { format: "eml" | "msg"; bytes: ArrayBuffer }
+  | { format: "zip"; files: Record<string, Uint8Array> };
+
+const EMAIL_SOURCE_PREVIEW_BYTES = 64 * 1024;
 
 function attachmentTransfers(analysis: EmailAnalysis) {
   return Array.from(new Set(analysis.attachments.map((attachment) => attachment.content.buffer)))
     .filter((buffer): buffer is ArrayBuffer => buffer instanceof ArrayBuffer);
 }
 
+async function parseSource(request: Exclude<EmailWorkerRequest, { format: "zip" }>) {
+  if ("source" in request) return { analysis: await parseEmail(request.source), source: request.source };
+  const bytes = new Uint8Array(request.bytes);
+  if (request.format === "msg") return parseMsg(bytes);
+  return { analysis: await parseEmail(bytes), source: new TextDecoder().decode(bytes.subarray(0, EMAIL_SOURCE_PREVIEW_BYTES)) };
+}
+
 self.onmessage = async (event: MessageEvent<EmailWorkerRequest>) => {
   try {
-    const result = event.data.format === "msg"
-      ? await parseMsg(new Uint8Array(event.data.bytes))
-      : { analysis: await parseEmail(event.data.source), source: event.data.source };
+    const request = event.data;
+    if (request.format === "zip") {
+      const bytes = zipSync(request.files, { level: 3 });
+      self.postMessage({ type: "result", result: bytes }, { transfer: [bytes.buffer] });
+      return;
+    }
+    const result = await parseSource(request);
     self.postMessage({ type: "result", result }, { transfer: attachmentTransfers(result.analysis) });
   } catch (caught) {
     self.postMessage({ type: "error", error: caught instanceof Error ? caught.message : String(caught) });

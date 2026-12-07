@@ -19,7 +19,17 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-export type DiskFileEntry = { name: string; kind: string; size: number; cluster: number; deleted: boolean };
+export type DiskFileEntry = {
+  name: string;
+  kind: string;
+  size: number;
+  cluster: number;
+  deleted: boolean;
+  /** Absolute byte offset of the short directory entry in the image. */
+  directoryEntryOffset: number;
+  /** Absolute byte offsets in decoded name-segment order. */
+  longNameOffsets?: number[];
+};
 
 export type FatRootCoverage = { status: "complete" | "partial"; clustersRead: number };
 
@@ -29,9 +39,9 @@ type FatRootResult = {
   warning?: string;
 };
 
-type LongName = { checksum: number; nextOrdinal: number; units: number[] };
+type LongName = { checksum: number; nextOrdinal: number; units: number[]; offsets: number[] };
 
-const SLOT_SIZE = 32;
+export const FAT_DIRECTORY_SLOT_BYTES = 32;
 const MAX_ROOT_ENTRIES = 4096;
 const MAX_ROOT_BYTES = 4 * 1024 * 1024;
 const MAX_ROOT_CLUSTERS = 4096;
@@ -50,13 +60,14 @@ function shortNameChecksum(bytes: Uint8Array, offset: number) {
   return checksum;
 }
 
-function readLongNameSlot(bytes: Uint8Array, view: DataView, offset: number, pending?: LongName): LongName | undefined {
+function readLongNameSlot(bytes: Uint8Array, view: DataView, offset: number, imageOffset: number, pending?: LongName): LongName | undefined {
   const id = bytes[offset];
   const ordinal = id & 0x1f;
   if ((id & 0xa0) || ordinal < 1 || ordinal > 20 || bytes[offset + 12] || view.getUint16(offset + 26, true)) return;
   const checksum = bytes[offset + 13];
-  const name = id & 0x40 ? { checksum, nextOrdinal: ordinal, units: [] } : pending;
+  const name = id & 0x40 ? { checksum, nextOrdinal: ordinal, units: [], offsets: [] } : pending;
   if (!name || name.nextOrdinal !== ordinal || name.checksum !== checksum) return;
+  name.offsets[ordinal - 1] = imageOffset;
   const start = (ordinal - 1) * LONG_NAME_OFFSETS.length;
   LONG_NAME_OFFSETS.forEach((position, index) => {
     name.units[start + index] = view.getUint16(offset + position, true);
@@ -79,14 +90,14 @@ class FatDirectory {
 
   constructor(private readonly fat32: boolean) {}
 
-  read(bytes: Uint8Array): "end" | "more" | "limit" {
+  read(bytes: Uint8Array, imageOffset: number): "end" | "more" | "limit" {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    for (let offset = 0; offset + SLOT_SIZE <= bytes.length; offset += SLOT_SIZE) {
+    for (let offset = 0; offset + FAT_DIRECTORY_SLOT_BYTES <= bytes.length; offset += FAT_DIRECTORY_SLOT_BYTES) {
       const first = bytes[offset];
       if (first === 0) return "end";
       const attributes = bytes[offset + 11];
       if (attributes === 0x0f) {
-        this.pendingName = readLongNameSlot(bytes, view, offset, this.pendingName);
+        this.pendingName = readLongNameSlot(bytes, view, offset, imageOffset + offset, this.pendingName);
         continue;
       }
       const pendingName = this.pendingName;
@@ -95,10 +106,14 @@ class FatDirectory {
 
       const deleted = first === 0xe5;
       let name = "";
+      let longNameOffsets: number[] | undefined;
       if (!deleted && pendingName?.nextOrdinal === 0 && pendingName.checksum === shortNameChecksum(bytes, offset)) {
         const end = pendingName.units.findIndex((unit) => unit === 0 || unit === 0xffff);
         const units = end === -1 ? pendingName.units : pendingName.units.slice(0, end);
-        if (units.length <= 255) name = String.fromCharCode(...units);
+        if (units.length <= 255) {
+          name = String.fromCharCode(...units);
+          if (name) longNameOffsets = pendingName.offsets;
+        }
       }
       name = name || shortName(bytes, offset, deleted);
       if (!name) continue;
@@ -110,6 +125,8 @@ class FatDirectory {
         cluster: (highCluster << 16) | view.getUint16(offset + 26, true),
         size: view.getUint32(offset + 28, true),
         deleted,
+        directoryEntryOffset: imageOffset + offset,
+        ...(longNameOffsets && { longNameOffsets }),
       });
     }
     return "more";
@@ -123,7 +140,7 @@ class FatDirectory {
 export async function readFatRoot(
   boot: DataView,
   fat32: boolean,
-  partitionSize: number,
+  { startOffset, size: partitionSize }: { startOffset: number; size: number },
   read: (offset: number, length: number) => Promise<Uint8Array>,
   signal?: AbortSignal,
 ): Promise<FatRootResult> {
@@ -147,12 +164,12 @@ export async function readFatRoot(
   const firstRootSector = reserved + fatCopies * sectorsPerFat;
   if (!fat32) {
     const offset = firstRootSector * bytesPerSector;
-    const length = rootEntries * SLOT_SIZE;
+    const length = rootEntries * FAT_DIRECTORY_SLOT_BYTES;
     if (!length) return directory.result(0, invalidGeometry);
     if (offset >= partitionSize) return directory.result(0, outsidePartition);
     const volumeRemaining = totalSectors ? Math.max(0, (totalSectors - firstRootSector) * bytesPerSector) : length;
     const data = await read(offset, Math.min(length, volumeRemaining));
-    const outcome = directory.read(data);
+    const outcome = directory.read(data, startOffset + offset);
     return directory.result(0, data.length < length ? truncated : outcome === "limit" ? entryLimit : undefined);
   }
 
@@ -178,7 +195,7 @@ export async function readFatRoot(
     const offset = (firstRootSector + (cluster - 2) * sectorsPerCluster) * bytesPerSector;
     if (offset >= partitionSize) return directory.result(visited.size, visited.size ? truncated : outsidePartition);
     const data = await read(offset, clusterBytes);
-    const outcome = directory.read(data);
+    const outcome = directory.read(data, startOffset + offset);
     if (data.length < clusterBytes) return directory.result(visited.size, truncated);
     visited.add(cluster);
     if (outcome === "limit") return directory.result(visited.size, entryLimit);

@@ -20,22 +20,24 @@
  */
 
 import { copyText } from "../utils/clipboard";
-import { ErrorNotice, FindingCard } from "../components/AnalysisNotice";
-import { sortFindings } from "../core/analysisPresentation";
+import { ErrorNotice, FileOpenFeedback, FindingCard } from "../components/AnalysisNotice";
+import { localizeAnalysisText, sortFindings } from "../core/analysisPresentation";
 import React from "react";
 import { EntropyChart } from "../components/EntropyChart";
 import { EntropyDetails } from "../features/entropy/EntropyDetails";
 import { BinaryStringsResults } from "../features/strings/BinaryStringsResults";
 import type { BinaryStringsResult } from "../features/strings/binaryStrings";
 import { YaraResults } from "../features/yara/YaraResults";
+import { YaraBatchPanel } from "../features/yara/YaraBatchPanel";
 import { MAX_YARA_SAMPLE_BYTES } from "../features/yara/analyzer";
 import type { YaraWorkerRequest } from "../features/yara/yara.worker";
 import { AutoTextarea, revealTextareaSelection } from "../components/AutoTextarea";
-import { AButton, AInputNumber, ALinearProgress, ASegmentedButton, ASegmentedGroup, InfoTable, PanelTitle } from "../components/ui";
+import { AButton, AInputNumber, ALinearProgress, ASegmentedButton, ASegmentedGroup, InfoTable, PanelTitle, ResponsiveDataTable } from "../components/ui";
 import { copy } from "../i18n";
 import type { CaseEvidenceFile, EntropyAnalysis, FileAnalysis, FileEmbeddedSignature, YaraScanResult } from "../models";
 import { analyzerForArtifact, analyzerTargetLabel } from "../core/analyzerRouting";
 import { useToolRuntime, type ToolRuntimeRunTask } from "../core/runtime";
+import { useWorkspaceSessionData } from "../core/runtime/workspaceActivity";
 import { downloadBlob, downloadJsonFile, formatBytes } from "../utils/files";
 import { useToolWorkspace } from "../utils/useToolWorkspace";
 import { evidenceReaderFromBlob, readEvidenceFully } from "../core/evidence/reader";
@@ -43,17 +45,20 @@ import { describeEvidenceFile } from "../core/evidence/identity";
 import { clearAnalysisResult, currentWorkspaceAnalysisResult, publishAnalysisResult } from "../features/analysis/resultStore";
 import { appVersion, type ToolId } from "../config/app";
 import { runWorkerTask } from "../utils/workerTask";
-import type { BinaryWorkerRequest } from "../features/file/file.worker";
+import type { BinaryWorkerRequest, BinaryWorkerResult } from "../features/file/file.worker";
 import type { StringsWorkerRequest } from "../workers/strings.worker";
 import { isBinaryWorkspace, MAX_BINARY_BYTES, MAX_PERSISTED_BINARY_BYTES, persistableBinaryAnalysis, type BinaryWorkspace } from "../features/file/binaryWorkspace";
-import { findHexMatchInBytes, type HexMatch } from "../features/file/hexSearch";
-import type { HexSearchRead, HexSearchRequest } from "../features/file/hexSearch.worker";
+import { BinaryRangeExport } from "../features/file/BinaryRangeExport";
+import { findHexMatchInBytes, type HexMatch, type HexSearchDirection } from "../features/file/hexSearch";
+import { INSTANT_HEX_SEARCH_BYTES, searchLoadedBytes } from "../features/file/searchLoadedBytes";
 import { buildDerivedEvidenceFile, dispatchToolHandoff, subscribeToolHandoff, takeToolHandoff } from "../core/toolHandoff";
+import type { ToolNavigationOptions } from "../app/useToolNavigation";
 import { useStoredState } from "../utils/storage";
+import { takeToolDropFiles } from "../utils/droppedFiles";
 
 type HexRow = { offset: number; hex: string; ascii: string };
-type HexSearchOutcome = HexMatch | "missing" | "cancelled";
-const INSTANT_HEX_SEARCH_BYTES = 256 * 1024;
+type HexSearchOutcome = (HexMatch & { direction: HexSearchDirection }) | "missing" | "cancelled";
+const DEFAULT_HEX_VIEW_LENGTH = 512;
 const DEFAULT_ENTROPY_BLOCK_BYTES = 1024;
 const MIN_ENTROPY_BLOCK_BYTES = 64;
 const MAX_ENTROPY_BLOCK_BYTES = 1024 * 1024;
@@ -62,6 +67,10 @@ function normalizeEntropyBlockSize(value: number | null) {
   return value !== null && Number.isSafeInteger(value)
     ? Math.min(MAX_ENTROPY_BLOCK_BYTES, Math.max(MIN_ENTROPY_BLOCK_BYTES, value))
     : DEFAULT_ENTROPY_BLOCK_BYTES;
+}
+
+function highlightedBytes(text: string, start: number, end: number) {
+  return <>{text.slice(0, start)}<mark className="binary-hex-match">{text.slice(start, end)}</mark>{text.slice(end)}</>;
 }
 
 function embeddedArtifactId(payload: FileEmbeddedSignature, index: number) {
@@ -107,65 +116,45 @@ function useBinaryWorker<Result>(active: boolean) {
   return { result, busy: status === "running", error: error?.error ?? "", clear, execute };
 }
 
-function analyzeBinaryBytes(bytes: Uint8Array, name: string, signal: AbortSignal) {
-  const workerBytes = bytes.slice();
-  return runWorkerTask<BinaryWorkerRequest, FileAnalysis>({
+function analyzeBinaryBytes(bytes: ArrayBuffer, name: string, signal: AbortSignal) {
+  return runWorkerTask<BinaryWorkerRequest, BinaryWorkerResult>({
     createWorker: () => new Worker(new URL("../features/file/file.worker.ts", import.meta.url), { type: "module" }),
     request: {
-      bytes: workerBytes.buffer, name, size: bytes.length,
+      bytes, name, size: bytes.byteLength,
       options: { includeHash: false, includeSideEvidence: false, includeEmbeddedHashes: false }
     },
-    transfer: [workerBytes.buffer], signal, timeoutMs: 180_000
+    transfer: [bytes], signal, timeoutMs: 180_000
   });
-}
-
-async function searchBinaryBytes(bytes: Uint8Array, pattern: Uint8Array, start: number, signal: AbortSignal) {
-  const { port1, port2 } = new MessageChannel();
-  // The view and search share the loaded snapshot. Only one requested block is copied at a time.
-  port1.onmessage = ({ data }: MessageEvent<HexSearchRead>) => {
-    if (signal.aborted) return;
-    try {
-      const chunk = bytes.slice(data.offset, data.offset + data.length);
-      port1.postMessage(chunk, [chunk.buffer]);
-    } catch {
-      port1.postMessage(null);
-    }
-  };
-  try {
-    return await runWorkerTask<HexSearchRequest, HexMatch | null>({
-      createWorker: () => new Worker(new URL("../features/file/hexSearch.worker.ts", import.meta.url), { type: "module" }),
-      request: { port: port2, size: bytes.length, pattern, start },
-      transfer: [port2], signal, timeoutMs: 30_000
-    });
-  } finally {
-    port1.close();
-    port2.close();
-  }
 }
 
 export type BinaryToolServices = {
   binaryHexDumpRows: (bytes: Uint8Array, start: number, length: number, width?: number) => HexRow[];
-  parseByteOffset: (value: string, max: number, fallback?: number) => number;
+  parseByteOffset: (value: string, max: number) => number | null;
   yaraRuleTemplates: Array<{ id: string; label: string; rule: string }>;
 };
 
-export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (typeof copy)["zh"]; services: BinaryToolServices; active?: boolean; setActiveTool?: (tool: ToolId, options?: { replaceHash?: boolean }) => void }) {
+export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (typeof copy)["zh"]; services: BinaryToolServices; active?: boolean; setActiveTool?: (tool: ToolId, options?: ToolNavigationOptions) => void }) {
   const { binaryHexDumpRows, parseByteOffset } = services;
   const english = t.waiting === "Waiting";
   const [analysis, setAnalysis] = React.useState<FileAnalysis | null>(null);
   const [bytes, setBytes] = React.useState<Uint8Array>(() => new Uint8Array());
   const [fileName, setFileName] = React.useState("");
   const [offsetInput, setOffsetInput] = React.useState("0");
+  const [offset, setOffset] = React.useState(0);
+  const hexOffsetFeedbackId = React.useId();
+  const hexPatternFeedbackId = React.useId();
   const [hexSearch, setHexSearch] = React.useState("");
   const [hexOutcome, setHexOutcome] = React.useState<HexSearchOutcome | null>(null);
   const lastHexMatch = React.useRef<number | null>(null);
   const hexRuntime = useToolRuntime("binary", active);
   const hexBusy = hexRuntime.status === "running";
-  const [viewLength, setViewLength] = React.useState(512);
-  const sourceRuntime = useToolRuntime("binary", active);
-  const [sourceInputError, setSourceInputError] = React.useState("");
+  const [viewLength, setViewLength] = React.useState(DEFAULT_HEX_VIEW_LENGTH);
+  const sourceRuntime = useToolRuntime("binary", active, { background: true });
+  const [attempt, setAttempt] = React.useState<{ file: File; evidence: CaseEvidenceFile; hexOffset?: number } | null>(null);
+  const [openingFile, setOpeningFile] = React.useState("");
   const loading = sourceRuntime.status === "running";
-  const error = sourceInputError || sourceRuntime.error?.error || "";
+  const cancelled = sourceRuntime.status === "cancelled";
+  const error = sourceRuntime.error?.error ?? "";
   const [restoredSnapshot, setRestoredSnapshot] = React.useState(false);
   const [isDropActive, setDropActive] = React.useState(false);
   const [binaryPage, setBinaryPage] = React.useState<"overview" | "hex" | "structure" | "strings" | "entropy" | "yara" | "embedded">(() => {
@@ -187,6 +176,7 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
   const yara = useBinaryWorker<YaraScanResult>(active);
   const [yaraRules, setYaraRules] = useStoredState("binary.yara.rules.v1", services.yaraRuleTemplates[0]?.rule ?? "");
   const [yaraInputError, setYaraInputError] = React.useState("");
+  const [hasOpenedYara, setHasOpenedYara] = React.useState(false);
   const yaraEditorRef = React.useRef<HTMLTextAreaElement>(null);
   const [yaraStart, setYaraStart] = React.useState("0");
   const [yaraLength, setYaraLength] = React.useState(MAX_YARA_SAMPLE_BYTES);
@@ -194,6 +184,9 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
   const yaraOffset = /^(?:0x[0-9a-f]+|\d+)$/i.test(rawYaraStart) ? Number(rawYaraStart) : NaN;
   const validYaraStart = Number.isSafeInteger(yaraOffset) && yaraOffset >= 0 && yaraOffset < bytes.length;
   const yaraSampleLength = validYaraStart ? Math.min(yaraLength, bytes.length - yaraOffset) : 0;
+  React.useEffect(() => {
+    if (binaryPage === "yara") setHasOpenedYara(true);
+  }, [binaryPage]);
   React.useEffect(() => {
     if (!active || typeof window === "undefined") return;
     const legacy = window.location.hash.replace(/^#/, "").toLowerCase();
@@ -205,6 +198,21 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
 
   const inputRef = React.useRef<HTMLInputElement | null>(null);
   const hexPanelRef = React.useRef<HTMLDivElement | null>(null);
+  const hexScrollRef = React.useRef<HTMLDivElement | null>(null);
+  const stringsPanelRef = React.useRef<HTMLDivElement>(null);
+  const [stringOrigin, setStringOrigin] = React.useState<{
+    trigger: HTMLElement;
+    scroll: { element: HTMLElement; top: number; left: number }[];
+  } | null>(null);
+  const restoreStringOrigin = React.useRef<typeof stringOrigin>(null);
+  React.useLayoutEffect(() => {
+    if (binaryPage !== "strings" || !restoreStringOrigin.current) return;
+    const { trigger, scroll } = restoreStringOrigin.current;
+    restoreStringOrigin.current = null;
+    for (const { element, top, left } of scroll) element.scrollTo({ top, left, behavior: "instant" });
+    const target = trigger.isConnected ? trigger : stringsPanelRef.current;
+    target?.focus({ preventScroll: true });
+  }, [binaryPage]);
   const evidenceRef = React.useRef<CaseEvidenceFile | null>(null);
   const { clear: clearWorkspace, save: saveWorkspace, state: workspaceState } = useToolWorkspace<BinaryWorkspace>({
     id: "binary",
@@ -214,57 +222,79 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
       setAnalysis(restored.analysis);
       setBytes(restored.bytes);
       setFileName(restored.fileName);
-      setOffsetInput(restored.offsetInput);
-      setViewLength(restored.viewLength);
+      const restoredOffset = parseByteOffset(restored.offsetInput, Math.max(0, restored.analysis.size - 1)) ?? 0;
+      setOffset(restoredOffset);
+      setOffsetInput(String(restoredOffset));
+      setViewLength(Math.round(restored.viewLength));
       evidenceRef.current = restored.source ?? null;
       setRestoredSnapshot(true);
-      setSourceInputError("");
     }
   });
   const sessionSummary = React.useMemo(() => analysis ? persistableBinaryAnalysis(analysis) : null, [analysis]);
+  useWorkspaceSessionData(Boolean(attempt || (analysis && (workspaceState !== "saved" || bytes.byteLength > MAX_PERSISTED_BINARY_BYTES))));
   React.useEffect(() => {
     if (!sessionSummary) return;
     saveWorkspace({
       analysis: sessionSummary,
       bytes: bytes.byteLength <= MAX_PERSISTED_BINARY_BYTES ? bytes : new Uint8Array(),
-      fileName, offsetInput, viewLength,
+      fileName, offsetInput: String(offset), viewLength,
       source: evidenceRef.current ?? undefined
     });
-  }, [bytes, fileName, offsetInput, saveWorkspace, sessionSummary, viewLength]);
+  }, [bytes, fileName, offset, saveWorkspace, sessionSummary, viewLength]);
   const metadataOnly = Boolean(analysis?.size && !bytes.byteLength);
   const storageNotice = metadataOnly ? t.binary_metadata_only
     : analysis && analysis.size > MAX_PERSISTED_BINARY_BYTES ? t.binary_source_current_session : "";
-  const offset = React.useMemo(() => parseByteOffset(offsetInput, Math.max(0, bytes.length - 1), 0), [bytes.length, offsetInput, parseByteOffset]);
-  const cleanHexSearch = hexSearch.replace(/\s/g, "");
+  const requestedOffset = parseByteOffset(offsetInput, bytes.length - 1);
+  const offsetInvalid = bytes.length > 0 && requestedOffset === null;
+  const offsetPending = requestedOffset !== offset;
+  const visibleByteCount = Math.min(viewLength, Math.max(0, bytes.length - offset));
+  const cleanHexSearch = hexSearch.normalize("NFKC").replace(/\s/g, "");
   const validHexSearch = /^(?:[a-f\d]{2}){1,64}$/i.test(cleanHexSearch);
+  const invalidHexPattern = Boolean(hexSearch.trim()) && !validHexSearch;
   const resetHexSearch = () => {
     hexRuntime.reset();
     lastHexMatch.current = null;
     setHexOutcome(null);
   };
-  const moveHexCursor = (value: string) => {
+  const moveHexCursor = (nextOffset: number, input = String(nextOffset)) => {
     resetHexSearch();
-    setOffsetInput(value);
+    setOffsetInput(input);
+    setOffset(nextOffset);
   };
-  const openHexAt = (offset: number) => {
-    moveHexCursor(String(offset));
+  const openHexAt = (offset: number, trigger?: HTMLElement) => {
+    setStringOrigin(trigger ? {
+      trigger, scroll: [".binary-string-source-list", ".table-scroll", ".tool-body"].flatMap(selector => {
+        const element = trigger.closest<HTMLElement>(selector);
+        return element ? [{ element, top: element.scrollTop, left: element.scrollLeft }] : [];
+      }),
+    } : null);
+    moveHexCursor(offset);
     setBinaryPage("hex");
     requestAnimationFrame(() => hexPanelRef.current?.focus());
   };
-
-  const applyHexMatch = (match: HexMatch | null) => {
-    lastHexMatch.current = match?.offset ?? null;
-    setHexOutcome(match ?? "missing");
-    if (match) setOffsetInput(String(match.offset));
+  const backToStringResults = () => {
+    restoreStringOrigin.current = stringOrigin;
+    setStringOrigin(null);
+    setBinaryPage("strings");
   };
-  const findNextHex = async () => {
+
+  const applyHexMatch = (match: HexMatch | null, direction: HexSearchDirection) => {
+    lastHexMatch.current = match?.offset ?? null;
+    setHexOutcome(match ? { ...match, direction } : "missing");
+    if (match) {
+      setOffset(match.offset);
+      setOffsetInput(String(match.offset));
+      hexScrollRef.current?.scrollTo({ top: 0, behavior: "instant" });
+    }
+  };
+  const findHex = async (direction: HexSearchDirection) => {
     const pairs = cleanHexSearch.match(/../g);
-    if (!validHexSearch || !pairs || !bytes.length || hexBusy) return;
+    if (!validHexSearch || !pairs || !bytes.length || offsetPending || hexBusy) return;
     const pattern = Uint8Array.from(pairs, part => Number.parseInt(part, 16));
-    const start = lastHexMatch.current == null ? offset : lastHexMatch.current + 1;
+    const start = lastHexMatch.current == null ? offset : lastHexMatch.current + (direction === "previous" ? -1 : 1);
     setHexOutcome(null);
     if (bytes.length <= INSTANT_HEX_SEARCH_BYTES) {
-      applyHexMatch(findHexMatchInBytes(bytes, pattern, start));
+      applyHexMatch(findHexMatchInBytes(bytes, pattern, start, direction), direction);
       return;
     }
 
@@ -272,9 +302,9 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
     try {
       const result = await hexRuntime.run(context => {
         requestId = context.requestId;
-        return searchBinaryBytes(bytes, pattern, start, context.signal);
+        return searchLoadedBytes(bytes, pattern, start, direction, context.signal);
       });
-      hexRuntime.commit(requestId, () => applyHexMatch(result));
+      hexRuntime.commit(requestId, () => applyHexMatch(result, direction));
     } catch {
       // The Hex panel owns its search errors and cancellation.
     }
@@ -288,9 +318,22 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
   else if (hexOutcome === "cancelled") hexMatchNotice = t.binary_hex_cancelled;
   else if (hexOutcome) {
     const offsetLabel = `0x${hexOutcome.offset.toString(16).toUpperCase()}`;
-    hexMatchNotice = hexOutcome.wrapped ? `${offsetLabel} · ${t.binary_hex_wrapped}` : offsetLabel;
+    const wrappedLabel = hexOutcome.direction === "previous" ? t.binary_hex_wrapped_to_end : t.binary_hex_wrapped;
+    hexMatchNotice = hexOutcome.wrapped ? `${offsetLabel} · ${wrappedLabel}` : offsetLabel;
   }
-  const hexRows = React.useMemo(() => binaryHexDumpRows(bytes, offset, viewLength), [binaryHexDumpRows, bytes, offset, viewLength]);
+  const hexRows = React.useMemo(() => binaryPage === "hex" ? binaryHexDumpRows(bytes, offset, viewLength) : [],
+    [binaryHexDumpRows, binaryPage, bytes, offset, viewLength]);
+  const hexMatch = typeof hexOutcome === "object" ? hexOutcome : null;
+  const hexMatchLength = cleanHexSearch.length / 2;
+  React.useLayoutEffect(() => {
+    hexScrollRef.current?.scrollTo({ top: 0 });
+  }, [binaryPage, offset]);
+
+  const copyMatchingBytes = () => {
+    if (!hexMatch) return;
+    const matched = bytes.subarray(hexMatch.offset, hexMatch.offset + hexMatchLength);
+    void copyText(Array.from(matched, byte => byte.toString(16).padStart(2, "0").toUpperCase()).join(" "));
+  };
 
   const publishBinaryRun = (file: File, evidence: CaseEvidenceFile, nextAnalysis: FileAnalysis, startedAt: string) => {
     const completedAt = new Date().toISOString();
@@ -325,7 +368,15 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
         source: file.name,
         context: ioc.context
       })),
-      artifacts: nextAnalysis.embeddedSignatures.map((payload, index) => ({
+      artifacts: [...(nextAnalysis.trailerBytes.length ? [{
+        id: "file-trailer",
+        label: t.trailerData,
+        kind: "file-trailer",
+        offset: file.size - nextAnalysis.trailerBytes.length,
+        size: nextAnalysis.trailerBytes.length,
+        extension: "bin",
+        mime: "application/octet-stream"
+      }] : []), ...nextAnalysis.embeddedSignatures.map((payload, index) => ({
         id: embeddedArtifactId(payload, index),
         label: payload.label,
         kind: "embedded-file",
@@ -339,7 +390,7 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
         parentId: payload.parentKey ? artifactIds.get(payload.parentKey) : undefined,
         depth: payload.depth,
         confidence: payload.confidence
-      })),
+      }))],
       timeline: nextAnalysis.stringAnalysis.timeline.slice(0, 1000).map(({ iso, local, raw, format, line, source, context, epochMs }) => ({
         iso, local, raw, format, line, source, context, ...(epochMs == null ? {} : { epochMs })
       })),
@@ -350,56 +401,55 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
           ? [{ code: "CARVER_HEURISTIC_EXTENT", detail: t.some_embedded_object_boundaries_are_heuristic_or_unresolved_and_must_be_verified_before_evidentiary_use }]
           : [])
       ],
-      data: { detectedType, rows: nextAnalysis.rows, binaryRows: nextAnalysis.binaryRows, sectionCount: nextAnalysis.sections.length }
+      data: { detectedType, rows: nextAnalysis.rows, binaryRows: nextAnalysis.binaryRows, trailerRows: nextAnalysis.trailerRows, sectionCount: nextAnalysis.sections.length }
     }, [file]);
   };
 
-  const handleFile = async (file: File | undefined, handoffEvidence?: CaseEvidenceFile) => {
+  const handleFile = async (file: File | undefined, handoffEvidence?: CaseEvidenceFile, hexOffset?: number) => {
     if (!file || !active) return;
-    sourceRuntime.reset();
-    resetHexSearch();
+    sourceRuntime.cancel();
     const evidence: CaseEvidenceFile = handoffEvidence ?? {
       ...describeEvidenceFile(file),
       source: "upload",
       verification: "unverified"
     };
-    evidenceRef.current = evidence;
     setDropActive(false);
-    setSourceInputError("");
-    setRestoredSnapshot(false);
-    clearWorkspace();
-    clearAnalysisResult("binary");
-    setAnalysis(null);
-    setBinaryPage("overview");
-    strings.clear();
-    entropy.clear();
-    yara.clear();
-    setYaraInputError("");
-    setYaraStart("0");
-    setYaraLength(MAX_YARA_SAMPLE_BYTES);
-    setBytes(new Uint8Array());
-    setFileName("");
-    setOffsetInput("0");
-    setViewLength(512);
-    if (file.size > MAX_BINARY_BYTES) {
-      setSourceInputError(t.file_exceeds_the_128_mib_browser_analysis_limit);
-      return;
-    }
-    let requestId = 0;
+    setOpeningFile(evidence.name);
+    const oversized = file.size > MAX_BINARY_BYTES;
+    setAttempt(oversized ? null : { file, evidence, hexOffset });
     try {
-      const { nextBytes, nextAnalysis, startedAt } = await sourceRuntime.run(async (context) => {
-        requestId = context.requestId;
+      await sourceRuntime.run(async ({ signal, requestId }) => {
+        if (oversized) throw new Error(t.file_exceeds_the_128_mib_browser_analysis_limit);
         const startedAt = new Date().toISOString();
-        const nextBytes = await readEvidenceFully(evidenceReaderFromBlob(file), { signal: context.signal });
-        const nextAnalysis = await analyzeBinaryBytes(nextBytes, file.name, context.signal);
-        return { nextBytes, nextAnalysis, startedAt };
-      });
-      sourceRuntime.commit(requestId, () => {
-        setBytes(nextBytes);
-        setFileName(file.name);
-        setAnalysis(nextAnalysis);
-        publishBinaryRun(file, evidence, nextAnalysis, startedAt);
-      });
+        const input = await readEvidenceFully(evidenceReaderFromBlob(file), { signal });
+        // A fresh file read owns its buffer. The worker returns it for the hex view.
+        const inputBuffer = input.buffer instanceof ArrayBuffer && input.byteOffset === 0 && input.byteLength === input.buffer.byteLength
+          ? input.buffer : input.slice().buffer;
+        const { analysis: nextAnalysis, bytes: sourceBuffer } = await analyzeBinaryBytes(inputBuffer, file.name, signal);
+        sourceRuntime.commit(requestId, () => {
+          const nextBytes = new Uint8Array(sourceBuffer);
+          resetHexSearch();
+          setStringOrigin(null);
+          strings.clear();
+          entropy.clear();
+          yara.clear();
+          setYaraInputError("");
+          setYaraStart("0");
+          setYaraLength(MAX_YARA_SAMPLE_BYTES);
+          setBinaryPage("overview");
+          setRestoredSnapshot(false);
+          setOffset(0);
+          setOffsetInput("0");
+          setViewLength(DEFAULT_HEX_VIEW_LENGTH);
+          evidenceRef.current = evidence;
+          setBytes(nextBytes);
+          setFileName(file.name);
+          setAnalysis(nextAnalysis);
+          setAttempt(null);
+          publishBinaryRun(file, evidence, nextAnalysis, startedAt);
+          if (hexOffset !== undefined && hexOffset >= 0 && hexOffset < nextBytes.length) openHexAt(hexOffset);
+        });
+      }, { recovery: oversized ? "reset" : "retry" });
     } catch {
       // The source runtime owns cancellation and file-read errors.
     }
@@ -407,29 +457,30 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
 
   const restoreEmbeddedDownloads = async () => {
     if (!restoredSnapshot || !bytes.byteLength || loading) return;
+    setOpeningFile(fileName);
+    setAttempt(null);
     const startedAt = new Date().toISOString();
-    let requestId = 0;
     try {
-      const restored = await sourceRuntime.run(context => {
-        requestId = context.requestId;
-        return analyzeBinaryBytes(bytes, fileName, context.signal);
-      });
-      sourceRuntime.commit(requestId, () => {
-        const source = evidenceRef.current;
-        const modified = Date.parse(source?.lastModified ?? "");
-        const file = new File([bytes as Uint8Array<ArrayBuffer>], fileName, {
-          type: source?.type,
-          lastModified: Number.isFinite(modified) ? modified : 0
+      await sourceRuntime.run(async ({ signal, requestId }) => {
+        // The current workspace keeps its bytes and remains usable while recovery runs.
+        const { analysis: restored } = await analyzeBinaryBytes(bytes.slice().buffer, fileName, signal);
+        sourceRuntime.commit(requestId, () => {
+          const source = evidenceRef.current;
+          const modified = Date.parse(source?.lastModified ?? "");
+          const file = new File([bytes as Uint8Array<ArrayBuffer>], fileName, {
+            type: source?.type,
+            lastModified: Number.isFinite(modified) ? modified : 0
+          });
+          const evidence: CaseEvidenceFile = source ?? {
+            ...describeEvidenceFile(file),
+            source: "unknown",
+            verification: "unverified"
+          };
+          evidenceRef.current = evidence;
+          setAnalysis(restored);
+          setRestoredSnapshot(false);
+          publishBinaryRun(file, evidence, restored, startedAt);
         });
-        const evidence: CaseEvidenceFile = source ?? {
-          ...describeEvidenceFile(file),
-          source: "unknown",
-          verification: "unverified"
-        };
-        evidenceRef.current = evidence;
-        setAnalysis(restored);
-        setRestoredSnapshot(false);
-        publishBinaryRun(file, evidence, restored, startedAt);
       });
     } catch {
       // Keep the cached summary and let the user retry recovery.
@@ -455,12 +506,15 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
 
   const clear = () => {
     sourceRuntime.reset();
+    setOpeningFile("");
+    setAttempt(null);
     resetHexSearch();
+    setStringOrigin(null);
     evidenceRef.current = null;
     clearWorkspace();
     clearAnalysisResult("binary");
     setAnalysis(null);
-    setBinaryPage("overview");
+    setBinaryPage(page => page === "yara" ? page : "overview");
     strings.clear();
     entropy.clear();
     yara.clear();
@@ -469,9 +523,9 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
     setYaraLength(MAX_YARA_SAMPLE_BYTES);
     setBytes(new Uint8Array());
     setFileName("");
+    setOffset(0);
     setOffsetInput("0");
-    setViewLength(512);
-    setSourceInputError("");
+    setViewLength(DEFAULT_HEX_VIEW_LENGTH);
     setRestoredSnapshot(false);
     setDropActive(false);
     if (inputRef.current) inputRef.current.value = "";
@@ -517,7 +571,7 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
   };
   const changeYaraRules = (ruleText: string) => {
     if (ruleText === yaraRules) return;
-    clearYaraResult();
+    if (yara.busy || yara.result || yara.error || yaraInputError) clearYaraResult();
     setYaraRules(ruleText);
   };
   const openYaraSource = ({ start, end }: { start: number; end: number }) => {
@@ -547,10 +601,12 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
     });
   };
 
-  const downloadSlice = () => {
-    if (!bytes.length) return;
-    const slice = bytes.slice(offset, Math.min(bytes.length, offset + viewLength));
-    downloadBlob(`${fileName || "binary"}-0x${offset.toString(16).toUpperCase()}-${slice.length}.bin`, new Blob([slice.buffer], { type: "application/octet-stream" }));
+  const downloadByteRange = (start: number, length: number) => {
+    if (!length || start < 0 || start + length > bytes.length) return;
+    const slice = bytes.buffer instanceof ArrayBuffer
+      ? new Uint8Array(bytes.buffer, bytes.byteOffset + start, length)
+      : bytes.slice(start, start + length);
+    downloadBlob(`${fileName || "binary"}-0x${start.toString(16).toUpperCase()}-${length}.bin`, new Blob([slice], { type: "application/octet-stream" }));
   };
 
   const downloadTrailer = () => {
@@ -564,7 +620,7 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
     downloadBlob(embeddedFileName(fileName, payload, index), new Blob([copy.buffer], { type: payload.mime }));
   };
 
-  const analyzeEmbedded = (payload: FileEmbeddedSignature, index: number) => {
+  const analyzeEmbedded = (payload: FileEmbeddedSignature, index: number, sourceTrigger: HTMLElement) => {
     if (!payload.bytes.length || !setActiveTool) return;
     const targetTool = analyzerForArtifact(payload);
     const copy = payload.bytes.slice();
@@ -585,12 +641,13 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
         artifactLabel: payload.label
       } : undefined
     });
-    setActiveTool(targetTool);
+    setActiveTool(targetTool, { sourceTrigger });
   };
 
   const rowValue = (key: string) => analysis?.rows.find(([label]) => label === key)?.[1] ?? "--";
   const parsedFormat = analysis?.binaryRows.find(([key]) => key === "Format")?.[1] ?? "";
   const primaryType = parsedFormat || rowValue("Detected Type");
+  const sourcePath = evidenceRef.current?.name || fileName;
   const summaryRows: Array<[string, string]> = analysis ? [
     [t.name, rowValue("Name")],
     [t.fileSize, rowValue("Size")],
@@ -611,6 +668,7 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
     <div className={`tool-grid binary-workbench ${analysis ? "has-binary" : "empty-binary"}`}>
       <div className="tool-panel wide-panel binary-source-panel">
         <PanelTitle title={t.binary_source} />
+        {analysis && <div className="tool-source-file binary-source-file"><strong>{sourcePath}</strong><span>{primaryType} · {formatBytes(analysis.size)}</span></div>}
         <input ref={inputRef} type="file" aria-hidden="true" tabIndex={-1} onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; void handleFile(file); }} />
         <div
           className={`desktop-drop-zone ${isDropActive ? "active" : ""}`}
@@ -629,22 +687,25 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
           }}
           onDragLeave={() => setDropActive(false)}
           onDrop={(event) => {
-            event.preventDefault();
             setDropActive(false);
-            void handleFile(event.dataTransfer.files?.[0]);
+            const file = takeToolDropFiles(event)?.[0];
+            if (file) void handleFile(file);
           }}
         >
-          <strong>{fileName || t.dropFileTitle}</strong>
+          <strong>{sourcePath || t.dropFileTitle}</strong>
           <span>{analysis ? `${primaryType} · ${formatBytes(analysis.size)}` : t.dropFileHint}</span>
         </div>
         <div className="action-row">
-          <AButton variant="filled" onClick={() => inputRef.current?.click()}>{t.selectFile}</AButton>
-          <AButton variant="text" disabled={!analysis && !error && !loading} onClick={clear}>{t.clear}</AButton>
+          <AButton variant="filled" data-file-open-picker onClick={() => inputRef.current?.click()}>{t.selectFile}</AButton>
+          {!analysis && binaryPage !== "yara" && <AButton variant="outlined" onClick={() => setBinaryPage("yara")}>{t.yara_batch_title}</AButton>}
+          <AButton variant="text" disabled={!analysis && !error && !loading && !cancelled} onClick={clear}>{t.clear}</AButton>
         </div>
         {loading && <ALinearProgress />}
         {storageNotice && <div className="tool-storage-note" role="status">{storageNotice}</div>}
         {workspaceState === "failed" && analysis && <div className="tool-storage-note" role="status">{t.binary_workspace_not_saved}</div>}
-        {error && <ErrorNotice message={error} />}
+        <FileOpenFeedback fileName={openingFile} currentName={sourcePath} loading={loading} cancelled={cancelled} error={error}
+          onCancel={sourceRuntime.cancel} onRetry={attempt && (cancelled || sourceRuntime.error?.recovery === "retry")
+            ? () => void handleFile(attempt.file, attempt.evidence, attempt.hexOffset) : undefined} t={t} />
       </div>
 
       {analysis && (
@@ -661,53 +722,110 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
           {binaryPage === "overview" && <div className="tool-panel wide-panel binary-summary-panel">
             <PanelTitle title={t.binaryInfo} />
             <InfoTable rows={summaryRows} />
-            {analysis.signatures.length > 0 && <><PanelTitle title={t.matched_signatures} /><div className="table-scroll compact-scroll"><table className="data-table"><thead><tr><th>{t.signature}</th><th>{t.stringOffset}</th><th>{t.extensions}</th></tr></thead><tbody>{analysis.signatures.map((signature) => <tr key={`${signature.label}-${signature.offset}`}><td>{signature.label}</td><td><AButton variant="text" onClick={() => openHexAt(signature.offset)}>0x{signature.offset.toString(16).toUpperCase()}</AButton></td><td>{signature.extensions.map((item) => `.${item}`).join(", ")}</td></tr>)}</tbody></table></div></>}
+            {analysis.signatures.length > 0 && <>
+              <PanelTitle title={t.matched_signatures} />
+              <ResponsiveDataTable scrollClassName="binary-data-scroll" headings={[t.signature, t.stringOffset, t.extensions]}
+                rows={analysis.signatures.map((signature) => ({
+                  key: `${signature.label}-${signature.offset}`,
+                  cells: [signature.label,
+                    <AButton variant="text" onClick={() => openHexAt(signature.offset)}>0x{signature.offset.toString(16).toUpperCase()}</AButton>,
+                    signature.extensions.map((item) => `.${item}`).join(", ")],
+                }))} />
+            </>}
           </div>}
 
           {binaryPage === "hex" && <div className="tool-panel wide-panel binary-hex-panel" ref={hexPanelRef} tabIndex={-1} aria-label={t.hex_viewer}>
             <div className="panel-heading-row">
               <PanelTitle title={t.hex_viewer} />
               <div className="button-row compact-buttons">
-                <AButton variant="text" disabled={!hexRows.length} onClick={() => void copyText(hexRows.map((row) => `${row.offset.toString(16).padStart(8, "0").toUpperCase()}  ${row.hex.padEnd(47)}  ${row.ascii}`).join("\n"))}>{t.copy}</AButton>
-                <AButton variant="text" disabled={!bytes.length} onClick={downloadSlice}>{t.save_slice}</AButton>
+                {stringOrigin && <AButton variant="outlined" onClick={backToStringResults}>{t.binary_strings_back_to_results}</AButton>}
+                <AButton variant="text" disabled={!hexRows.length || offsetPending} onClick={() => void copyText(hexRows.map((row) => `${row.offset.toString(16).padStart(8, "0").toUpperCase()}  ${row.hex.padEnd(47)}  ${row.ascii}`).join("\n"))}>{t.copy}</AButton>
+                <AButton variant="text" disabled={!hexRows.length || offsetPending} onClick={() => downloadByteRange(offset, visibleByteCount)}>{t.save_slice}</AButton>
               </div>
             </div>
-            <form className="button-row compact-buttons" onSubmit={(event) => { event.preventDefault(); void findNextHex(); }}>
+            <form className="button-row compact-buttons binary-hex-search" onSubmit={(event) => { event.preventDefault(); void findHex("next"); }}>
               <label className="stack-label">{t.binaryFindHex}<input className="text-input" value={hexSearch} maxLength={191}
+                aria-invalid={invalidHexPattern} aria-describedby={invalidHexPattern ? hexPatternFeedbackId : undefined}
+                onKeyDown={event => {
+                  if (event.key !== "Enter" || !event.shiftKey || event.nativeEvent.isComposing) return;
+                  event.preventDefault();
+                  void findHex("previous");
+                }}
                 onChange={(event) => { resetHexSearch(); setHexSearch(event.currentTarget.value); }} placeholder="4D 5A" /></label>
-              <AButton htmlType="submit" disabled={!validHexSearch || !bytes.length || hexBusy}>{t.next_match}</AButton>
+              <AButton disabled={!validHexSearch || !bytes.length || offsetPending || hexBusy} aria-keyshortcuts="Shift+Enter"
+                onClick={() => void findHex("previous")}>{t.previous_match}</AButton>
+              <AButton htmlType="submit" disabled={!validHexSearch || !bytes.length || offsetPending || hexBusy}>{t.next_match}</AButton>
               {hexBusy && <AButton variant="text" onClick={cancelHexSearch}>{t.binary_hex_cancel}</AButton>}
+              {hexMatch && <AButton variant="text" onClick={copyMatchingBytes}>{t.binary_hex_copy_match}</AButton>}
+              {hexMatch && <AButton variant="text" onClick={() => downloadByteRange(hexMatch.offset, hexMatchLength)}>{t.binary_hex_save_match}</AButton>}
               <span role="status">{hexBusy ? t.binary_hex_searching : hexMatchNotice}</span>
             </form>
-            {hexRuntime.error && <ErrorNotice message={hexRuntime.error.error} />}
-            <div className="binary-hex-controls">
-              <label><span>{t.stringOffset}</span><input className="text-input" value={offsetInput} maxLength={32} onChange={(event) => moveHexCursor(event.currentTarget.value)} placeholder="0 or 0x100" /></label>
-              <label><span>{t.stringLength}</span><AInputNumber min={16} max={4096} step={16} value={viewLength} onChange={(value) => setViewLength(Math.min(4096, Math.max(16, value ?? 512)))} /></label>
-            </div>
-            <div className="table-scroll compact-scroll">
-              <table className="data-table binary-hex-table">
-                <thead><tr><th>Offset</th><th>Hex</th><th>ASCII</th></tr></thead>
-                <tbody>{hexRows.map((row) => <tr key={row.offset}><td><code>{row.offset.toString(16).padStart(8, "0").toUpperCase()}</code></td><td><code>{row.hex}</code></td><td><code>{row.ascii}</code></td></tr>)}</tbody>
-              </table>
-            </div>
+            {invalidHexPattern && <p id={hexPatternFeedbackId} className="analysis-text-warn">{t.binary_hex_invalid_pattern}</p>}
+            {hexRuntime.error && <ErrorNotice message={hexRuntime.error.error} english={english} />}
+            <form className="binary-hex-controls" onSubmit={event => {
+              event.preventDefault();
+              if (requestedOffset !== null) moveHexCursor(requestedOffset, offsetInput.trim());
+            }}>
+              <label><span>{t.stringOffset}</span><input className="text-input" value={offsetInput} maxLength={32}
+                aria-invalid={offsetInvalid} aria-describedby={offsetInvalid ? hexOffsetFeedbackId : undefined}
+                onChange={(event) => { resetHexSearch(); setOffsetInput(event.currentTarget.value); }}
+                onKeyDown={event => {
+                  if (event.key === "Escape" && offsetPending) {
+                    event.stopPropagation();
+                    setOffsetInput(String(offset));
+                  }
+                }} placeholder="0 or 0x100" /></label>
+              <label><span>{t.stringLength}</span><AInputNumber min={16} max={4096} step={16} precision={0}
+                value={viewLength} onChange={(value) => setViewLength(Math.min(4096, Math.max(16, Math.round(value ?? DEFAULT_HEX_VIEW_LENGTH))))} /></label>
+              <AButton variant="outlined" htmlType="submit" disabled={requestedOffset === null || !offsetPending}>{t.binary_hex_go_to_offset}</AButton>
+            </form>
+            {offsetInvalid && <p id={hexOffsetFeedbackId} className="analysis-text-warn" role="status">
+              {t.binary_hex_offset_range.replace("{last}", String(bytes.length - 1))}
+            </p>}
+            {visibleByteCount > 0 ? <>
+              <div className="button-row compact-buttons binary-hex-navigation">
+                <span className="tool-storage-note" role="status">{t.binary_hex_visible_range
+                  .replace("{start}", `0x${offset.toString(16).toUpperCase()}`)
+                  .replace("{end}", `0x${(offset + visibleByteCount - 1).toString(16).toUpperCase()}`)
+                  .replace("{count}", visibleByteCount.toLocaleString())}</span>
+                <AButton variant="text" disabled={offset === 0} onClick={() => moveHexCursor(0)}>{t.binary_hex_first_window}</AButton>
+                <AButton variant="outlined" disabled={offset === 0}
+                  onClick={() => moveHexCursor(Math.max(0, offset - viewLength))}>{t.binary_hex_previous_window}</AButton>
+                <AButton variant="outlined" disabled={offset + visibleByteCount >= bytes.length}
+                  onClick={() => moveHexCursor(offset + viewLength)}>{t.binary_hex_next_window}</AButton>
+                <AButton variant="text" disabled={offset + visibleByteCount >= bytes.length}
+                  onClick={() => moveHexCursor(Math.max(0, bytes.length - viewLength))}>{t.binary_hex_last_window}</AButton>
+              </div>
+              <BinaryRangeExport t={t} source={bytes} offset={offset} visibleLength={visibleByteCount} parseOffset={parseByteOffset}
+                onSave={downloadByteRange} />
+              <ResponsiveDataTable className="binary-hex-table" scrollClassName="binary-hex-scroll" scrollRef={hexScrollRef}
+                label={t.hex_viewer} headings={[t.stringOffset, "Hex", "ASCII"]}
+                rows={hexRows.map((row) => {
+                  const start = hexMatch ? Math.max(0, hexMatch.offset - row.offset) : 0;
+                  const end = hexMatch ? Math.min(row.ascii.length, hexMatch.offset + hexMatchLength - row.offset) : 0;
+                  return { key: row.offset, cells: [
+                    <code>{row.offset.toString(16).padStart(8, "0").toUpperCase()}</code>,
+                    <code>{end > start ? highlightedBytes(row.hex, start * 3, end * 3 - 1) : row.hex}</code>,
+                    <code>{end > start ? highlightedBytes(row.ascii, start, end) : row.ascii}</code>,
+                  ] };
+                })} />
+            </> : <div className="empty-state">{metadataOnly ? t.binary_metadata_only : t.binary_hex_empty}</div>}
           </div>}
 
           {binaryPage === "structure" && analysis.binaryRows.length ? (
             <div className="tool-panel wide-panel binary-structure-panel">
               <PanelTitle title={t.format_structure} />
-              <InfoTable rows={analysis.binaryRows} />
+              <InfoTable rows={analysis.binaryRows.map(([label, value]) => [localizeAnalysisText(label, english), localizeAnalysisText(value, english)])} />
             </div>
           ) : null}
 
           {binaryPage === "structure" && analysis.sections.length ? (
             <div className="tool-panel wide-panel binary-sections-panel">
               <PanelTitle title={t.sectionTable} />
-              <div className="table-scroll compact-scroll">
-                <table className="data-table">
-                  <thead><tr>{sectionColumns.map((column) => <th key={column}>{column}</th>)}</tr></thead>
-                  <tbody>{analysis.sections.map((section, index) => <tr key={index}>{sectionColumns.map((column) => <td key={column}>{section[column] ?? "--"}</td>)}</tr>)}</tbody>
-                </table>
-              </div>
+              <ResponsiveDataTable scrollClassName="binary-data-scroll" headings={sectionColumns}
+                rows={analysis.sections.map((section, index) => ({
+                  key: index, cells: sectionColumns.map((column) => section[column] ?? "--"),
+                }))} />
             </div>
           ) : null}
 
@@ -739,7 +857,11 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
                       <td><span className="responsive-data-label">{t.location_path}</span><span>{embeddedLocation(payload)}</span></td>
                       <td><span className="responsive-data-label">{t.fileSize}</span><span>{formatBytes(payload.size)}</span></td>
                       <td><span className="responsive-data-label">{t.origin}</span><span>{payload.origin ?? "signature"}</span></td>
-                      <td title={payload.detail}><span className="responsive-data-label">{t.boundary}</span><span>{payload.extent ?? "--"}</span></td>
+                      <td title={payload.detail ? localizeAnalysisText(payload.detail, english) : undefined}>
+                        <span className="responsive-data-label">{t.boundary}</span>
+                        <span>{payload.extent ?? "--"}</span>
+                        {payload.extent === "unknown" && payload.detail && <div className="tool-storage-note">{localizeAnalysisText(payload.detail, english)}</div>}
+                      </td>
                       <td><span className="responsive-data-label">{t.identifyConfidence}</span><span>{payload.confidence ?? "--"}</span></td>
                       <td><span className="responsive-data-label">{t.preview}</span>
                         {payload.preview.length > 80 ? (
@@ -752,7 +874,7 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
                       <td><span className="responsive-data-label">{t.commandGroupActions}</span>
                         <div className="button-row compact-buttons">
                           <AButton variant="text" disabled={!payload.bytes.length} onClick={() => downloadEmbedded(payload, index)}>{payload.bytes.length || restoredSnapshot ? t.download : t.guarded}</AButton>
-                          <AButton variant="text" disabled={!payload.bytes.length || !setActiveTool} onClick={() => analyzeEmbedded(payload, index)}>
+                          <AButton variant="text" disabled={!payload.bytes.length || !setActiveTool} onClick={event => analyzeEmbedded(payload, index, event.currentTarget)}>
                             {t.analyze} → {analyzerTargetLabel(analyzerForArtifact(payload), english)}
                           </AButton>
                         </div>
@@ -772,7 +894,8 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
             </div>
           ) : null}
 
-          {(binaryPage === "strings" || effectiveStrings) && <div className="tool-panel wide-panel binary-strings-panel" hidden={binaryPage !== "strings"}>
+          {(binaryPage === "strings" || effectiveStrings) && <div className="tool-panel wide-panel binary-strings-panel"
+            ref={stringsPanelRef} tabIndex={-1} aria-label={t.strings_ioc_timeline} hidden={binaryPage !== "strings"}>
             <PanelTitle title={t.strings_ioc_timeline} />
             <div className="button-row compact-buttons binary-strings-scan-controls">
               <label className="stack-label">{t.binary_strings_minimum}
@@ -822,44 +945,6 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
             </>}
           </div>}
 
-          {(binaryPage === "yara" || yara.result) && <div className="tool-panel wide-panel binary-yara-panel" hidden={binaryPage !== "yara"}>
-            <div className="panel-heading-row"><PanelTitle title="YARA" /><div className="button-row compact-buttons">{services.yaraRuleTemplates.map((template) => <AButton key={template.id} variant="text" onClick={() => changeYaraRules(template.rule)}>{template.label}</AButton>)}</div></div>
-            <AutoTextarea ref={yaraEditorRef} className="single-textarea yara-simple-editor" aria-label={t.yaraRules} value={yaraRules} onChange={(event) => changeYaraRules(event.target.value)} placeholder={t.paste_yara_rules} />
-            <details className="binary-yara-range">
-              <summary>{t.yara_sample_settings}</summary>
-              <div className="button-row compact-buttons">
-                <label className="stack-label">{t.yara_sample_start}
-                  <input className="text-input" value={yaraStart} maxLength={32} aria-invalid={Boolean(bytes.length && !validYaraStart)}
-                    aria-label={t.yara_sample_start} placeholder="0 or 0x100"
-                    onChange={event => { clearYaraResult(); setYaraStart(event.currentTarget.value); }} />
-                </label>
-                <label className="stack-label">{t.yara_sample_length}
-                  <AInputNumber min={1} max={MAX_YARA_SAMPLE_BYTES} precision={0} step={1024} value={yaraLength}
-                    aria-label={t.yara_sample_length}
-                    onChange={value => {
-                      const next = Math.max(1, Math.min(MAX_YARA_SAMPLE_BYTES, value ?? MAX_YARA_SAMPLE_BYTES));
-                      if (next !== yaraLength) clearYaraResult();
-                      setYaraLength(next);
-                    }} />
-                </label>
-              </div>
-              <p className="tool-storage-note">{t.yara_sample_coordinate_hint}</p>
-            </details>
-            {bytes.length > 0 && !validYaraStart && <p className="tool-storage-note" role="status">{t.yara_sample_invalid_start}</p>}
-            {yaraSampleLength > 0 && yaraSampleLength < bytes.length && <p className="tool-storage-note">
-              {t.yara_sample_preview.replace("{scanned}", yaraSampleLength.toLocaleString()).replace("{size}", bytes.length.toLocaleString())}
-            </p>}
-            <div className="action-row">
-              <AButton variant="filled" disabled={yara.busy || !yaraSampleLength || !yaraRules.trim()} onClick={runYaraScan}>
-                {yara.busy ? t.scanning : t.scan_current_file}
-              </AButton>
-              {yara.busy && <AButton variant="text" onClick={clearYaraResult}>{t.binary_strings_cancel}</AButton>}
-            </div>
-            {yara.busy && <ALinearProgress />}
-            {(yaraInputError || yara.error) && <ErrorNotice message={yaraInputError || yara.error} />}
-            {yara.result && <YaraResults result={yara.result} t={t} onSelect={openHexAt} onOpenSource={openYaraSource} />}
-          </div>}
-
           {binaryPage === "overview" && structuralFindings.length ? (
             <div className="tool-panel wide-panel binary-findings-panel">
               <PanelTitle title={t.structure_notes} />
@@ -868,6 +953,46 @@ export function BinaryTool({ t, services, active = true, setActiveTool }: { t: (
           ) : null}
         </>
       )}
+
+      {(hasOpenedYara || binaryPage === "yara") && <div className="tool-panel wide-panel binary-yara-panel" hidden={binaryPage !== "yara"}>
+        <div className="panel-heading-row"><PanelTitle title="YARA" /><div className="button-row compact-buttons">{services.yaraRuleTemplates.map((template) => <AButton key={template.id} variant="text" onClick={() => changeYaraRules(template.rule)}>{template.label}</AButton>)}</div></div>
+        <AutoTextarea ref={yaraEditorRef} className="single-textarea yara-simple-editor" aria-label={t.yaraRules} value={yaraRules} onChange={(event) => changeYaraRules(event.target.value)} placeholder={t.paste_yara_rules} />
+        {bytes.length > 0 && <details className="binary-yara-range">
+          <summary>{t.yara_sample_settings}</summary>
+          <div className="button-row compact-buttons">
+            <label className="stack-label">{t.yara_sample_start}
+              <input className="text-input" value={yaraStart} maxLength={32} aria-invalid={Boolean(bytes.length && !validYaraStart)}
+                aria-label={t.yara_sample_start} placeholder="0 or 0x100"
+                onChange={event => { clearYaraResult(); setYaraStart(event.currentTarget.value); }} />
+            </label>
+            <label className="stack-label">{t.yara_sample_length}
+              <AInputNumber min={1} max={MAX_YARA_SAMPLE_BYTES} precision={0} step={1024} value={yaraLength}
+                aria-label={t.yara_sample_length}
+                onChange={value => {
+                  const next = Math.max(1, Math.min(MAX_YARA_SAMPLE_BYTES, value ?? MAX_YARA_SAMPLE_BYTES));
+                  if (next !== yaraLength) clearYaraResult();
+                  setYaraLength(next);
+                }} />
+            </label>
+          </div>
+          <p className="tool-storage-note">{t.yara_sample_coordinate_hint}</p>
+        </details>}
+        {bytes.length > 0 && !validYaraStart && <p className="tool-storage-note" role="status">{t.yara_sample_invalid_start}</p>}
+        {yaraSampleLength > 0 && yaraSampleLength < bytes.length && <p className="tool-storage-note">
+          {t.yara_sample_preview.replace("{scanned}", yaraSampleLength.toLocaleString()).replace("{size}", bytes.length.toLocaleString())}
+        </p>}
+        {bytes.length > 0 && <div className="action-row">
+          <AButton variant="filled" disabled={yara.busy || !yaraSampleLength || !yaraRules.trim()} onClick={runYaraScan}>
+            {yara.busy ? t.scanning : t.scan_current_file}
+          </AButton>
+          {yara.busy && <AButton variant="text" onClick={clearYaraResult}>{t.binary_strings_cancel}</AButton>}
+        </div>}
+        {yara.busy && <ALinearProgress />}
+        {(yaraInputError || yara.error) && <ErrorNotice message={yaraInputError || yara.error} />}
+        {yara.result && <YaraResults result={yara.result} t={t} onSelect={openHexAt} onOpenSource={openYaraSource} />}
+        <YaraBatchPanel rules={yaraRules} t={t} active={active && binaryPage === "yara"} onOpenSource={openYaraSource}
+          onOpenOffset={(file, offset) => void handleFile(file, undefined, offset)} />
+      </div>}
     </div>
   );
 }

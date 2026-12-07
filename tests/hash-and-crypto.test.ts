@@ -22,7 +22,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { atbash, caesar, morseDecode, morseEncode, railFence, railFenceDecode, vigenere } from "../src/features/crypto/algorithms";
-import { annotateBatchHashMatches, formatSha256Manifest, matchesTextHash, parseExpectedHashSet } from "../src/features/hash/matching";
+import { annotateBatchHashMatches, duplicateSha256ManifestName, formatSha256Manifest, matchesTextHash, parseExpectedHashSet, verifyBatchHashTargets } from "../src/features/hash/matching";
 import { restoreHashWorkspace } from "../src/features/hash/workspace";
 import { extractJwtTokens, MAX_JWT_TOKEN_CHARS } from "../src/features/jwt/analyzer";
 import { verifyPasswordCandidates } from "../src/features/password/analyzer";
@@ -94,6 +94,41 @@ describe("standard digest vectors", () => {
 });
 
 describe("checksum manifest matching", () => {
+  it("reports each named check and requires all named checks on a file to pass", () => {
+    const md5 = "b".repeat(32);
+    const sha256 = "a".repeat(64);
+    const wrong = "c".repeat(64);
+    const result = verifyBatchHashTargets([
+      { name: "changed.txt", size: 1, md5, sha256 },
+      { name: "partial.txt", size: 1, sha256 },
+      { name: "extra.txt", size: 1, sha256 },
+      { name: "left/same.bin", size: 1, sha256 },
+      { name: "right/same.bin", size: 1, sha256 },
+    ], [
+      `MD5 (changed.txt) = ${md5}`,
+      `SHA256 (changed.txt) = ${wrong}`,
+      `SHA256 (partial.txt) = ${sha256}`,
+      `MD5 (partial.txt) = ${md5}`,
+      `${sha256}  absent.txt`,
+      `${sha256}  same.bin`,
+    ].join("\n"));
+    expect(result.checks.map(({ target, status }) => [target.fileName, status])).toEqual([
+      ["changed.txt", "match"], ["changed.txt", "mismatch"], ["partial.txt", "match"],
+      ["partial.txt", "not-calculated"], ["absent.txt", "missing"], ["same.bin", "ambiguous"],
+    ]);
+    expect(result.checks.map(({ rowPositions }) => rowPositions)).toEqual([[0], [0], [1], [1], [], [3, 4]]);
+    expect(result.rows.map(row => row.verification)).toEqual(["mismatch", "not-calculated", "not-listed", "ambiguous", "ambiguous"]);
+    expect(result.rows[0]).toMatchObject({ matched: false, matchedAlgorithms: ["md5"] });
+    expect(verifyBatchHashTargets([result.rows[0]], `${md5}\nSHA256 (changed.txt) = ${wrong}`).rows[0].verification).toBe("mismatch");
+  });
+
+  it("only blocks a SHA256SUM export when two entries identify the same path", () => {
+    const sha256 = "a".repeat(64);
+    expect(duplicateSha256ManifestName([{ name: "a/x", size: 1, sha256 }, { name: "b/x", size: 1, sha256 }])).toBeUndefined();
+    expect(duplicateSha256ManifestName([{ name: "x", size: 1, sha256 }, { name: "./x", size: 1, sha256 }])).toBe("./x");
+    expect(duplicateSha256ManifestName([{ name: "x", size: 1, sha256 }, { name: "x", size: 1 }])).toBeUndefined();
+  });
+
   it("matches a labeled checksum only against its named file", () => {
     const first = "a".repeat(64);
     const second = "b".repeat(64);

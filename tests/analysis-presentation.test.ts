@@ -58,6 +58,22 @@ describe("localized analysis presentation",()=>{
     setUiLang("en");const f={level:"danger",title:"PNG CRC mismatch",detail:"IHDR@8"};expect(findingPresentation(f).title).toBe(f.title);
     expect(localizeAnalysisText("unknown critical chunk")).toBe("unknown critical chunk");
   });
+  it.each(["constructor", "toString", "__proto__"])("preserves unmapped text %s as a string", text => {
+    expect(localizeAnalysisText(text, false)).toBe(text);
+    expect(findingPresentation({ level: "info", title: text, detail: text }, false)).toMatchObject({ title: text, detail: text });
+    expect(statusPresentation("Status", text, false)).toEqual({ value: text, level: undefined });
+  });
+  it("keeps explicit errors ahead of unchecked results and success title hints", () => {
+    const waiting = { level: "info", title: "Public key required", detail: "" };
+    const explicitWaiting = { level: "pending", title: "Awaiting input", detail: "" };
+    const badDecode = { level: "error", title: "Image decoded", detail: "Decode evidence invalidated" };
+    const passed = { ...badDecode, level: "info" };
+    expect(findingPresentation(badDecode).level).toBe("danger");
+    expect(findingPresentation(waiting).level).toBe("pending");
+    expect(findingPresentation(explicitWaiting).level).toBe("pending");
+    expect(findingPresentation(passed).level).toBe("success");
+    expect(sortFindings([passed, waiting, explicitWaiting, badDecode])).toEqual([badDecode, waiting, explicitWaiting, passed]);
+  });
   it("does not translate evidence or infer severity from filenames, URLs or metadata values",()=>{
     for(const label of ["Name","Path","Author","Software","Comment"]){
       expect(statusPresentation(label,"invalid")).toEqual({value:"invalid",level:undefined});
@@ -83,7 +99,7 @@ describe("localized analysis presentation",()=>{
   it("classifies real PNG CRC errors as danger without duplicating the same error as a private chunk",()=>{
     const bytes=Uint8Array.from([137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,0,0,0,0,0,0,0,0,73,69,78,68,0,0,0,0]);
     new DataView(bytes.buffer).setUint32(41,crc32(bytes.subarray(37,41)));
-    const parsed=parsePngFile(bytes);const layer=buildFormatLayer(bytes,"PNG",new Uint8Array(),parsed.chunks)!;
+    const parsed=parsePngFile(bytes);const layer=buildFormatLayer(bytes,"PNG",parsed.chunks)!;
     expect(layer.findings.find(f=>f.title==="PNG CRC mismatch")?.level).toBe("danger");
     expect(layer.findings.some(f=>f.title==="Risky / private PNG chunks")).toBe(false);
   });

@@ -20,10 +20,12 @@
  */
 
 import PostalMime, { decodeWords } from "postal-mime";
+import { indexEmailRawHeaders } from "./rawHeaders";
 import type { EmailAnalysis, EmailAttachmentRow, IocRecord } from "../../models";
 import { fileSignatureForBytes } from "../../utils/binary";
 import { formatBytes } from "../../utils/files";
 import { defangIocValue, extractIocs, iocRisk, normalizeIoc } from "../ioc/analyzer";
+import { preserveBinaryMime } from "./binaryMime";
 
 const base32Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const base58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -202,15 +204,22 @@ export function emailSummaryValue(analysis: EmailAnalysis, label: string) {
   return analysis.rows.find(([key]) => key === label)?.[1] ?? "--";
 }
 
-export async function parseEmail(raw: string): Promise<EmailAnalysis> {
-  const normalized = raw.replace(/\r\n/g, "\n");
-  const [head = ""] = normalized.split(/\n\n/);
-  const fallbackHeaders = unfoldHeaders(head).map((line) => {
-    const index = line.indexOf(":");
-    return index > -1 ? ([line.slice(0, index).trim(), decodeWords(line.slice(index + 1).trim())] as [string, string]) : null;
-  }).filter(Boolean) as Array<[string, string]>;
-  const parsed = await PostalMime.parse(raw, { attachmentEncoding: "arraybuffer", rfc822Attachments: true });
-  const headers = parsed.headers.length ? parsed.headers.map((header) => [header.originalKey || header.key, decodeWords(header.value)] as [string, string]) : fallbackHeaders;
+export async function parseEmail(raw: string | Uint8Array): Promise<EmailAnalysis> {
+  const binary = typeof raw === "string" ? undefined : preserveBinaryMime(raw);
+  const parsed = await PostalMime.parse(binary?.bytes ?? raw, { attachmentEncoding: "arraybuffer", rfc822Attachments: true });
+  const fallback = () => {
+    const preview = typeof raw === "string" ? raw : new TextDecoder().decode(raw.subarray(0, 64 * 1024));
+    const end = preview.search(/\r?\n\r?\n/);
+    const head = end < 0 ? preview : preview.slice(0, end);
+    return unfoldHeaders(head).flatMap((line): Array<[string, string]> => {
+      const match = /^([^\s:]+):[ \t]*(.*)$/.exec(line);
+      return match ? [[match[1], decodeWords(match[2])]] : [];
+    });
+  };
+  const headers = parsed.headers.length ? parsed.headers.map((header): [string, string] => [
+    header.originalKey || header.key,
+    header.key === "content-transfer-encoding" && binary?.rootTransferEncoding ? binary.rootTransferEncoding : decodeWords(header.value),
+  ]) : fallback();
   const get = (name: string) => headerValue(headers, name);
   const received = headers.filter(([key]) => key.toLowerCase() === "received").map(([, value]) => value);
   const receivedHops = received.map((value, index) => parseReceivedHop(value, index + 1));
@@ -243,10 +252,11 @@ export async function parseEmail(raw: string): Promise<EmailAnalysis> {
     const signature = fileSignatureForBytes(content);
     return { filename, contentType: attachment.mimeType || "application/octet-stream", size: content.byteLength, extension: extension || "--", signature: signature?.label ?? (content.byteLength ? "Unknown" : "--"), content };
   });
-  const rawSize = new TextEncoder().encode(raw).byteLength;
+  const sourceBytes = typeof raw === "string" ? new TextEncoder().encode(raw) : raw;
+  const rawSize = sourceBytes.byteLength;
   const rows: Array<[string, string]> = [["Raw size", formatBytes(rawSize)], ["From", from === "--" ? get("From") : from], ["To", to === "--" ? get("To") : to], ["Subject", subject], ["Date", date], ["Message-ID", messageId], ["Reply-To", replyTo], ["Return-Path", returnPath], ["From domain", fromDomain || "--"], ["SPF / DKIM / DMARC", `${spf} / ${dkim} / ${dmarc}`], ["Received hops", String(receivedHops.length)], ["Attachments", String(attachments.length)]];
   return {
-    rawSize, rows, headers, received, receivedHops, attachments,
+    rawSize, rows, headers, rawHeaderSpans: indexEmailRawHeaders(sourceBytes, headers), received, receivedHops, attachments,
     authAssessments, bodyText: parsed.text || "", bodyHtml: parsed.html || ""
   };
 }

@@ -19,13 +19,13 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { findHexMatchInEvidence } from "./hexSearch";
+import { findHexMatchInEvidence, type HexSearchDirection } from "./hexSearch";
 
-export type HexSearchRequest = { port: MessagePort; size: number; pattern: Uint8Array; start: number };
+export type HexSearchRequest = { port: MessagePort; size: number; pattern: Uint8Array; start: number; direction: HexSearchDirection };
 export type HexSearchRead = { offset: number; length: number };
 
 self.onmessage = async (event: MessageEvent<HexSearchRequest>) => {
-  const { port, size, pattern, start } = event.data;
+  const { port, size, pattern, start, direction } = event.data;
   try {
     const result = await findHexMatchInEvidence({
       size,
@@ -36,7 +36,7 @@ self.onmessage = async (event: MessageEvent<HexSearchRequest>) => {
         };
         port.postMessage({ offset, length } satisfies HexSearchRead);
       })
-    }, pattern, start);
+    }, pattern, start, direction);
     self.postMessage({ type: "result", result });
   } catch (caught) {
     self.postMessage({ type: "error", error: caught instanceof Error ? caught.message : String(caught) });

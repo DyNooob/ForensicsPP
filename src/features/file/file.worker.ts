@@ -20,6 +20,7 @@
  */
 
 import { analyzeFileBytes } from "./analyzer";
+import type { FileAnalysis } from "../../models";
 
 export type BinaryWorkerRequest = {
   bytes: ArrayBuffer;
@@ -28,16 +29,18 @@ export type BinaryWorkerRequest = {
   options?: { includeHash?: boolean; includeSideEvidence?: boolean; includeEmbeddedHashes?: boolean };
 };
 
+export type BinaryWorkerResult = { analysis: FileAnalysis; bytes: ArrayBuffer };
+
 self.onmessage = (event: MessageEvent<BinaryWorkerRequest>) => {
   try {
     const { bytes, name, size, options } = event.data;
     const result = analyzeFileBytes(new Uint8Array(bytes), name, size, options);
-    const transfers = new Set<ArrayBuffer>();
+    const transfers = new Set<ArrayBuffer>([bytes]);
     for (const payload of [result.trailerBytes, ...result.embeddedSignatures.map(item => item.bytes)]) {
       const { buffer, byteLength } = payload;
       if (buffer instanceof ArrayBuffer && byteLength > 0 && buffer.byteLength === byteLength) transfers.add(buffer);
     }
-    self.postMessage({ type: "result", result }, { transfer: [...transfers] });
+    self.postMessage({ type: "result", result: { analysis: result, bytes } satisfies BinaryWorkerResult }, { transfer: [...transfers] });
   } catch (caught) {
     self.postMessage({ type: "error", error: caught instanceof Error ? caught.message : String(caught) });
   }

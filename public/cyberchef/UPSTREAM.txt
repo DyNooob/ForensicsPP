@@ -3,7 +3,10 @@ https://github.com/gchq/CyberChef/releases/tag/v11.6.0
 Archive: CyberChef_f464d62c7c943cda9749a765932a7548ba9bfb16.zip
 SHA-256: 6b6518c620d43776c19bf5cea1fd4a505b018bc829f7e88f7f77be38d64598d9
 
-Runtime files are unchanged from the official archive. Optional precompressed
+Forensics++ adds fpp-frame.js and a script tag in the HTML for embedded
+readiness, startup failure and Escape key signals. Input, output and recipes
+stay in CyberChef. The upstream engine, styles and modules are unchanged.
+Optional precompressed
 .js/.css/.html .br/.gz replicas are omitted; ordinary static hosts serve the
 uncompressed runtime files. Tesseract compressed language data is retained.
 LICENSE.txt is included from the matching upstream source commit.

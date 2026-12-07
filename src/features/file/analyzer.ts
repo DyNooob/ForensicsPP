@@ -20,10 +20,15 @@
  */
 
 import type { FileAnalysis, FileEmbeddedSignature } from "../../models";
-import { fileSignatures, hexPreview, previewText, readAscii, shannonEntropy } from "../../utils/binary";
+import { fileSignatures, hexPreview, parseByteOffset, previewText, readAscii, shannonEntropy } from "../../utils/binary";
 import { archiveExtension, formatBytes } from "../../utils/files";
 import { md5Bytes, sha256Bytes } from "../../utils/hash";
-import { getImageLogicalEnd, payloadMetaForSignature } from "../image/analyzer";
+import { getImageLogicalEnd } from "../image/analyzer";
+import { sniffHeifMime } from "../image/heif";
+import { inspectIsoMedia } from "../isobmff/media";
+import { inspectOgg } from "../ogg/framing";
+import { inspectFlac } from "../flac/framing";
+import { inspectCapture } from "../pcap/carving";
 import { scanCarvableObjects } from "./carver";
 import { scanRecursiveCarvableObjects } from "./recursiveCarver";
 import { extractPrintableStrings } from "../strings/analyzer";
@@ -51,40 +56,6 @@ function matchFileSignatures(bytes: Uint8Array) {
         signature.signature.split(/\s+/).filter(Boolean).length + (signature.offset ? 1 : 0) + genericPenalty(signature.label);
       return score(b) - score(a) || a.offset - b.offset;
     });
-}
-
-function fileEmbeddedMeta(label: string) {
-  const normalized = label.replace(/^(?:Embedded|Trailer)\s+/i, "");
-  const direct = payloadMetaForSignature(normalized);
-  if (direct.extension !== "bin") return direct;
-  if (/PE|executable/i.test(normalized)) return { extension: "bin", mime: "application/octet-stream" };
-  if (/SQLite/i.test(normalized)) return { extension: "sqlite", mime: "application/vnd.sqlite3" };
-  if (/WEBP/i.test(normalized)) return { extension: "webp", mime: "image/webp" };
-  if (/BMP/i.test(normalized)) return { extension: "bmp", mime: "image/bmp" };
-  if (/TIFF/i.test(normalized)) return { extension: "tiff", mime: "image/tiff" };
-  if (/MP4|ISO BMFF/i.test(normalized)) return { extension: "mp4", mime: "video/mp4" };
-  if (/WAV/i.test(normalized)) return { extension: "wav", mime: "audio/wav" };
-  if (/MP3/i.test(normalized)) return { extension: "mp3", mime: "audio/mpeg" };
-  return { extension: "bin", mime: "application/octet-stream" };
-}
-
-function canonicalPayloadLabel(label: string) {
-  if (/zip|ooxml|apk|jar/i.test(label)) return "ZIP";
-  if (/rar/i.test(label)) return "RAR";
-  if (/7-?zip|7z/i.test(label)) return "7z";
-  if (/pdf/i.test(label)) return "PDF";
-  if (/png/i.test(label)) return "PNG";
-  if (/jpeg|jpg/i.test(label)) return "JPEG";
-  if (/gif/i.test(label)) return "GIF";
-  if (/webp|riff/i.test(label)) return "WEBP";
-  if (/bmp/i.test(label)) return "BMP";
-  if (/tiff/i.test(label)) return "TIFF";
-  if (/iso bmff|mp4|mov|heic/i.test(label)) return "ISO BMFF / MP4";
-  if (/pe|exe|dll|mz/i.test(label)) return "EXE/DLL";
-  if (/elf/i.test(label)) return "ELF";
-  if (/sqlite/i.test(label)) return "SQLite";
-  if (/ole/i.test(label)) return "OLE";
-  return label;
 }
 
 function buildFileEmbeddedSignatures(bytes: Uint8Array, includeHashes = true) {
@@ -170,20 +141,12 @@ function filenameRisk(name: string, extension: string, primary: FileAnalysis["si
   return Array.from(new Set(risks));
 }
 
-function parseByteOffset(value: string, max: number, fallback = 0) {
-  const trimmed = value.trim();
-  if (!trimmed) return fallback;
-  const parsed = /^0x[0-9a-f]+$/i.test(trimmed) ? Number.parseInt(trimmed.slice(2), 16) : Number.parseInt(trimmed, 10);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.min(Math.max(0, parsed), Math.max(0, max));
-}
-
 function binaryHexDumpRows(bytes: Uint8Array, start: number, length: number, width = 16) {
   const safeStart = Math.min(Math.max(0, start), bytes.length);
   const safeEnd = Math.min(bytes.length, safeStart + Math.max(width, length));
   const rows: Array<{ offset: number; hex: string; ascii: string }> = [];
   for (let offset = safeStart; offset < safeEnd; offset += width) {
-    const chunk = bytes.slice(offset, Math.min(offset + width, safeEnd));
+    const chunk = bytes.subarray(offset, Math.min(offset + width, safeEnd));
     rows.push({
       offset,
       hex: Array.from(chunk, (byte) => byte.toString(16).padStart(2, "0").toUpperCase()).join(" "),
@@ -463,7 +426,53 @@ function analyzeFileBytes(bytes: Uint8Array, name: string, size: number, options
     const location = hit.sourceOffset == null ? hit.virtualPath : `0x${hit.sourceOffset.toString(16).toUpperCase()}`;
     return `${hit.label} · ${location} · ${formatBytes(hit.size)}`;
   }).join(", ") });
-  const logicalEnd = primary ? getImageLogicalEnd(bytes, primary.label.includes("PNG") ? "PNG" : primary.label.includes("JPEG") ? "JPEG" : primary.label.includes("GIF") ? "GIF" : primary.label.includes("WEBP") ? "WEBP" : "") : -1;
+  const isIsoSource = primary?.label === "ISO BMFF / MP4 family";
+  const heif = isIsoSource && sniffHeifMime(bytes);
+  const isoMedia = isIsoSource && !heif ? inspectIsoMedia(bytes) : null;
+  const ogg = primary?.label === "Ogg media" ? inspectOgg(bytes, 0, true) : null;
+  const flac = primary?.label === "FLAC audio" ? inspectFlac(bytes) : null;
+  const capture = primary?.extensions.some((extension) => extension === "pcap" || extension === "pcapng")
+    ? inspectCapture(bytes) : null;
+  const structured = capture ?? flac ?? ogg ?? isoMedia;
+  const imageFormat = heif ? "HEIF/AVIF" : primary?.label.split(" ")[0] ?? "";
+  const logicalEnd = structured
+    ? structured.extent === "structural" || isoMedia?.extent === "heuristic" ? structured.size : -1
+    : getImageLogicalEnd(bytes, imageFormat);
+  if (isIsoSource && !heif) {
+    binaryRows.push(["Format", primary.label]);
+    if (isoMedia) binaryRows.push(["Major brand", isoMedia.majorBrand], ["Media boundary", isoMedia.extent]);
+    if (!isoMedia || isoMedia.extent === "unknown") findings.push({
+      level: "warn", title: "ISO BMFF boundary unresolved",
+      detail: isoMedia?.detail ?? "The ISO BMFF file type box could not be verified."
+    });
+  }
+  if (ogg) {
+    binaryRows.push(
+      ["Format", "Ogg"], ["Ogg pages", String(ogg.pages)], ["Ogg logical streams", String(ogg.streams)],
+      ["Confirmed Ogg links", String(ogg.links)], ["Ogg CRC errors", String(ogg.badChecksums)],
+      ["Ogg stream errors", String(ogg.streamErrors)]
+    );
+    if (ogg.extent === "unknown") findings.push({ level: "warn", title: "Ogg boundary unresolved", detail: ogg.detail });
+  }
+  if (flac) {
+    binaryRows.push(
+      ["Format", "FLAC"], ["FLAC metadata blocks", String(flac.metadataBlocks)], ["Verified FLAC frames", String(flac.frames)],
+      ["Verified FLAC samples", String(flac.samples)], ["Declared FLAC samples", String(flac.info?.totalSamples || "--")],
+      ["Declared FLAC sample rate", flac.info?.sampleRate ? `${flac.info.sampleRate} Hz` : "--"],
+      ["Declared FLAC channels", String(flac.info?.channels ?? "--")],
+      ["Declared FLAC bit depth", String(flac.info?.bits ?? "--")]
+    );
+    if (flac.extent !== "structural") findings.push({ level: "warn", title: "FLAC boundary unresolved", detail: flac.detail });
+  }
+  if (capture) {
+    binaryRows.push(
+      ["Format", capture.format],
+      ["Complete capture records", String(capture.packets)],
+      ["Verified capture bytes", String(capture.verifiedBytes)],
+      ["Available capture bytes", String(capture.size)],
+    );
+    if (capture.extent === "unknown") findings.push({ level: "warn", title: "Capture boundary unresolved", detail: capture.detail });
+  }
   const trailerBytes = logicalEnd > 0 && logicalEnd < bytes.length ? bytes.slice(logicalEnd) : new Uint8Array();
   const trailerHits = trailerBytes.length ? scanCarvableObjects(trailerBytes, { startOffset: 0, maxHits: 32 }) : [];
   if (trailerBytes.length) {
@@ -484,7 +493,7 @@ function analyzeFileBytes(bytes: Uint8Array, name: string, size: number, options
   if (includeSideEvidence && stringAnalysis.items.some((item) => item.risk.length)) findings.push({ level: "warn", title: "Strings worth review", detail: stringAnalysis.items.filter((item) => item.risk.length).slice(0, 12).map((item) => `0x${item.offset.toString(16).toUpperCase()} ${item.detectedType}: ${item.risk.join(", ")}`).join("\n") });
   const trailerRows: Array<[string, string]> = [
     ["Logical end", logicalEnd > 0 ? `0x${logicalEnd.toString(16).toUpperCase()} / ${logicalEnd}` : "--"],
-    ["Trailing bytes", trailerBytes.length ? formatBytes(trailerBytes.length) : "0 B"],
+    ["Trailing bytes", logicalEnd >= 0 ? formatBytes(trailerBytes.length) : "--"],
     ["Trailer entropy", trailerBytes.length ? `${shannonEntropy(trailerBytes).toFixed(4)} / 8` : "--"],
     ["Trailer signatures", trailerHits.length ? trailerHits.map((hit) => `${hit.label}@${hit.offset}`).join(", ") : "--"]
   ];

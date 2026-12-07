@@ -25,10 +25,12 @@ import { CertificateDetailsList, CopyableValue, MetadataList } from "../../compo
 import type { Translation } from "../../i18n";
 import type { PcapTlsHandshake } from "../../models";
 
-export function PcapTlsDetails({ item, t, onClose, frameLink }: {
+export function PcapTlsDetails({ item, t, onClose, onOpened, onClosed, frameLink }: {
   item: PcapTlsHandshake | null;
   t: Translation;
   onClose: () => void;
+  onOpened: () => void;
+  onClosed: () => void;
   frameLink: (number: number, label?: ReactNode) => ReactNode;
 }) {
   const [fingerprintType, digest, input] = item?.type === "ServerHello"
@@ -39,6 +41,7 @@ export function PcapTlsDetails({ item, t, onClose, frameLink }: {
   const lastFrame = frames?.at(-1);
   return (
     <Modal open={item !== null} title={item ? `TLS · ${item.type}` : "TLS"} onCancel={onClose}
+      afterOpenChange={(open) => { if (open) onOpened(); else onClosed(); }}
       footer={null} width={680} className="pcap-tls-modal" focusTriggerAfterClose destroyOnHidden>
       {item && <div className="pcap-tls-modal-content">
         {firstFrame != null && <div className="pcap-tls-modal-frames">

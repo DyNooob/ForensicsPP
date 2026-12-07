@@ -19,7 +19,7 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import type { TimelineEvent, WindowsArtifactFinding, WindowsArtifactRecord } from "../../models";
+import type { WindowsArtifactFinding, WindowsArtifactRecord, WindowsArtifactTimelineEvent } from "../../models";
 import { hexPreview, readAscii } from "../../utils/binary";
 import { decodeUtf16Le, makeArtifactEvent, readUint16Le, readUint32Le, windowsFiletimeToIso } from "./binary";
 
@@ -31,7 +31,7 @@ const MFT_SIZES = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
 
 type NtfsResult = {
   records: WindowsArtifactRecord[];
-  timeline: TimelineEvent[];
+  timeline: WindowsArtifactTimelineEvent[];
   rows: Array<[string, string]>;
   findings: WindowsArtifactFinding[];
   partial: boolean;
@@ -152,7 +152,7 @@ function parseMftAttributes(record: Uint8Array) {
 export function parseMftArtifact(bytes: Uint8Array, source: string): NtfsResult {
   const recordSize = detectMftRecordSize(bytes);
   const records: WindowsArtifactRecord[] = [];
-  const timeline: TimelineEvent[] = [];
+  const timeline: WindowsArtifactTimelineEvent[] = [];
   const findings: WindowsArtifactFinding[] = [];
   let deleted = 0, directories = 0, ads = 0, unusable = 0, damaged = 0, timelineOmitted = 0;
   const totalSlots = Math.floor(bytes.length / recordSize);
@@ -190,7 +190,7 @@ export function parseMftArtifact(bytes: Uint8Array, source: string): NtfsResult 
     };
     if (parsed.residentData) fields["Resident data preview"] = parsed.residentData;
     const id = `mft-${offset}`;
-    records.push({ id, kind: "MFT", fields });
+    records.push({ id, kind: "MFT", fields, sourceRange: { offset, length: recordSize } });
     if (!preferred) continue;
     for (const [suffix, iso, label] of [
       ["created", preferred.created, "Created"], ["modified", preferred.modified, "Modified"],
@@ -202,7 +202,7 @@ export function parseMftArtifact(bytes: Uint8Array, source: string): NtfsResult 
         continue;
       }
       const event = makeArtifactEvent(`${id}-${suffix}`, iso, "NTFS FILETIME", "Windows FILETIME", source, `${preferred.name} · ${label} · MFT #${number}`);
-      if (event) timeline.push(event);
+      if (event) timeline.push({ ...event, recordId: id });
     }
   }
 
@@ -276,7 +276,7 @@ function fileId128(bytes: Uint8Array, start: number) {
 export function parseUsnArtifact(bytes: Uint8Array, source: string): NtfsResult {
   const view = dataView(bytes);
   const records: WindowsArtifactRecord[] = [];
-  const timeline: TimelineEvent[] = [];
+  const timeline: WindowsArtifactTimelineEvent[] = [];
   const findings: WindowsArtifactFinding[] = [];
   let cursor = 0, skippedBytes = 0, unsupported = 0, timelineOmitted = 0;
 
@@ -318,11 +318,11 @@ export function parseUsnArtifact(bytes: Uint8Array, source: string): NtfsResult 
       fields["Parent sequence"] = referenceSequence(parent);
     }
     const id = `usn-${cursor}`;
-    records.push({ id, kind: `USN v${major}`, fields });
+    records.push({ id, kind: `USN v${major}`, fields, sourceRange: { offset: cursor, length } });
     if (iso !== "--") {
       if (timeline.length < USN_TIMELINE_LIMIT) {
         const event = makeArtifactEvent(id, iso, "NTFS USN FILETIME", "Windows FILETIME", source, `${name || "USN record"} · ${reason}`);
-        if (event) timeline.push(event);
+        if (event) timeline.push({ ...event, recordId: id });
       } else timelineOmitted++;
     }
     cursor += length;

@@ -98,32 +98,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Keep prior Pages assets, including the self-origin build before a CDN
-          # switch. Retain inherited files too, so an open lazy-loaded tool works.
+          # Restore recent build assets for cached pages, newest to oldest.
           gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/pages.yml/runs?status=success&per_page=2" --jq '.workflow_runs[].id' > "${RUNNER_TEMP}/previous-page-runs.txt"
           mapfile -t PREVIOUS_RUNS < "${RUNNER_TEMP}/previous-page-runs.txt"
-          PREVIOUS_ROOTS=()
-          for RUN_ID in "${PREVIOUS_RUNS[@]}"; do
+          RETENTION_ARGS=(dist)
+          for INDEX in "${!PREVIOUS_RUNS[@]}"; do
+            RUN_ID="${PREVIOUS_RUNS[$INDEX]}"
             AVAILABLE="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" --jq '[.artifacts[] | select(.name == "github-pages" and (.expired | not))] | length')"
-            if [ "$AVAILABLE" -eq 0 ]; then continue; fi
+            if [ "$AVAILABLE" -eq 0 ]; then
+              if [ "$INDEX" -eq 0 ]; then RETENTION_ARGS+=(--published https://www.forensicspp.com/); fi
+              continue
+            fi
             PREVIOUS_DIR="${RUNNER_TEMP}/pages-${RUN_ID}"
             mkdir -p "${PREVIOUS_DIR}/site"
             gh run download "${RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name github-pages --dir "${PREVIOUS_DIR}"
             tar -xf "${PREVIOUS_DIR}/artifact.tar" -C "${PREVIOUS_DIR}/site"
-            PREVIOUS_ROOTS+=("${PREVIOUS_DIR}/site")
+            RETENTION_ARGS+=("${PREVIOUS_DIR}/site")
           done
-          if [ "${#PREVIOUS_RUNS[@]}" -gt 0 ]; then
-            # Use the workflow revision even when redeploying an older source ref.
-            git show "${GITHUB_WORKFLOW_SHA}:scripts/retain-deployment-assets.mjs" > "${RUNNER_TEMP}/retain-deployment-assets.mjs"
-            if [ "${#PREVIOUS_ROOTS[@]}" -gt 0 ]; then
-              node "${RUNNER_TEMP}/retain-deployment-assets.mjs" dist "${PREVIOUS_ROOTS[@]}"
-            else
-              # Pages artifacts expire before the published site.
-              node "${RUNNER_TEMP}/retain-deployment-assets.mjs" dist --published https://www.forensicspp.com/
-            fi
-            git show "${GITHUB_WORKFLOW_SHA}:scripts/verify-dist.mjs" > scripts/verify-deployment-assets.mjs
-            node scripts/verify-deployment-assets.mjs
-          fi
+          # Use the workflow revision even when redeploying an older source ref.
+          git show "${GITHUB_WORKFLOW_SHA}:scripts/retain-deployment-assets.mjs" > "${RUNNER_TEMP}/retain-deployment-assets.mjs"
+          node "${RUNNER_TEMP}/retain-deployment-assets.mjs" "${RETENTION_ARGS[@]}"
+          git show "${GITHUB_WORKFLOW_SHA}:scripts/verify-dist.mjs" > scripts/verify-deployment-assets.mjs
+          node scripts/verify-deployment-assets.mjs
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

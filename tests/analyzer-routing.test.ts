@@ -101,4 +101,19 @@ describe("selected file routing", () => {
     vi.spyOn(file, "slice").mockReturnValue(prefix);
     await expect(analyzerForFile(file)).resolves.toEqual({ target: "email", fromContent: false });
   });
+
+  it("retries the probe when a previous read failed", async () => {
+    const file = new File([Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)], "photo.pdf");
+    const refused = file.slice(0, 1);
+    vi.spyOn(refused, "arrayBuffer").mockRejectedValue(new Error("read refused"));
+    const slice = vi.spyOn(file, "slice").mockReturnValueOnce(refused);
+    try {
+      await expect(analyzerForFile(file)).resolves.toEqual({ target: "documentforensics", fromContent: false });
+      await expect(analyzerForFile(file)).resolves.toEqual({ target: "image", fromContent: true });
+      await expect(analyzerForFile(file)).resolves.toEqual({ target: "image", fromContent: true });
+      expect(slice).toHaveBeenCalledTimes(2);
+    } finally {
+      slice.mockRestore();
+    }
+  });
 });

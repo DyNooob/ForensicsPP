@@ -48,20 +48,28 @@ function findingLevel(category: DocumentFinding["category"]): AnalysisFinding["l
 function extractIndicators(findings: DocumentFinding[]): AnalysisIndicator[] {
   const seen = new Set<string>();
   const indicators: AnalysisIndicator[] = [];
-  const push = (type: string, value: string) => {
-    const normalized = value.toLowerCase().replace(/[.,;:)\]}]*$/, "");
-    if (!normalized || seen.has(normalized)) return;
-    seen.add(normalized);
-    indicators.push({ type, value: normalized, normalized, source: "document-relationships", context: "external relationship" });
+  const push = (type: string, value: string, context: string) => {
+    let normalized = value.toLowerCase();
+    if (type === "url") {
+      try { normalized = new URL(value).href; }
+      catch { normalized = value; }
+    }
+    const key = `${type}:${normalized}`;
+    if (!normalized || seen.has(key) || indicators.length >= INDICATOR_CAP) return;
+    seen.add(key);
+    indicators.push({ type, value, normalized, source: "document-relationships", context });
   };
   for (const finding of findings) {
     if (indicators.length >= INDICATOR_CAP) break;
     if (finding.category !== "external") continue;
     const haystack = finding.detail ?? "";
-    for (const match of haystack.match(URL_RE) ?? []) push("url", match);
+    const exactTarget = /^https?:\/\/\S+$/i.test(haystack);
+    for (const match of exactTarget ? [haystack] : haystack.match(URL_RE) ?? []) {
+      push("url", exactTarget ? match : match.replace(/[.,;:)\]}]*$/, ""), finding.location);
+    }
     for (const match of haystack.match(DOMAIN_RE) ?? []) {
       const tld = match.slice(match.lastIndexOf(".") + 1).toLowerCase();
-      if (ALLOWED_TLDS.has(tld)) push("domain", match);
+      if (ALLOWED_TLDS.has(tld)) push("domain", match.toLowerCase(), finding.location);
     }
   }
   return indicators.slice(0, INDICATOR_CAP);
@@ -107,6 +115,7 @@ export function buildDocumentForensicsEnvelope(analysis: DocumentAnalysis, meta:
       id: `extract-${index}`,
       label: extract.name,
       kind: "document-extract",
+      path: extract.location,
       size: extract.size,
       confidence: "high" as const
     }));

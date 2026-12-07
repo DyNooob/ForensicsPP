@@ -212,7 +212,7 @@ describe("disk image analyzer", () => {
     expect(result.scheme).toBe("MBR");
     expect(result.partitions).toHaveLength(1);
     expect(result.partitions[0]).toMatchObject({ startLba: 1, filesystem: "FAT16" });
-    expect(result.partitions[0].entries).toContainEqual(expect.objectContaining({ name: "HELLO.TXT", size: 5, cluster: 2 }));
+    expect(result.partitions[0].entries).toContainEqual(expect.objectContaining({ name: "HELLO.TXT", size: 5, cluster: 2, directoryEntryOffset: 0x600 }));
   });
 
   it("reads only bounded probes from a large FAT image", async () => {
@@ -343,12 +343,14 @@ describe("disk image analyzer", () => {
     fat.writeEntry(7, 7, "MISSING TXT");
     fat.view.setUint16(fat.clusterOffset(7) + 32 + 20, 0xf001, true);
     const result = await analyzeDiskImage(new MemoryEvidenceReader(fat.image), "long-names.img");
-    expect(result.partitions[0].entries.slice(-4)).toMatchObject([
-      { name, cluster: 65557 },
-      { name: "RIGHT.TXT" },
-      { name: "?ELETED.TXT", deleted: true },
-      { name: "MISSING.TXT" },
+    const entries = result.partitions[0].entries.slice(-4);
+    expect(entries).toMatchObject([
+      { name, cluster: 65557, directoryEntryOffset: fat.clusterOffset(7) + 32, longNameOffsets: [fat.clusterOffset(7), fat.clusterOffset(2) + 15 * 32] },
+      { name: "RIGHT.TXT", directoryEntryOffset: fat.clusterOffset(7) + 3 * 32 },
+      { name: "?ELETED.TXT", deleted: true, directoryEntryOffset: fat.clusterOffset(7) + 5 * 32 },
+      { name: "MISSING.TXT", directoryEntryOffset: fat.clusterOffset(7) + 7 * 32 },
     ]);
+    expect(entries.slice(1).every(entry => entry.longNameOffsets === undefined)).toBe(true);
   });
 
   it("marks a FAT32 listing partial when the preview cap hides another record", async () => {

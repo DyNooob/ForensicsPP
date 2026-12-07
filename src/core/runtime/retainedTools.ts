@@ -23,31 +23,26 @@ import type { ToolId } from "../../config/app";
 import { policyOf } from "./resourcePolicy";
 
 /**
- * Resolve which tools should stay mounted (beta.6 P1 heavy-tool governance).
- *
- * Rules:
- * - The active tool is always mounted.
- * - A `dispose-on-switch` tool that is no longer active is evicted immediately so its
- *   parsed caches / large buffers / workers are released; only the active instance stays mounted.
- * - `retain` / `suspendable` tools stay mounted (hidden) and, when over `maxMounted`,
- *   the oldest non-active ones are dropped first. The active tool is never dropped.
- *
- * Pure function — easy to unit test and reused by the application shell.
+ * Keep the active and protected workspaces, along with Home once it has opened.
+ * Release inactive dispose-on-switch tools before trimming the oldest eligible
+ * workspaces. The limit can be exceeded if every workspace is protected.
+ * The list is ordered from least to most recently active.
  */
 export function resolveRetainedTools(
-  activeTool: ToolId,
+  activeTool: ToolId | null,
   mountedTools: readonly ToolId[],
-  maxMounted: number
+  maxMounted: number,
+  protectedTools: readonly ToolId[] = []
 ): ToolId[] {
+  const protectedWorkspaces = new Set(protectedTools);
   const ordered = mountedTools.filter(
-    (tool) => tool === activeTool || policyOf(tool) !== "dispose-on-switch"
+    (tool) => tool !== activeTool && (protectedWorkspaces.has(tool) || policyOf(tool) !== "dispose-on-switch")
   );
-  if (!ordered.includes(activeTool)) ordered.push(activeTool);
+  if (activeTool) ordered.push(activeTool);
 
   if (ordered.length <= maxMounted) return ordered;
 
-  const overflow = ordered.length - maxMounted;
-  const droppable = ordered.filter((tool) => tool !== activeTool);
-  const remove = new Set(droppable.slice(0, overflow));
+  const droppable = ordered.filter((tool) => tool !== activeTool && tool !== "home" && !protectedWorkspaces.has(tool));
+  const remove = new Set(droppable.slice(0, ordered.length - maxMounted));
   return ordered.filter((tool) => !remove.has(tool));
 }

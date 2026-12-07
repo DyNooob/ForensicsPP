@@ -23,6 +23,8 @@ import React from "react";
 import type { ToolId } from "../config/app";
 import type { Lang } from "../models";
 import { copy } from "../i18n";
+import type { ToolNavigationOptions } from "../app/useToolNavigation";
+import type { WorkbenchFilePicker } from "./ClipboardImport";
 
 const CyberChefTool = React.lazy(() => import("../tools/CyberChefTool").then((module) => ({ default: module.CyberChefTool })));
 const BaseConvertTool = React.lazy(() => import("../tools/BaseConvertTool").then((module) => ({ default: module.BaseConvertTool })));
@@ -95,20 +97,21 @@ type RuntimeProps = {
   lang: Lang;
   active: boolean;
   recentTools: ToolId[];
-  setActiveTool: (tool: ToolId, options?: { replaceHash?: boolean }) => void;
+  setActiveTool: (tool: ToolId, options?: ToolNavigationOptions) => void;
   onDirtyChange: (dirty: boolean) => void;
+  chooseFiles: WorkbenchFilePicker;
 };
 
 type RuntimeRenderer = (props: RuntimeProps) => React.ReactNode;
 
 export const toolRuntimeRegistry: Record<ToolId, RuntimeRenderer> = {
-  home: ({ t, lang, active, recentTools, setActiveTool }) => <HomeTool t={t} lang={lang} active={active} recentTools={recentTools} setActiveTool={setActiveTool} />,
+  home: ({ t, lang, recentTools, setActiveTool, chooseFiles }) => <HomeTool t={t} lang={lang} recentTools={recentTools} setActiveTool={setActiveTool} chooseFiles={chooseFiles} />,
   cyberchef: ({ t, active }) => <CyberChefTool t={t} active={active} />,
   image: ({ t, active }) => <ImageTool t={t} active={active} />,
   chinese: ({ lang, active }) => <div className="tool-grid chinese-workbench"><ChineseTool english={lang === "en"} active={active} /></div>,
-  codec: ({ t, active }) => <CodecTool t={t} active={active} />,
+  codec: ({ t, active, onDirtyChange }) => <CodecTool t={t} active={active} onDirtyChange={onDirtyChange} />,
   crypto: ({ t, active }) => <CryptoTool t={t} active={active} />,
-  jwt: ({ t, active }) => <JwtTool t={t} active={active} />,
+  jwt: ({ t, active, onDirtyChange }) => <JwtTool t={t} active={active} onDirtyChange={onDirtyChange} />,
   password: ({ t, active }) => <PasswordTool t={t} active={active} />,
   sql: ({ t, active }) => <SqlTool t={t} active={active} />,
   sqlite: ({ t, active, onDirtyChange }) => <SqliteTool t={t} active={active} onDirtyChange={onDirtyChange} />,
@@ -120,7 +123,7 @@ export const toolRuntimeRegistry: Record<ToolId, RuntimeRenderer> = {
   android: ({ t, active }) => <AndroidManifestTool t={t} active={active} />,
   ioc: ({ t, active }) => <IocTool t={t} active={active} />,
   lookup: ({ t, lang, active }) => <LookupTool t={t} lang={lang} active={active} />,
-  email: ({ t, active }) => <EmailTool t={t} active={active} />,
+  email: ({ t, active, onDirtyChange }) => <EmailTool t={t} active={active} onDirtyChange={onDirtyChange} />,
   urltool: ({ t, active }) => <UrlTool t={t} active={active} />,
   http: ({ t, active }) => <HttpTool t={t} active={active} />,
   qr: ({ t, active }) => <ImageTool t={t} active={active} />,

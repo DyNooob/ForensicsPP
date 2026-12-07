@@ -21,9 +21,9 @@
 
 import type { ToolId } from "../config/app";
 import { parseZipCentralDirectory, readZipDirectory, type ZipDirectory } from "../features/archive/zipDirectory";
-import { inspectHeif } from "../features/image/heif";
-import { sqliteSidecarKind } from "../features/sqlite/inputFiles";
+import { sniffHeifMime } from "../features/image/heif";
 import { fileSignatureForBytes, readAscii } from "../utils/binary";
+import { analyzerForFilename } from "./artifactFileHint";
 
 export type ArtifactRoutingInput = {
   label: string;
@@ -67,29 +67,11 @@ export function analyzerForArtifact(input: ArtifactRoutingInput): ToolId {
 }
 
 const FILE_PROBE_BYTES = 64 * 1024;
-const browserArtifactNames = new Set(["history", "cookies", "login data", "web data", "places.sqlite", "cookies.sqlite", "bookmarks", "preferences", "logins.json"]);
-
-const filenameTargets: ReadonlyArray<readonly [RegExp, ToolId]> = [
-  [/\.evtx$/, "evtx"],
-  [/\.plist$/, "plist"],
-  [/\.(?:eml|msg)$/, "email"],
-  [/\.(?:hiv|hive)$|^ntuser\.dat$|^usrclass\.dat$|^(?:software|system|sam|security|default)$/, "registry"],
-  [/\.(?:mdmp|dmp|mem)$/, "memory"],
-  [/\.(?:sqlite3?|db)$/, "sqlite"],
-  [/\.(?:png|jpe?g|gif|webp|bmp|tiff?|heic|heif|avif)$/, "image"],
-  [/\.(?:pdf|doc[xm]?|xls[xm]?|ppt[xm]?)$/, "documentforensics"],
-  [/\.(?:pcap(?:ng)?|cap)$/, "pcap"],
-  [/\.(?:apk|apks|xapk)$|^androidmanifest\.xml$/, "android"],
-  [/\.(?:zip|jar|tar|tgz|gz|cpio)$/, "archive"],
-  [/\.(?:dd|img|iso)$/, "disk"],
-  [/\.(?:lnk|pf|reg|mft)$|^\$mft$|^\$usnjrnl(?::\$j)?$|:zone\.identifier$/, "windows"],
-  [/\.(?:fw|rom|trx|ubi|ubifs|squashfs)$/, "firmware"]
-];
+type FileAnalyzer = { target: ToolId; fromContent: boolean };
+const fileAnalyzers = new WeakMap<File, Promise<FileAnalyzer>>();
 
 function fileHint(name: string, mime: string): ToolId | undefined {
-  if (browserArtifactNames.has(name)) return "browserartifacts";
-  if (sqliteSidecarKind(name)) return "sqlite";
-  return filenameTargets.find(([pattern]) => pattern.test(name))?.[1]
+  return analyzerForFilename(name)
     ?? (/^image\//.test(mime) ? "image" : undefined)
     ?? (/^(?:application\/pdf|application\/msword|application\/vnd\.(?:openxmlformats-officedocument\.|ms-(?:word|excel|powerpoint)))/.test(mime) ? "documentforensics" : undefined)
     ?? (/^message\/rfc822$|^application\/vnd\.ms-outlook$/.test(mime) ? "email" : undefined)
@@ -118,7 +100,7 @@ async function fileContentTarget(bytes: Uint8Array, file: File, hint: ToolId | u
     case "png": case "jpg": case "bmp": case "tif": return "image";
     case "gif": if (/^GIF8[79]a$/.test(ascii(0, 6))) return "image"; break;
     case "webp": return ascii(8, 4) === "WEBP" ? "image" : "binary";
-    case "mp4": return inspectHeif(bytes).isHeif ? "image" : "binary";
+    case "mp4": return sniffHeifMime(bytes) ? "image" : "binary";
     case "pdf": if (ascii(0, 5) === "%PDF-") return "documentforensics"; break;
     case "doc": return hint === "email" ? "email" : "documentforensics";
     case "zip": {
@@ -144,21 +126,34 @@ async function fileContentTarget(bytes: Uint8Array, file: File, hint: ToolId | u
   if (head.startsWith("MDMP")) return "memory";
   if (head.startsWith("070701") || head.startsWith("070702") || ascii(257, 5) === "ustar") return "archive";
   if (ascii(0x8001, 5) === "CD001" || ascii(512, 8) === "EFI PART" || ascii(4096, 8) === "EFI PART") return "disk";
-  if (bytes.length >= 4 && [0xa1b23c4d, 0x4d3cb2a1].includes(new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0))) return "pcap";
   return undefined;
 }
 
-/** Probe the header, and for ZIP-based formats read a bounded directory range. */
-export async function analyzerForFile(file: File): Promise<{ target: ToolId; fromContent: boolean }> {
+async function probeFileAnalyzer(file: File) {
   const hint = fileHint(file.name.toLowerCase(), file.type.toLowerCase());
   let bytes: Uint8Array;
   try {
     bytes = new Uint8Array(await file.slice(0, FILE_PROBE_BYTES).arrayBuffer());
   } catch {
-    return { target: hint ?? "binary", fromContent: false };
+    return { result: { target: hint ?? "binary", fromContent: false } satisfies FileAnalyzer, reusable: false };
   }
   const detected = await fileContentTarget(bytes, file, hint);
-  return { target: detected ?? hint ?? "binary", fromContent: Boolean(detected) };
+  return { result: { target: detected ?? hint ?? "binary", fromContent: Boolean(detected) } satisfies FileAnalyzer, reusable: true };
+}
+
+/** Share bounded detection for the same file, allowing another attempt after a read failure. */
+export function analyzerForFile(file: File): Promise<FileAnalyzer> {
+  const existing = fileAnalyzers.get(file);
+  if (existing) return existing;
+  const pending = probeFileAnalyzer(file).then(({ result, reusable }) => {
+    if (!reusable) fileAnalyzers.delete(file);
+    return result;
+  }, (error: unknown) => {
+    fileAnalyzers.delete(file);
+    throw error;
+  });
+  fileAnalyzers.set(file, pending);
+  return pending;
 }
 
 export function analyzerTargetLabel(tool: ToolId, english: boolean) {

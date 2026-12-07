@@ -42,6 +42,8 @@ export function buildMemoryEnvelope(analysis: MemoryTriage, meta: MemoryEnvelope
   const startedAt = meta.startedAt ?? new Date().toISOString();
   const completedAt = meta.completedAt ?? new Date().toISOString();
   const modules = analysis.modules ?? [];
+  const ranges = analysis.ranges ?? [];
+  const backedRanges = ranges.filter(range => range.availableBytes > 0).length;
   const peHits = analysis.peHits ?? [];
   const machines = Array.from(new Set(peHits.map((hit) => hit.machine).filter(Boolean)));
 
@@ -101,6 +103,7 @@ export function buildMemoryEnvelope(analysis: MemoryTriage, meta: MemoryEnvelope
         { label: "Format", value: analysis.format },
         { label: "Size", value: `${analysis.size} B` },
         { label: "Modules", value: String(modules.length) },
+        { label: "Mapped memory ranges", value: `${backedRanges}/${ranges.length}` },
         { label: "PE headers", value: String(peHits.length) }
       ]
     },
@@ -113,6 +116,8 @@ export function buildMemoryEnvelope(analysis: MemoryTriage, meta: MemoryEnvelope
     data: {
       format: analysis.format,
       moduleCount: modules.length,
+      memoryRangeCount: ranges.length,
+      backedMemoryRangeCount: backedRanges,
       peHitCount: peHits.length,
       machines
     }

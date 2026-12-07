@@ -21,6 +21,7 @@
 
 import { copyText } from "../utils/clipboard";
 import React from "react";
+import { useWorkspaceSessionData } from "../core/runtime/workspaceActivity";
 import { AutoTextarea } from "../components/AutoTextarea";
 import { AButton, AInputNumber, ALinearProgress, ASelect, InfoTable, ToolPanelHeader } from "../components/ui";
 import { copy } from "../i18n";
@@ -30,6 +31,7 @@ import { downloadTextFile, formatBytes } from "../utils/files";
 import { useStoredState } from "../utils/storage";
 import { useToolWorkspace } from "../utils/useToolWorkspace";
 import { runWorkerTask } from "../utils/workerTask";
+import { takeToolDropFiles } from "../utils/droppedFiles";
 
 export type StringsToolServices = {
   extractPrintableStrings: (bytes: Uint8Array, minLength: number) => StringsAnalysis;
@@ -99,6 +101,8 @@ export function StringsTool({ t, services, active = true }: { t: (typeof copy)["
       resetReview();
     }
   });
+  useWorkspaceSessionData(Boolean(pendingBytes.length || bytes.length > MAX_WORKSPACE_PREVIEW_BYTES
+    || (hasInput && workspace.state !== "saved")));
   const types = React.useMemo(() => analysis.typeRows.map(([type]) => type), [analysis.typeRows]);
   const filteredItems = React.useMemo(() => {
     const query = filter.trim().toLowerCase();
@@ -306,7 +310,11 @@ export function StringsTool({ t, services, active = true }: { t: (typeof copy)["
           }}
           onDragOver={(event) => { event.preventDefault(); setDropActive(true); }}
           onDragLeave={() => setDropActive(false)}
-          onDrop={(event) => { event.preventDefault(); setDropActive(false); void handleFile(event.dataTransfer.files?.[0]); }}
+          onDrop={(event) => {
+            setDropActive(false);
+            const file = takeToolDropFiles(event)?.[0];
+            if (file) void handleFile(file);
+          }}
         >
           <strong>{sourceName === "text input" ? t.dropFileTitle : sourceName}</strong>
           <span>{sourceName === "text input" ? t.dropFileHint : `${formatBytes(bytes.length)} / ${formatBytes(sourceSize)}`}</span>

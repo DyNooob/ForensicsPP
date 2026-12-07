@@ -24,10 +24,25 @@
  * Copyright (c) 2026 DyNooob. All rights reserved.
  */
 
-import { analyzeIocs } from "../features/ioc/analyzer";
+import { analyzeIocs, locateIocOccurrences } from "../features/ioc/analyzer";
+import type { IocAnalysis } from "../models";
 
-self.onmessage = (event: MessageEvent<{ text: string; source: string }>) => {
-  const { text, source } = event.data;
-  try { self.postMessage({ type: "result", result: analyzeIocs(text, source) }); }
+export type IocAnalysisRequest = { text: string; source: string };
+export type IocAnalysisResult = IocAnalysis & { sourceRanges: Uint32Array };
+export type IocOccurrenceRequest = { action: "occurrences"; line: string; indicatorType: string; normalized: string };
+
+self.onmessage = (event: MessageEvent<IocAnalysisRequest | IocOccurrenceRequest>) => {
+  const request = event.data;
+  try {
+    if ("action" in request) {
+      const result = locateIocOccurrences(request.line, request.indicatorType, request.normalized);
+      self.postMessage({ type: "result", result }, { transfer: [result.buffer] });
+      return;
+    }
+    const ranges: number[] = [];
+    const result = analyzeIocs(request.text, request.source, (line, start, end) => ranges.push(line, start, end));
+    const sourceRanges = Uint32Array.from(ranges);
+    self.postMessage({ type: "result", result: { ...result, sourceRanges } }, { transfer: [sourceRanges.buffer] });
+  }
   catch (caught) { self.postMessage({ type: "error", error: caught instanceof Error ? caught.message : String(caught) }); }
 };

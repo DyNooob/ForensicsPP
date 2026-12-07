@@ -29,10 +29,7 @@ type AppErrorBoundaryState = {
   error: Error | null;
 };
 
-// Root-level boundary. Individual tools already have ToolErrorBoundary, but
-// App itself, the Settings modal, and the Case Reporter are rendered outside
-// any boundary; an uncaught throw there used to unmount the whole tree and
-// leave a blank (white) page. This turns that into a readable error instead.
+// Last-resort boundary for failures outside the tool and settings boundaries.
 export class AppErrorBoundary extends React.Component<AppErrorBoundaryProps, AppErrorBoundaryState> {
   state: AppErrorBoundaryState = { error: null };
 

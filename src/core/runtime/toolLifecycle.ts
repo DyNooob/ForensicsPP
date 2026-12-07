@@ -54,6 +54,7 @@ export type ToolRuntimeStatus =
   | "idle"
   | "loading"
   | "running"
+  | "cancelled"
   | "success"
   | "warning"
   | "error";

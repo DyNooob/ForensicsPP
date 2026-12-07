@@ -168,11 +168,33 @@ export function plistPreview(value: PlistValue) {
   return String(value ?? "null");
 }
 
+function plistChildPath(path: string, key: string | number) {
+  if (typeof key === "number") return `${path}[${key}]`;
+  return /^[a-z_$][\w$]*$/i.test(key) ? `${path}.${key}` : `${path}[${JSON.stringify(key)}]`;
+}
+
+export function resolvePlistPath(root: PlistValue, steps: readonly (string | number)[]) {
+  const trail = [{ path: "$", value: root, index: 0 }];
+  for (const step of steps) {
+    const parent = trail[trail.length - 1];
+    const { value, path } = parent;
+    if (typeof step === "number") {
+      if (!Array.isArray(value) || !Number.isSafeInteger(step) || step < 0 || step >= value.length) return null;
+      trail.push({ path: plistChildPath(path, step), value: value[step], index: step });
+    } else {
+      if (plistType(value) !== "dict" || !Object.prototype.hasOwnProperty.call(value, step)) return null;
+      const dict = value as Record<string, PlistValue>;
+      trail.push({ path: plistChildPath(path, step), value: dict[step], index: Object.keys(dict).indexOf(step) });
+    }
+  }
+  return trail;
+}
+
 export function plistChildren(value: PlistValue, path = "$"): PlistEntry[] {
-  if (Array.isArray(value)) return value.map((item, index) => ({ key: String(index), path: `${path}[${index}]`, type: plistType(item), preview: plistPreview(item), value: item }));
+  if (Array.isArray(value)) return value.map((item, index) => ({ key: String(index), path: plistChildPath(path, index), type: plistType(item), preview: plistPreview(item), value: item }));
   if (value && typeof value === "object" && !(value instanceof Date) && !(value instanceof Uint8Array)) {
     return Object.entries(value).map(([key, item]) => ({
-      key, path: /^[a-z_$][\w$]*$/i.test(key) ? `${path}.${key}` : `${path}[${JSON.stringify(key)}]`,
+      key, path: plistChildPath(path, key),
       type: plistType(item), preview: plistPreview(item), value: item,
     }));
   }

@@ -26,6 +26,7 @@ export function GithubIconButton({ label }: { label: string }) {
   return (
     <a className="github-icon-button" href={projectLinks.repo} target="_blank" rel="noreferrer" aria-label={label} title={label}>
       <GithubOutlined aria-hidden="true" />
+      <span className="top-overflow-label">{label}</span>
     </a>
   );
 }

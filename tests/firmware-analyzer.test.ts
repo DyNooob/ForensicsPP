@@ -20,9 +20,10 @@
  */
 
 import { strFromU8, strToU8, zipSync } from "fflate";
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { MemoryEvidenceReader, type EvidenceReadOptions, type EvidenceReader } from "../src/core/evidence/reader";
-import { analyzeFirmware, buildFirmwareManifest, materializeFirmwareObject, previewFirmwareObject } from "../src/features/firmware/analyzer";
+import { analyzeFirmware, buildFirmwareManifest, firmwarePreviewRange, materializeFirmwareObject, previewFirmwareObject } from "../src/features/firmware/analyzer";
 import { zipWithRepeatedNames } from "./fixtures/repeatedZipEntries";
 
 
@@ -154,7 +155,7 @@ describe("firmware analyzer", () => {
     expect(uboot?.metadata?.Compression).toBe("gzip");
     expect(png?.offset).toBe(pngOffset);
     expect(analysis.entropy.length).toBeGreaterThan(0);
-    expect(analysis.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(analysis.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
     expect(buildFirmwareManifest(analysis).schema).toBe("forensicspp.firmware-manifest/v1");
     expect(analysis.timings.totalMs).toBeGreaterThanOrEqual(0);
   });
@@ -196,9 +197,30 @@ describe("firmware analyzer", () => {
     const [first, second] = session.analysis.objects.filter(item => item.origin === "archive-entry");
     expect(new TextDecoder().decode((await previewFirmwareObject(reader, session, first, 20))!)).toBe("entry one");
     expect(new TextDecoder().decode((await previewFirmwareObject(reader, session, second, 20))!)).toBe("entry two");
+    expect(new TextDecoder().decode((await previewFirmwareObject(reader, session, second, 20, undefined, 6))!)).toBe("two");
+    expect(await previewFirmwareObject(reader, session, second, 20, undefined, 9)).toBeNull();
     session.retained.delete(first.id);
     const reads = reader.readCalls;
     expect(await previewFirmwareObject(reader, session, first, 20)).toBeNull();
     expect(reader.readCalls).toBe(reads);
+  });
+
+  it("reads only the requested page of a source signature and clips it at the available end", async () => {
+    const bytes = new Uint8Array(512);
+    const offset = 256;
+    bytes.set([0x27, 0x05, 0x19, 0x56], offset);
+    setU32Be(bytes, offset + 12, 128);
+    bytes.set([1, 2, 3, 4], offset + 188);
+    const reader = new CountingReader(bytes);
+    const session = await analyzeFirmware(reader, "bounded.bin");
+    const object = session.analysis.objects.find(item => item.label === "U-Boot uImage")!;
+    expect(firmwarePreviewRange(reader, session, object)).toEqual({ base: offset, length: 192 });
+    const readBytes = reader.readBytes;
+    expect(await previewFirmwareObject(reader, session, object, 256, undefined, 188)).toEqual(Uint8Array.of(1, 2, 3, 4));
+    expect(await previewFirmwareObject(reader, session, object, 256, undefined, 192)).toBeNull();
+    expect(await previewFirmwareObject(reader, session, object, 256, undefined, -1)).toBeNull();
+    expect(reader.readBytes).toBe(readBytes + 4);
+    expect(firmwarePreviewRange(new MemoryEvidenceReader(bytes.subarray(0, offset + 190)), session, object))
+      .toEqual({ base: offset, length: 190 });
   });
 });

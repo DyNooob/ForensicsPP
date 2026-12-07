@@ -69,8 +69,9 @@ export function EntropyChart({ blocks, label, t, selectedOffset, onSelect }: {
   label: string;
   t: Translation;
   selectedOffset?: number;
-  onSelect: (offset: number) => void;
+  onSelect: (offset: number, trigger: HTMLButtonElement) => void;
 }) {
+  const [focusedOffset, setFocusedOffset] = React.useState<number>();
   const bars = React.useMemo(() => {
     const count = Math.min(maxBars, blocks.length);
     return Array.from({ length: count }, (_, index) => {
@@ -91,17 +92,34 @@ export function EntropyChart({ blocks, label, t, selectedOffset, onSelect }: {
   }, [blocks]);
   if (!bars.length) return null;
   const kinds = [...new Set(bars.map((bar) => bar.kind))];
+  const active = bars.findIndex(bar => bar.start === focusedOffset);
+  const selected = bars.findIndex(bar => bar.peak.offset === selectedOffset);
+  const tabStop = active < 0 ? Math.max(0, selected) : active;
 
   return <>
     <div className="firmware-entropy-chart" role="group" aria-label={label}>
-      {bars.map(({ start, end, numberOfBlocks, peak, kind }) => {
+      {bars.map(({ start, end, numberOfBlocks, peak, kind }, index) => {
         const value = `${hexOffset(peak.offset)} · ${peak.entropy.toFixed(4)} ${t.entropyBitsPerByte} · ${t[classificationKeys[kind]]}`;
         const details = numberOfBlocks > 1 ? `${hexOffset(start)}–${hexOffset(end - 1)} · ${t.entropyChartPeak}: ${value}` : value;
         return <button key={start} type="button" className="firmware-entropy-bar" data-entropy-kind={kind}
-          style={{ height: `${Math.max(3, Math.min(100, peak.entropy / 8 * 100))}%` }}
+          style={{ flexGrow: end - start, "--entropy-height": `${Math.max(3, Math.min(100, peak.entropy / 8 * 100))}%` } as React.CSSProperties}
           aria-label={details} title={details}
           aria-pressed={selectedOffset === undefined ? undefined : selectedOffset === peak.offset}
-          onClick={() => onSelect(peak.offset)} />;
+          tabIndex={index === tabStop ? 0 : -1} onFocus={() => setFocusedOffset(start)}
+          onKeyDown={event => {
+            if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+            let next = index;
+            switch (event.key) {
+              case "ArrowLeft": next = Math.max(0, index - 1); break;
+              case "ArrowRight": next = Math.min(bars.length - 1, index + 1); break;
+              case "Home": next = 0; break;
+              case "End": next = bars.length - 1; break;
+              default: return;
+            }
+            event.preventDefault();
+            (event.currentTarget.parentElement?.children[next] as HTMLButtonElement | undefined)?.focus();
+          }}
+          onClick={event => onSelect(peak.offset, event.currentTarget)} />;
       })}
     </div>
     <div className="firmware-entropy-legend">

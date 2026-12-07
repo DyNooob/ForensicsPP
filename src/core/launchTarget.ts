@@ -37,8 +37,10 @@ export function launchTarget(value: string): TextLaunchTool {
   if (!input) return hasTextControls(value) ? "codec" : "ioc";
   if (/^(?:[A-Z]+\s+\S+\s+HTTP\/\d|HTTP\/\d)/.test(input)) return "http";
   if (/^eyJ[\w-]+\.[\w-]+\.[\w-]*$/.test(input.replace(/^Bearer\s+/i, ""))) return "jwt";
-  if (/^(?:h(?:tt|xx)ps?|ftp)(?::|\[:\])\/\//i.test(input)
-    || /^(?:[\w-]+(?:\.|\[\.\]))+[a-z]{2,}(?:[/:?#]|$)/i.test(input)) return "urltool";
+  if (!/\s/.test(input) && (
+    /^(?:h(?:tt|xx)ps?|ftp)(?::|\[:\])\/\//i.test(input)
+    || /^(?:\/\/)?(?:[\w-]+(?:\.|\[\.\]|\(\.\)|\{\.\}))+[a-z]{2,}(?:[/:?#]|$)/i.test(input)
+  )) return "urltool";
   if (/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(input)) return "uuid";
   if (/^(?:\d{8}\s+)+\d{8}$/.test(input) && /^[01\s]+$/.test(input)
     || /^(?:[A-Za-z\d+/]{4}){2,}(?:[A-Za-z\d+/]{2}==|[A-Za-z\d+/]{3}=)$/.test(input)

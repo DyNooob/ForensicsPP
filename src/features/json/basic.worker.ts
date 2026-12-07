@@ -20,24 +20,41 @@
  */
 
 import { analyzeBasicJson, MAX_JSON_BYTES, type JsonBasicResult } from "./basic";
+import { searchJsonPaths, type JsonPathMatchMode, type JsonValueType } from "./lossless";
+import { exportJsonPaths, type JsonPathExport, type JsonPathExportFormat } from "./pathExports";
+import { sha256Text } from "../../utils/sha256";
 
-export type JsonBasicWorkerRequest = {
-  input: string;
-  escape: boolean;
-};
+type JsonPathQuery = { kind: "JSON" | "JSONL"; query: string; type: JsonValueType | ""; matchMode?: JsonPathMatchMode; offset?: number; limit?: number };
+export type JsonBasicWorkerRequest = { input: string } & (
+  | { mode: "escape" | "document" }
+  | ({ mode: "search" } & JsonPathQuery)
+  | ({ mode: "export"; format: JsonPathExportFormat } & JsonPathQuery)
+);
 
 export type JsonBasicWorkerResult =
   | { kind: "too-large" }
   | { kind: "escape"; output: string }
-  | { kind: "document"; document: JsonBasicResult };
+  | { kind: "paths"; paths: ReturnType<typeof searchJsonPaths> }
+  | JsonPathExport
+  | { kind: "document"; document: JsonBasicResult; reviewSignature: string | null };
 
-self.onmessage = (event: MessageEvent<JsonBasicWorkerRequest>) => {
+async function readDocument(input: string): Promise<JsonBasicWorkerResult> {
+  const document = analyzeBasicJson(input);
+  const reviewSignature = document.parsed.ok ? await sha256Text(JSON.stringify(input)).catch(() => null) : null;
+  return { kind: "document", document, reviewSignature };
+}
+
+self.onmessage = async (event: MessageEvent<JsonBasicWorkerRequest>) => {
   try {
-    const { input, escape } = event.data;
+    const request = event.data;
+    const { input } = request;
     const result: JsonBasicWorkerResult = input.length > MAX_JSON_BYTES || new TextEncoder().encode(input).byteLength > MAX_JSON_BYTES
       ? { kind: "too-large" }
-      : escape ? { kind: "escape", output: JSON.stringify(input) }
-        : { kind: "document", document: analyzeBasicJson(input) };
+      : request.mode === "escape" ? { kind: "escape", output: JSON.stringify(input) }
+        : request.mode === "search" ? { kind: "paths",
+          paths: searchJsonPaths(input, request.kind, request.query, request.type, request.offset, request.limit, request.matchMode) }
+          : request.mode === "export" ? exportJsonPaths(input, request.kind, request.query, request.type, request.format, request)
+            : await readDocument(input);
     self.postMessage({ type: "result", result });
   } catch (caught) {
     self.postMessage({ type: "error", error: caught instanceof Error ? caught.message : String(caught) });

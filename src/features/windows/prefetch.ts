@@ -87,6 +87,7 @@ function readMappedFiles(file: Uint8Array, version: number, compressed: boolean)
         "Metric index": String(index),
         [compressed ? "Expanded offset" : "Offset"]: `0x${position.toString(16).toUpperCase()}`,
       },
+      ...(!compressed && { sourceRange: { offset: position, length: length * 2 } }),
     });
   }
   const incomplete = records.length !== declaredCount || namesOffset + namesSize > file.length;

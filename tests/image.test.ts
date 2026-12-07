@@ -20,8 +20,26 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { revokeImagePreviewUrl, revokeImagePreviewUrls } from "../src/features/image/analyzer";
+import { strToU8, zipSync } from "fflate";
+import { carvePayloadBytes, revokeImagePreviewUrl, revokeImagePreviewUrls } from "../src/features/image/analyzer";
 import type { ImageInfo } from "../src/models";
+import { findEmbeddedFileSignatures } from "../src/utils/binary";
+
+describe("image ZIP extraction", () => {
+  it("finds a ZIP boundary before long trailing data and recognizes a separate empty archive", () => {
+    const archive = zipSync({ "note.txt": strToU8("Forensic sample") });
+    const empty = zipSync({});
+    const emptyOffset = archive.length + 80_000;
+    const stream = new Uint8Array(emptyOffset + empty.length);
+    stream.set(archive);
+    stream.set(empty, emptyOffset);
+    expect(findEmbeddedFileSignatures(stream, 0).filter((hit) => hit.label.startsWith("ZIP"))).toEqual([
+      { label: "ZIP", offset: 0 }, { label: "ZIP empty", offset: emptyOffset }
+    ]);
+    expect(carvePayloadBytes("ZIP", stream)).toEqual(archive);
+    expect(carvePayloadBytes("ZIP empty", stream.subarray(emptyOffset))).toEqual(empty);
+  });
+});
 
 describe("image preview resource cleanup", () => {
   afterEach(() => {

@@ -39,8 +39,8 @@ import type {
 import { hexPreview, previewText } from "../../utils/binary";
 import { formatBytes, limitReportText } from "../../utils/files";
 import {
-  PCAPNG_SECTION_HEADER, isPcapngFrameBlock, pcapngMinimumBlockLength, pcapngTicksPerMs, readClassicLinkType,
-  readPcapngFrameHeader, readPcapngInterfaceHeader, type PcapngInterface,
+  PCAPNG_SECTION_HEADER, isPcapngFrameBlock, readClassicCaptureMagic, readClassicLinkType, readClassicPacketHeader,
+  readPcapngBlockHeader, readPcapngFrameHeader, readPcapngInterface, type PcapngInterface,
 } from "./captureFormat";
 import { parseTlsFromTcpStreams } from "./tls";
 import { parseDnsMessage, parseTcpDns } from "./dns";
@@ -59,14 +59,11 @@ const EMPTY_PACKET_PAYLOAD = new Uint8Array(0);
 
 export function parsePcap(bytes: Uint8Array, name: string, size: number, sha256: string, retainPacketBytes = true): PcapInfo {
   const signature = hexPreview(bytes, 8);
-  const first4 = hexPreview(bytes, 4);
-  const pcapMagic = {
-    "D4 C3 B2 A1": { format: "PCAP", littleEndian: true },
-    "A1 B2 C3 D4": { format: "PCAP", littleEndian: false },
-    "4D 3C B2 A1": { format: "PCAP nanosecond", littleEndian: true },
-    "A1 B2 3C 4D": { format: "PCAP nanosecond", littleEndian: false },
-    "0A 0D 0D 0A": { format: "PCAPNG", littleEndian: true }
-  }[first4];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const classic = readClassicCaptureMagic(view);
+  const pcapMagic = bytes.length >= 4 && view.getUint32(0) === PCAPNG_SECTION_HEADER
+    ? { format: "PCAPNG", littleEndian: true }
+    : classic && { format: classic.nano ? "PCAP nanosecond" : "PCAP", littleEndian: classic.little };
 
   if (!pcapMagic || bytes.length < 24) {
     return {
@@ -180,7 +177,6 @@ export function parsePcap(bytes: Uint8Array, name: string, size: number, sha256:
     };
   }
 
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const little = pcapMagic.littleEndian;
   return {
     name,
@@ -361,10 +357,7 @@ export function parseClassicPcapPackets(bytes: Uint8Array, little: boolean, nano
   const fractionPerMs = nano ? 1_000_000 : 1000;
 
   while (offset + 16 <= bytes.length && packets.length < MAX_PCAP_PACKETS) {
-    const seconds = view.getUint32(offset, little);
-    const fraction = view.getUint32(offset + 4, little);
-    const captured = view.getUint32(offset + 8, little);
-    const original = view.getUint32(offset + 12, little);
+    const { seconds, fraction, captured, original } = readClassicPacketHeader(view, offset, little);
     const packetOffset = offset + 16;
     if (packetOffset + captured > bytes.length) break;
     const timestampMs = seconds * 1000 + Math.floor(fraction / fractionPerMs);
@@ -382,22 +375,6 @@ export function parseClassicPcapPackets(bytes: Uint8Array, little: boolean, nano
   return { packets, httpItems, dnsItems, linkType, snaplen: view.getUint32(16, little), ...pcapParseExtent(offset, bytes.length, packetLimitReached) };
 }
 
-function readPcapngInterface(view: DataView, start: number, end: number, little: boolean) {
-  const info = readPcapngInterfaceHeader(view, start, little);
-  for (let cursor = start + 16; cursor < end;) {
-    if (cursor + 4 > end) return null;
-    const code = view.getUint16(cursor, little);
-    const length = view.getUint16(cursor + 2, little);
-    if (code === 0) return length === 0 ? info : null;
-    const data = cursor + 4;
-    cursor = data + Math.ceil(length / 4) * 4;
-    if (cursor > end) return null;
-    if (code === 9 && length === 1) info.ticksPerMs = pcapngTicksPerMs(view.getUint8(data));
-    else if (code === 14 && length === 8) info.offsetMs = Number(view.getBigInt64(data, little)) * 1000;
-  }
-  return info;
-}
-
 export function parsePcapngPackets(bytes: Uint8Array) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const packets: PcapPacket[] = [];
@@ -411,16 +388,11 @@ export function parsePcapngPackets(bytes: Uint8Array) {
   let packetLimitReached = false;
 
   while (offset + 12 <= bytes.length) {
-    const isSection = view.getUint32(offset) === PCAPNG_SECTION_HEADER;
-    if (isSection) {
-      const bom = view.getUint32(offset + 8, true);
-      if (bom !== 0x1a2b3c4d && bom !== 0x4d3c2b1a) break;
-      little = bom === 0x1a2b3c4d;
-    }
-    if (little === undefined) break;
-    const blockType = view.getUint32(offset, little);
-    const blockLength = view.getUint32(offset + 4, little);
-    if (blockLength < pcapngMinimumBlockLength(blockType) || blockLength % 4 !== 0 || offset + blockLength > bytes.length ||
+    const block = readPcapngBlockHeader(view, offset, little);
+    if (!block) break;
+    const { type: blockType, length: blockLength, isSection } = block;
+    little = block.little;
+    if (offset + blockLength > bytes.length ||
       view.getUint32(offset + blockLength - 4, little) !== blockLength) break;
     if (isSection) {
       interfaces.length = 0;
@@ -710,8 +682,7 @@ export function buildPcapEndpointStats(packets: PcapPacket[]): PcapEndpointStat[
         risk: Array.from(new Set(risk))
       };
     })
-    .sort((a, b) => (b.bytesSent + b.bytesReceived) - (a.bytesSent + a.bytesReceived))
-    .slice(0, 300);
+    .sort((a, b) => (b.bytesSent + b.bytesReceived) - (a.bytesSent + a.bytesReceived));
 }
 
 export function buildPcapPortStats(packets: PcapPacket[]): PcapPortStat[] {
@@ -1246,6 +1217,8 @@ export function persistablePcapInfo(pcap: PcapInfo): PcapInfo {
   return {
     ...pcap,
     packets: pcap.packets.map((packet) => packet.payloadBytes.length ? { ...packet, payloadBytes: EMPTY_PACKET_PAYLOAD } : packet),
+    // The restored packet metadata rebuilds the directory without retaining another full copy.
+    endpoints: pcap.endpoints.slice(0, 300),
     tcpStreams,
     extractedFiles,
     streamBytesLimited,

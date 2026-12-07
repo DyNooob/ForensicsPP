@@ -20,14 +20,25 @@
  */
 
 import * as CFB from "cfb";
-import { unzipSync } from "fflate";
+import { unzipSync, type UnzipFileInfo } from "fflate";
 
 export type DocumentFinding = {
   category: "metadata" | "external" | "embedded" | "macro" | "action" | "structure";
   label: string;
   detail: string;
   location: string;
+  byteRange?: DocumentByteRange;
 };
+
+export type DocumentByteRange = { offset: number; length: number };
+
+export function documentFindingByteRange(finding: Pick<DocumentFinding, "location" | "byteRange">, size: number): DocumentByteRange | undefined {
+  const legacy = /^offset (\d+)$/.exec(finding.location);
+  const range = finding.byteRange ?? (legacy ? { offset: Number(legacy[1]), length: 1 } : undefined);
+  if (range && Number.isSafeInteger(range.offset) && Number.isSafeInteger(range.length)
+    && range.offset >= 0 && range.length > 0 && range.length <= 64 && range.offset + range.length <= size) return range;
+  return undefined;
+}
 
 export type DocumentEntry = {
   name: string;
@@ -41,6 +52,7 @@ export type DocumentExtract = {
   size: number;
   kind: string;
   bytes: Uint8Array;
+  location?: string;
 };
 
 export type DocumentAnalysis = {
@@ -79,10 +91,14 @@ export function persistableDocumentAnalysis(analysis: DocumentAnalysis): Documen
 
 const MAX_ENTRY_BYTES = 64 * 1024 * 1024;
 const MAX_EXTRACT_BYTES = 128 * 1024 * 1024;
+const MAX_XML_ENTRY_BYTES = 8 * 1024 * 1024;
+const MAX_XML_BYTES = 32 * 1024 * 1024;
 
 function decodeXml(value: string) {
-  return value.replace(/&#x([0-9a-f]+);/gi, (_, raw: string) => String.fromCodePoint(Number.parseInt(raw, 16)))
-    .replace(/&#(\d+);/g, (_, raw: string) => String.fromCodePoint(Number.parseInt(raw, 10)))
+  return value.replace(/&#(x[0-9a-f]+|\d+);/gi, (entity, raw: string) => {
+    const point = /^x/i.test(raw) ? Number.parseInt(raw.slice(1), 16) : Number(raw);
+    return point <= 0x10ffff && (point < 0xd800 || point > 0xdfff) ? String.fromCodePoint(point) : entity;
+  })
     .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 }
 
@@ -112,42 +128,84 @@ function kindForEntry(name: string) {
   return "Package part";
 }
 
-function addExtract(extracts: DocumentExtract[], name: string, kind: string, bytes: Uint8Array) {
-  const used = extracts.reduce((sum, item) => sum + item.size, 0);
-  if (!bytes.byteLength || bytes.byteLength > MAX_ENTRY_BYTES || used + bytes.byteLength > MAX_EXTRACT_BYTES) return false;
-  extracts.push({ id: `${name}:${bytes.byteLength}`, name: name.split("/").pop() || name, size: bytes.byteLength, kind, bytes });
-  return true;
+function createExtraction() {
+  const extracts: DocumentExtract[] = [];
+  let used = 0;
+  return {
+    extracts,
+    add(name: string, kind: string, bytes: Uint8Array, location: string) {
+      if (bytes.byteLength > MAX_ENTRY_BYTES || used + bytes.byteLength > MAX_EXTRACT_BYTES) return false;
+      used += bytes.byteLength;
+      extracts.push({ id: `${location}:${bytes.byteLength}`, name: name.split("/").pop() || name, size: bytes.byteLength, kind, bytes, location });
+      return true;
+    },
+  };
 }
 
-function inspectCfb(bytes: Uint8Array, source: string) {
+function inspectCfb(bytes: Uint8Array, source: string, parent?: string) {
   const findings: DocumentFinding[] = [];
   const entries: DocumentEntry[] = [];
-  const extracts: DocumentExtract[] = [];
+  const { extracts, add } = createExtraction();
   const cfb = CFB.parse(bytes, { type: "array" });
   cfb.FileIndex.forEach((entry, index) => {
-    const path = cfb.FullPaths[index] ?? entry.name;
+    const stream = cfb.FullPaths[index] ?? entry.name;
+    const path = parent ? `${parent} › ${stream}` : stream;
     if (entry.type !== 2 || !entry.content) return;
     const content = entry.content instanceof Uint8Array ? entry.content : new Uint8Array(entry.content);
-    const kind = /VBA|_VBA_PROJECT|dir$/i.test(path) ? "VBA stream" : /ObjectPool|Ole10Native|Package/i.test(path) ? "Embedded object stream" : "OLE stream";
+    const kind = /VBA|_VBA_PROJECT|dir$/i.test(stream) ? "VBA stream" : /ObjectPool|Ole10Native|Package/i.test(stream) ? "Embedded object stream" : "OLE stream";
     entries.push({ name: path, size: content.byteLength, kind });
     if (kind !== "OLE stream") {
       findings.push({ category: kind === "VBA stream" ? "macro" : "embedded", label: kind, detail: `${content.byteLength} bytes`, location: path });
-      addExtract(extracts, `${source}-${entry.name}.bin`, kind, content);
+      add(`${source}-${entry.name}.bin`, kind, content, path);
     }
   });
   return { findings, entries, extracts };
 }
 
 export function analyzeOoxml(bytes: Uint8Array, name: string): DocumentAnalysis {
+  const directory: UnzipFileInfo[] = [];
+  const counts = new Map<string, number>();
+  unzipSync(bytes, { filter: entry => {
+    directory.push(entry);
+    counts.set(entry.name, (counts.get(entry.name) ?? 0) + 1);
+    return false;
+  } });
+  const names = [...counts.keys()].sort();
+  if (!names.some(entry => entry.toLowerCase() === "[content_types].xml")) throw new Error("The ZIP file is not an OOXML package.");
+  const notes: string[] = [];
+  let omittedParts = 0;
+  let skippedXml = 0;
+  let retainedXml = 0;
+  let retainedObjects = 0;
+  const isMetadata = (path: string) => path === "docProps/core.xml" || path === "docProps/app.xml";
+  const isExtract = (kind: string) => kind === "VBA project" || kind === "Embedded object" || kind === "ActiveX";
   const files = unzipSync(bytes, {
-    filter: (entry) => entry.originalSize <= MAX_ENTRY_BYTES && !(entry.size > 0 && entry.originalSize / entry.size > 500 && entry.originalSize > 16 * 1024 * 1024)
+    filter: entry => {
+      const xml = isMetadata(entry.name) || /\.rels$/i.test(entry.name);
+      if (!xml && !isExtract(kindForEntry(entry.name))) return false;
+      const size = entry.originalSize;
+      const supported = counts.get(entry.name) === 1 && (entry.compression === 0 || entry.compression === 8)
+        && (entry.compression !== 0 || entry.size === size)
+        && !(entry.size > 0 && size > 16 * 1024 * 1024 && size / entry.size > 500);
+      if (xml) {
+        if (!supported || size > MAX_XML_ENTRY_BYTES || retainedXml + size > MAX_XML_BYTES) {
+          skippedXml++;
+          return false;
+        }
+        retainedXml += size;
+      } else {
+        if (!supported || size > MAX_ENTRY_BYTES || retainedObjects + size > MAX_EXTRACT_BYTES) {
+          omittedParts++;
+          return false;
+        }
+        retainedObjects += size;
+      }
+      return true;
+    }
   });
-  const names = Object.keys(files).sort();
-  if (!names.some((entry) => entry.toLowerCase() === "[content_types].xml")) throw new Error("The ZIP file is not an OOXML package.");
   const metadata: Array<[string, string]> = [];
   const findings: DocumentFinding[] = [];
-  const extracts: DocumentExtract[] = [];
-  const notes: string[] = [];
+  const { extracts, add } = createExtraction();
   const entriesExtra: DocumentEntry[] = [];
   const core = text(files["docProps/core.xml"]);
   const app = text(files["docProps/app.xml"]);
@@ -158,37 +216,45 @@ export function analyzeOoxml(bytes: Uint8Array, name: string): DocumentAnalysis 
   ];
   metadata.push(...metadataFields.filter((row) => row[1]));
 
-  for (const relationName of names.filter((entry) => entry.endsWith(".rels"))) {
+  for (const relationName of names.filter(entry => /\.rels$/i.test(entry))) {
     const xml = text(files[relationName]);
     for (const match of xml.matchAll(/<Relationship\b([^>]*)\/?\s*>/gi)) {
       const attrs = match[1];
-      const target = attrs.match(/\bTarget=(?:"([^"]*)"|'([^']*)')/i)?.slice(1).find(Boolean) ?? "";
-      const mode = attrs.match(/\bTargetMode=(?:"([^"]*)"|'([^']*)')/i)?.slice(1).find(Boolean) ?? "";
-      const type = attrs.match(/\bType=(?:"([^"]*)"|'([^']*)')/i)?.slice(1).find(Boolean)?.split("/").pop() ?? "relationship";
+      const target = attrs.match(/\bTarget\s*=\s*(?:"([^"]*)"|'([^']*)')/i)?.slice(1).find(Boolean) ?? "";
+      const mode = attrs.match(/\bTargetMode\s*=\s*(?:"([^"]*)"|'([^']*)')/i)?.slice(1).find(Boolean) ?? "";
+      const type = attrs.match(/\bType\s*=\s*(?:"([^"]*)"|'([^']*)')/i)?.slice(1).find(Boolean)?.split("/").pop() ?? "relationship";
       if (mode.toLowerCase() === "external" || /^(?:https?|file|ftp|mailto):/i.test(target)) findings.push({ category: "external", label: `External ${type}`, detail: decodeXml(target), location: relationName });
     }
   }
 
-  for (const entryName of names) {
+  const entries = directory.map(entry => ({ name: entry.name, size: entry.originalSize, kind: kindForEntry(entry.name) }))
+    .sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+  for (const { name: entryName, size, kind } of entries) {
+    if (!isExtract(kind)) continue;
+    const category = kind === "VBA project" ? "macro" : "embedded";
+    findings.push({ category, label: kind, detail: `${size} bytes`, location: entryName });
     const content = files[entryName];
-    const kind = kindForEntry(entryName);
-    if (kind === "VBA project" || kind === "Embedded object" || kind === "ActiveX") {
-      const category = kind === "VBA project" ? "macro" : "embedded";
-      findings.push({ category, label: kind, detail: `${content.byteLength} bytes`, location: entryName });
-      if (!addExtract(extracts, entryName, kind, content)) notes.push(`Not retained for extraction: ${entryName}`);
-      if (kind === "VBA project" || (kind === "Embedded object" && content[0] === 0xd0 && content[1] === 0xcf)) {
+    if (content) {
+      if (content.byteLength !== size || !add(entryName, kind, content, entryName)) {
+        omittedParts++;
+        continue;
+      }
+      if (kind === "VBA project" || (kind === "Embedded object" && isOle(content))) {
         try {
-          const nested = inspectCfb(content, entryName);
+          const nested = inspectCfb(content, entryName, entryName);
           findings.push(...nested.findings);
           nested.entries.forEach((entry) => entriesExtra.push(entry));
-          nested.extracts.forEach((extract) => addExtract(extracts, `${entryName}-${extract.name}`, extract.kind, extract.bytes));
+          nested.extracts.forEach(extract => {
+            if (!add(`${entryName}-${extract.name}`, extract.kind, extract.bytes, extract.location ?? entryName)) omittedParts++;
+          });
         } catch {
           notes.push(`Compound streams could not be enumerated: ${entryName}`);
         }
       }
     }
   }
-  const entries = names.map((entryName) => ({ name: entryName, size: files[entryName].byteLength, kind: kindForEntry(entryName) }));
+  if (skippedXml) notes.push(`XML parts not inspected due to size limits, unsupported compression, or duplicate paths: ${skippedXml}.`);
+  if (omittedParts) notes.push(`Embedded items not retained due to size limits, unsupported compression, or duplicate paths: ${omittedParts}.`);
   entries.push(...entriesExtra);
   return { name, size: bytes.byteLength, kind: "OOXML", subtype: ooxmlSubtype(names), metadata, findings, entries, extracts, pages: 0, revisions: 0, encrypted: names.some((entry) => /EncryptedPackage/i.test(entry)), notes };
 }

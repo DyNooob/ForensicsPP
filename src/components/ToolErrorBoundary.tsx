@@ -23,10 +23,13 @@ import React from "react";
 import { ReloadOutlined, WarningOutlined } from "@ant-design/icons";
 import { AButton } from "./ui";
 
-type ToolErrorBoundaryProps = {
+type ToolErrorBoundaryProps = ({
   title: string;
   detail: string;
   retryLabel: string;
+} | {
+  fallback: React.ReactNode;
+}) & {
   children: React.ReactNode;
 };
 
@@ -53,6 +56,7 @@ export class ToolErrorBoundary extends React.Component<ToolErrorBoundaryProps, T
 
   render() {
     if (!this.state.error) return this.props.children;
+    if ("fallback" in this.props) return this.props.fallback;
 
     return (
       <div className="tool-error-state" role="alert">

@@ -38,20 +38,19 @@ export type AndroidV4Verification = {
   present: boolean;
   verified: boolean;
   version: number | null;
-  complete: boolean;
+  complete: boolean | null;
   signatureAlgorithmId: number | null;
   signatureAlgorithm: string;
-  signatureVerified: boolean;
-  publicKeyMatchesCertificate: boolean;
-  rootHashVerified: boolean;
+  signatureVerified: boolean | null;
+  publicKeyMatchesCertificate: boolean | null;
+  rootHashVerified: boolean | null;
   treeVerified: boolean | null;
-  apkDigestMatchesV2V3: boolean;
-  certificateMatchesV2V3: boolean;
+  apkDigestMatchesV2V3: boolean | null;
+  certificateMatchesV2V3: boolean | null;
   certificateSha256: string;
   expectedRootHash: string;
   actualRootHash: string;
   errors: string[];
-  warnings: string[];
 };
 
 type HashingInfo = {
@@ -233,42 +232,47 @@ function bestApkDigest(apk: Uint8Array, certificate: Uint8Array) {
   return candidates[0] ?? null;
 }
 
-export async function verifyAndroidV4Idsig(apk: Uint8Array, idsig: Uint8Array): Promise<AndroidV4Verification> {
-  const errors: string[] = [];
-  const warnings: string[] = [];
-  const base: AndroidV4Verification = {
-    present: idsig.length > 0,
+export function createAndroidV4Verification(present: boolean): AndroidV4Verification {
+  return {
+    present,
     verified: false,
     version: null,
-    complete: false,
+    complete: null,
     signatureAlgorithmId: null,
     signatureAlgorithm: "--",
-    signatureVerified: false,
-    publicKeyMatchesCertificate: false,
-    rootHashVerified: false,
+    signatureVerified: null,
+    publicKeyMatchesCertificate: null,
+    rootHashVerified: null,
     treeVerified: null,
-    apkDigestMatchesV2V3: false,
-    certificateMatchesV2V3: false,
+    apkDigestMatchesV2V3: null,
+    certificateMatchesV2V3: null,
     certificateSha256: "",
     expectedRootHash: "",
     actualRootHash: "",
-    errors,
-    warnings
+    errors: []
   };
+}
+
+export async function verifyAndroidV4Idsig(apk: Uint8Array, idsig: Uint8Array): Promise<AndroidV4Verification> {
+  const base = createAndroidV4Verification(idsig.length > 0);
+  const { errors } = base;
   if (!idsig.length) { errors.push("The .idsig file is empty."); return base; }
   try {
     const cursor = { offset: 0 };
     const version = readI32(idsig, cursor);
     base.version = version;
+    if (version !== V4_CURRENT_VERSION) {
+      errors.push(`Unsupported APK Signature Scheme v4 format version ${version}; expected ${V4_CURRENT_VERSION}.`);
+      return base;
+    }
     const hashingBytes = readSized(idsig, cursor);
     const signingBytes = readSized(idsig, cursor);
     if (!hashingBytes || !signingBytes) throw new Error("V4 signature is missing hashing_info or signing_info.");
     const tree = readSized(idsig, cursor, true);
     if (cursor.offset !== idsig.length) throw new Error("V4 signature has trailing bytes after the optional Merkle tree.");
-    base.complete = Boolean(tree?.length);
-    if (version !== V4_CURRENT_VERSION) errors.push(`Unsupported APK Signature Scheme v4 format version ${version}; expected ${V4_CURRENT_VERSION}.`);
     const hashing = parseHashingInfo(hashingBytes);
     const signing = parseSigningInfo(signingBytes);
+    base.complete = Boolean(tree?.length);
     base.signatureAlgorithmId = signing.signatureAlgorithmId;
     base.signatureAlgorithm = getApkSignatureAlgorithmName(signing.signatureAlgorithmId);
     base.certificateSha256 = signing.certificate.length ? await certSha256(signing.certificate) : "";
@@ -278,7 +282,7 @@ export async function verifyAndroidV4Idsig(apk: Uint8Array, idsig: Uint8Array): 
     if (hashing.rawRootHash.length !== 32) errors.push(`V4 root hash has ${hashing.rawRootHash.length} bytes; SHA-256 requires 32.`);
 
     const certSpki = signing.certificate.length ? getCertificateSpki(signing.certificate) : null;
-    base.publicKeyMatchesCertificate = Boolean(certSpki && equal(certSpki, signing.publicKey));
+    base.publicKeyMatchesCertificate = certSpki ? equal(certSpki, signing.publicKey) : null;
     if (!certSpki) errors.push("V4 X.509 certificate SubjectPublicKeyInfo could not be parsed.");
     else if (!base.publicKeyMatchesCertificate) errors.push("V4 public key does not match the X.509 certificate public key.");
 
@@ -291,9 +295,11 @@ export async function verifyAndroidV4Idsig(apk: Uint8Array, idsig: Uint8Array): 
       }
     }
 
-    if (hashing.hashAlgorithm === V4_HASH_SHA256 && hashing.log2BlockSize === V4_LOG2_BLOCK_SIZE && hashing.rawRootHash.length === 32) {
-      const calculated = await buildAndroidV4VerityTree(apk, hashing.salt.slice());
+    if (hashing.hashAlgorithm === V4_HASH_SHA256 && hashing.rawRootHash.length === 32) {
       base.expectedRootHash = hex(hashing.rawRootHash);
+    }
+    if (base.expectedRootHash && hashing.log2BlockSize === V4_LOG2_BLOCK_SIZE && hashing.salt.length <= 32) {
+      const calculated = await buildAndroidV4VerityTree(apk, hashing.salt);
       base.actualRootHash = hex(calculated.rootHash);
       base.rootHashVerified = equal(hashing.rawRootHash, calculated.rootHash);
       if (!base.rootHashVerified) errors.push("V4 Merkle-tree root hash does not match the APK bytes.");
@@ -316,8 +322,9 @@ export async function verifyAndroidV4Idsig(apk: Uint8Array, idsig: Uint8Array): 
       errors.push(`V4 v2/v3 cross-check failed: ${error instanceof Error ? error.message : String(error)}`);
     }
 
-    if (!tree?.length) warnings.push("This is a stripped v4 .idsig: the Merkle tree is absent and was recalculated from the APK.");
-    base.verified = base.signatureVerified && base.publicKeyMatchesCertificate && base.rootHashVerified && (base.treeVerified !== false) && base.apkDigestMatchesV2V3 && base.certificateMatchesV2V3 && !errors.length;
+    base.verified = [base.signatureVerified, base.publicKeyMatchesCertificate, base.rootHashVerified,
+      base.apkDigestMatchesV2V3, base.certificateMatchesV2V3].every((check) => check === true)
+      && (!base.complete || base.treeVerified === true) && errors.length === 0;
     return base;
   } catch (error) {
     errors.push(error instanceof Error ? error.message : String(error));

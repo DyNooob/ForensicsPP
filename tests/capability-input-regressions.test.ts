@@ -20,6 +20,7 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { deflateSync, gzipSync } from "node:zlib";
 import initSqlJs from "sql.js";
 import { runSqliteQuery } from "../src/features/sqlite/analyzer";
 import { launchTarget } from "../src/core/launchTarget";
@@ -27,8 +28,11 @@ import { analyzeRegex } from "../src/features/regex/analyzer";
 import { parseTimelineTimestamp, parseTimestampCandidates, parseTimestampRows, timestampCandidateRows } from "../src/features/timestamp/analyzer";
 import { analyzeValue, baseRowsToCsv, convertBaseBatch, MAX_BASE_CONVERT_DIGITS, MAX_BASE_CONVERT_INPUT_CHARS, MAX_BASE_CONVERT_ROWS } from "../src/features/baseconvert/analyzer";
 import { parseHttpMessage } from "../src/tools/HttpTool";
+import { reconcileHttpEditorText } from "../src/features/http/analyzer";
+import { decodeHttpContent, httpContentDecodingAvailable, HttpDecodedSizeError } from "../src/features/http/contentCoding";
 import { analyzeUuid, analyzeUuidBatch, compareUuidTime, MAX_UUID_INPUT_CHARS, randomUuid, uuidAnalysesToCsv } from "../src/features/uuid/analyzer";
-import { parseUrlInput, sortUrlQuery } from "../src/utils/url";
+import { defangUrl, parseUrlInput, readUrlQuery, sortUrlQuery } from "../src/utils/url";
+import { filterUrlParameters, indexUrlParameters, urlParametersToCsv } from "../src/features/url/queryResults";
 
 describe("tool input regressions", () => {
   it("keeps HTTP body line endings and counts UTF-8 bytes", () => {
@@ -60,6 +64,14 @@ describe("tool input regressions", () => {
     });
   });
 
+  it("keeps unchanged CRLF, LF and CR through edits made in a native textarea", () => {
+    const original = "GET / HTTP/1.1\r\nHost: example.test\nX-Note: before\r\n\r\nhello\rworld";
+    expect(reconcileHttpEditorText(original, original.replace(/\r\n?/g, "\n").replace("before", "after")))
+      .toBe(original.replace("before", "after"));
+    expect(reconcileHttpEditorText("one\r\ntwo", "one\ntwo\nthree")).toBe("one\r\ntwo\r\nthree");
+    expect(reconcileHttpEditorText("one\rX\ntwo", "one\n\ntwo")).toBe("one\r\n\ntwo");
+  });
+
   it("uses the original method for HEAD and CONNECT response framing", () => {
     const response = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n";
     expect(parseHttpMessage(response, "HEAD")).toMatchObject({ body: "", expectedBodyLength: null, lengthStatus: "bodyless" });
@@ -84,8 +96,29 @@ describe("tool input regressions", () => {
       trailingData: "other data", trailingBytes: 10
     });
     expect(message.headers.map(({ name }) => name)).toEqual(["Transfer-Encoding"]);
+    expect(Buffer.from(message.wireBody ?? [])).toEqual(Buffer.from(wire));
     expect(parseHttpMessage(head + "0\r\n\r\n")).toMatchObject({ bodyBytes: 0, wireBodyBytes: 5, lengthStatus: "chunked-complete" });
     expect(parseHttpMessage(head + wire, "HEAD").lengthStatus).toBe("unexpected-data");
+  });
+
+  it("locates duplicate and folded fields in text and byte sources", () => {
+    const folded = "X-Sample:\tfirst\r\n continued \t";
+    const emptyField = "X-Sample: ";
+    const trailer = "X-Details:\t结果 ";
+    const wire = `HTTP/1.1 200 OK\r\nX-Notes: 中🙂\n${folded}\r\n${emptyField}\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n中\r\n0\r\n${trailer}\r\n\r\n`;
+    const bytes = Buffer.from(wire);
+    const textMessage = parseHttpMessage(wire);
+    const binaryMessage = parseHttpMessage(bytes);
+    for (const [message, source] of [[textMessage, wire], [binaryMessage, bytes]] as const) {
+      const matches = message.headers.filter(row => row.name === "X-Sample");
+      expect(matches.map(row => row.value)).toEqual(["first continued", ""]);
+      expect(matches.map(row => source.slice(row.start, row.end).toString())).toEqual([folded, emptyField]);
+      expect(message.trailers).toHaveLength(1);
+      expect(source.slice(message.trailers[0].start, message.trailers[0].end).toString()).toBe(trailer);
+    }
+    const invalidUtf8 = Buffer.concat([Buffer.from("HTTP/1.1 200 OK\r\nX-Bytes: "), Buffer.of(0xff), Buffer.from("\r\n\r\n")]);
+    const [field] = parseHttpMessage(invalidUtf8).headers;
+    expect(invalidUtf8.subarray(field.start, field.end)).toEqual(Buffer.concat([Buffer.from("X-Bytes: "), Buffer.of(0xff)]));
   });
 
   it("keeps exact binary bytes and decodes a UTF-8 character split across chunks of an imported file", () => {
@@ -101,6 +134,18 @@ describe("tool input regressions", () => {
     const fixedLength = parseHttpMessage(Buffer.concat([Buffer.from("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n"), body]));
     expect(fixedLength.lengthStatus).toBe("match");
     expect([...fixedLength.payload.bytes]).toEqual(bytes);
+  });
+
+  it("uses a declared charset for imported body bytes and preserves the original payload", () => {
+    const header = 'HTTP/1.1 200 OK\r\nContent-Type: text/plain; note="x; charset=utf-8"; CHARSET="windows-1252"\r\nContent-Length: 6\r\n\r\n';
+    const bytes = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x20, 0x80]);
+    const message = parseHttpMessage(Buffer.concat([Buffer.from(header), bytes]));
+    expect(message).toMatchObject({ contentCharset: "windows-1252", body: "café €", bodyBytes: 6, lengthStatus: "match" });
+    expect(Buffer.from(message.payload.bytes)).toEqual(bytes);
+    expect(parseHttpMessage(header + "café").body).toBe("café");
+    expect(parseHttpMessage(Buffer.concat([Buffer.from(header.replace("windows-1252", "iso-8859-1")), bytes])).payload.text).toBeNull();
+    expect(parseHttpMessage(Buffer.concat([Buffer.from(header.replace("windows-1252", "unknown-codec")), bytes])).payload)
+      .toMatchObject({ text: null, charset: "unknown-codec" });
   });
 
   it("keeps truncated and malformed chunk data available in its original form", () => {
@@ -124,11 +169,113 @@ describe("tool input regressions", () => {
     ]);
   });
 
+  it("keeps Content-Encoding order and decompresses in reverse while retaining the captured data", async () => {
+    const body = Buffer.from("正文\r\nwith exact line endings");
+    const compressed = deflateSync(gzipSync(body));
+    const head = Buffer.from(`HTTP/1.1 200 OK\r\nContent-Encoding: x-gzip, identity\r\nContent-Encoding: deflate\r\nContent-Length: ${compressed.length}\r\n\r\n`);
+    const parsed = parseHttpMessage(Buffer.concat([head, compressed]));
+    expect(parsed.contentCodings).toEqual(["x-gzip", "deflate"]);
+    expect(Buffer.from(await decodeHttpContent(parsed.payload.bytes, parsed.contentCodings, new AbortController().signal))).toEqual(body);
+    expect(Buffer.from(parsed.payload.bytes)).toEqual(compressed);
+    expect(httpContentDecodingAvailable(["br"])).toBe(false);
+  });
+
+  it("reports damaged content, cancellation, and output beyond the preview limit", async () => {
+    const valid = gzipSync(Buffer.from("complete"));
+    const signal = new AbortController().signal;
+    await expect(decodeHttpContent(valid.subarray(0, valid.length - 2), ["gzip"], signal)).rejects.toThrow();
+    await expect(decodeHttpContent(valid, ["gzip"], AbortSignal.abort())).rejects.toMatchObject({ name: "AbortError" });
+    const large = gzipSync(Buffer.alloc(32 * 1024 * 1024 + 1, 0x41));
+    await expect(decodeHttpContent(large, ["gzip"], signal)).rejects.toBeInstanceOf(HttpDecodedSizeError);
+  });
+
   it("refangs the authority and preserves the spelling and order of duplicate query values", () => {
     const url = parseUrlInput("hxxps[:]//example[.]org/a[.]b?q=%20&a=%2B&a=+&empty");
     expect(url.pathname).toBe("/a[.]b");
     expect(sortUrlQuery(url)).toBe("https://example.org/a[.]b?a=%2B&a=+&empty&q=%20");
     expect(parseUrlInput("https://example.org/x[:]y").pathname).toBe("/x[:]y");
+  });
+
+  it("preserves query spelling, separators, and the distinction between missing and empty values", () => {
+    const query = readUrlQuery(parseUrlInput("https://example.org/p?name=A+B&%6Eame=A%2BB&flag&flag=&=value&&q=a=b#fragment?unrelated"));
+    expect(query.raw).toBe("name=A+B&%6Eame=A%2BB&flag&flag=&=value&&q=a=b");
+    expect(query.fields.map(({ position, kind, encoded, percent, form }) =>
+      [position, kind, encoded.name, encoded.value, percent.value, form.value])).toEqual([
+      [1, "pair", "name", "A+B", "A+B", "A B"],
+      [2, "pair", "%6Eame", "A%2BB", "A+B", "A+B"],
+      [3, "flag", "flag", null, null, null],
+      [4, "pair", "flag", "", "", ""],
+      [5, "pair", "", "value", "value", "value"],
+      [6, "separator", "", null, null, null],
+      [7, "pair", "q", "a=b", "a=b", "a=b"],
+    ]);
+    const formRows = indexUrlParameters(query.fields, "form");
+    const encodedRows = indexUrlParameters(query.fields, "encoded");
+    expect(filterUrlParameters(formRows, "", "repeated").map(({ position }) => position)).toEqual([1, 2, 3, 4]);
+    expect(filterUrlParameters(encodedRows, "", "repeated").map(({ position }) => position)).toEqual([3, 4]);
+    expect(filterUrlParameters(formRows, "", "empty").map(({ position }) => position)).toEqual([3, 4, 6]);
+    expect(readUrlQuery(new URL("https://example.org/?#top"))).toMatchObject({ present: true, raw: "", fields: [] });
+    expect(readUrlQuery(new URL("https://example.org/#?elsewhere"))).toMatchObject({ present: false, raw: "", fields: [] });
+    expect(readUrlQuery(new URL("https://example.org/?a&&b"), 2)).toMatchObject({ exceedsLimit: true, raw: "a&&b", fields: [] });
+  });
+
+  it("reports malformed escapes and UTF-8 while retaining exact query text and protecting spreadsheet cells", () => {
+    const query = readUrlQuery(new URL("https://example.org/?z=%FF%2B%G0&valid=%EF%BB%BF&safe=%3D2%2B2&raw=%20"));
+    expect(query.fields[0]).toMatchObject({ segment: "z=%FF%2B%G0", problems: ["malformed-percent", "invalid-utf8"],
+      percent: { value: "�+%G0" }, form: { value: "�+%G0" } });
+    expect(query.fields[1].percent.value).toBe("\uFEFF");
+    const rows = indexUrlParameters(query.fields, "form");
+    expect(filterUrlParameters(rows, "%FF", "encoding").map(({ position }) => position)).toEqual([1]);
+    expect(filterUrlParameters(rows, "�+%G0", "all").map(({ position }) => position)).toEqual([1]);
+    expect(urlParametersToCsv([rows[2]], "form")).toContain("3,pair,form,safe,'=2+2,safe=%3D2%2B2,1,");
+  });
+
+  it("sorts encoded query segments stably around empty slots", () => {
+    expect(sortUrlQuery(new URL("https://example.org/?z&&a=%2B&a=+&#keep")))
+      .toBe("https://example.org/?a=%2B&&a=+&z&#keep");
+    expect(sortUrlQuery(new URL("https://example.org/?z=2&?literal=1#keep")))
+      .toBe("https://example.org/??literal=1&z=2#keep");
+    expect(sortUrlQuery(new URL("https://example.org/?#"))).toBe("https://example.org/?#");
+  });
+
+  it("can inspect literal query spelling before browser serialization", () => {
+    const input = "https://example.org/?z=中 文'&&a=A+B&a=%2b#top?ignored";
+    const url = parseUrlInput(input);
+    const original = readUrlQuery(input);
+    expect(original.fields.map(field => field.segment)).toEqual(["z=中 文'", "", "a=A+B", "a=%2b"]);
+    expect(original.fields[0].encoded.value).toBe("中 文'");
+    expect(readUrlQuery(url).fields[0].encoded.value).toBe("%E4%B8%AD%20%E6%96%87%27");
+    expect(sortUrlQuery(url, original)).toBe("https://example.org/?a=A+B&&a=%2b&z=%E4%B8%AD%20%E6%96%87%27#top?ignored");
+  });
+
+  it("parses and defangs explicit non-authority URI schemes while retaining bare host input", () => {
+    const mail = parseUrlInput("mailto:reviewer@example.test?subject=A+B");
+    expect(mail).toMatchObject({ protocol: "mailto:", hostname: "", pathname: "reviewer@example.test" });
+    expect(defangUrl(mail)).toBe("mailto[:]reviewer@example.test?subject=A+B");
+    expect(parseUrlInput(defangUrl(mail)).href).toBe(mail.href);
+    expect(parseUrlInput("urn:example:case").href).toBe("urn:example:case");
+    expect(parseUrlInput("localhost:8080/path").href).toBe("https://localhost:8080/path");
+  });
+
+  it("round-trips defanged URLs without rewriting credentials or URL data", () => {
+    const source = parseUrlInput("https://user[.]name:pass.word@evidence.example:8443/archive.tar.gz?q=a.b&x=one%2Etwo#page.2");
+    const defanged = defangUrl(source);
+    expect(defanged).toBe("hxxps://user%5B.%5Dname:pass.word@evidence[.]example:8443/archive.tar.gz?q=a.b&x=one%2Etwo#page.2");
+    expect(parseUrlInput(defanged).href).toBe(source.href);
+    const ftp = parseUrlInput("ftp://192.0.2.10/archive.tar.gz");
+    expect(defangUrl(ftp)).toBe("ftp[:]//192[.]0[.]2[.]10/archive.tar.gz");
+    expect(parseUrlInput(defangUrl(ftp)).href).toBe(ftp.href);
+    expect(parseUrlInput("../folder[.]name/file", defanged).href)
+      .toBe("https://user%5B.%5Dname:pass.word@evidence.example:8443/folder[.]name/file");
+    expect(parseUrlInput("//other[.]example/path[.]name", defanged).href).toBe("https://other.example/path[.]name");
+  });
+
+  it("rejects raw delimiters that URL construction would silently remove", () => {
+    for (const text of ["https://example.org/a\nhttps://other.example/b", "https://exa\tmple.org/path", "https://example.org/a\rb"]) {
+      expect(() => parseUrlInput(text)).toThrow(/line breaks and tabs/);
+    }
+    expect(() => parseUrlInput("path", "https://exam\nple.org/")).toThrow(/line breaks and tabs/);
+    expect(parseUrlInput(" \r\n https://example.org/a%0Ab \n").href).toBe("https://example.org/a%0Ab");
   });
 
   it("routes recognizable encodings and UUIDs from the workbench", () => {
@@ -192,9 +339,43 @@ describe("tool input regressions", () => {
     });
     const invalid = result.items![1];
     expect(invalid).toMatchObject({ valid: false, input: "=1+2" });
-    expect(uuidAnalysesToCsv([{ index: 1, item: invalid }])).toMatch(/^'=1\+2,false,.*?,2,,,$/m);
+    const csv = uuidAnalysesToCsv([{ index: 1, item: invalid }]);
+    expect(csv).toContain("source_encoding,line,column,start_utf16,end_utf16");
+    expect(csv).toMatch(/^'=1\+2,false,.*?,2,,,,text,2,1,\d+,\d+$/m);
     expect(analyzeUuidBatch(`${uuid}\n`.repeat(10_001))).toEqual({ error: "row-limit" });
     expect(analyzeUuidBatch("x".repeat(MAX_UUID_INPUT_CHARS + 1))).toEqual({ error: "input-limit" });
+  });
+
+  it("separates strict validation from log extraction and maps every accepted entry to the source", () => {
+    const uuid = "00112233-4455-4677-8899-aabbccddeeff";
+    const wrapped = `URN:UUID:{${uuid.toUpperCase()}}`;
+    const source = `💬 [${wrapped}] malformed\r\n  ${uuid},\tBAD; {${uuid}}\r\n`;
+    const strict = analyzeUuidBatch(source, "list");
+    expect(strict.items?.map(({ valid }) => valid)).toEqual([false, true, false, true]);
+    const extracted = analyzeUuidBatch(source, "extract");
+    expect(extracted).toMatchObject({ duplicateGroups: 1 });
+    expect(extracted.items?.map(({ input, occurrences }) => [input, occurrences])).toEqual([[wrapped, 3], [uuid, 3], [`{${uuid}}`, 3]]);
+    for (const item of extracted.items ?? []) expect(source.slice(item.source!.start, item.source!.end)).toBe(item.input);
+    expect(extracted.items?.[0].source).toMatchObject({ line: 1, column: 5, encoding: "text" });
+    expect(strict.items?.[2].source).toMatchObject({ line: 2, column: 41 });
+    expect(analyzeUuidBatch("no valid UUID here", "extract")).toEqual({ items: [], duplicateGroups: 0 });
+  });
+
+  it("decodes 16-byte RFC and Windows GUID input without reversing the trailing bytes", () => {
+    const uuid = "00112233-4455-4677-8899-aabbccddeeff";
+    const bytes = "00 11 22 33 44 55 46 77 88 99 AA BB CC DD EE FF";
+    const guidBytes = "33 22 11 00 55 44 77 46 88 99 AA BB CC DD EE FF";
+    expect(analyzeUuid(bytes, "rfc-bytes")).toMatchObject({ normalized: uuid, version: "v4 random", guidBytes });
+    const batch = analyzeUuidBatch(`${guidBytes}\n${guidBytes.replaceAll(" ", "")}\nAA BB`, "guid-bytes");
+    expect(batch).toMatchObject({ duplicateGroups: 1 });
+    expect(batch.items?.[0]).toMatchObject({ normalized: uuid, bytes, occurrences: 2, source: { encoding: "guid-bytes" } });
+    expect(batch.items?.[1]).toMatchObject({ normalized: uuid, bytes, occurrences: 2 });
+    expect(batch.items?.[2]).toMatchObject({ valid: false, source: { line: 3 } });
+    const timed = analyzeUuidBatch("E2 22 7F 01 B0 79 C3 7C 98 C4 DC 0C 0C 07 39 8F", "guid-bytes");
+    expect(timed.items?.[0]).toMatchObject({ normalized: "017f22e2-79b0-7cc3-98c4-dc0c0c07398f", timestamp: "2022-02-22T19:22:22.000Z" });
+    const csv = uuidAnalysesToCsv(timed.items!.map((item, index) => ({ index, item })));
+    expect(csv).toContain("clock_sequence,rand_a,rand_b");
+    expect(csv).toContain(",guid-bytes,1,1,0,47");
   });
 
   it("generates random v4 and timestamped v7 with the intended variant", () => {
@@ -219,7 +400,48 @@ describe("tool input regressions", () => {
     expect(analyzeValue("1__2", 10).error).toBe("invalid");
     expect(analyzeValue("01000001 01000010", 10)).toMatchObject({ ascii: "AB", method: "binary-bytes" });
     expect(analyzeValue("01 : 02 - 03", 10)).toMatchObject({ bytesBE: "01 02 03", bytesLE: "03 02 01" });
+    expect(analyzeValue("0B 1F", 16)).toMatchObject({ method: "hex-bytes", bytesBE: "0B 1F", decimal: "2847" });
     expect(analyzeValue("1".repeat(4097), 2).error).toBeTruthy();
+  });
+
+  it("interprets compact byte sequences in either order and retains the original ASCII", () => {
+    const options = { byteOrder: "little", outputRadix: 36 } as const;
+    expect(analyzeValue("0x41424344", 10, "hex-bytes", 0, options)).toMatchObject({
+      decimal: "1145258561", bytesBE: "44 43 42 41", bytesLE: "41 42 43 44", ascii: "DCBA",
+      inputBytes: { order: "little", bits: 32, signed: false, hex: "41 42 43 44", ascii: "ABCD" },
+      customOutput: { radix: 36, value: (0x44434241n).toString(36).toUpperCase() },
+    });
+    expect(analyzeValue("0100000101000010", 16, "binary-bytes", 0, options)).toMatchObject({
+      decimal: "16961", bytesBE: "42 41", bytesLE: "41 42", inputBytes: { ascii: "AB", bits: 16 },
+    });
+    expect(analyzeValue("00 0F", 16, "auto", 0, options)).toMatchObject({ decimal: "3840", bytesBE: "0F 00", bytesLE: "00 0F" });
+    expect(analyzeValue("AB1", 16, "hex-bytes")).toMatchObject({ error: "byte-length" });
+    expect(analyzeValue("01000001 10", 2, "binary-bytes")).toMatchObject({ error: "byte-length" });
+    expect(analyzeValue("0xAB1", 16, "auto", 0, options)).toMatchObject({ decimal: "2737", bytesBE: "0A B1", method: "prefix" });
+  });
+
+  it("decodes signed byte input at its source width before applying any widening or overflow checks", () => {
+    const signed = { byteOrder: "little", signedBytes: true } as const;
+    expect(analyzeValue("7F FF", 16, "hex-bytes", 0, signed)).toMatchObject({
+      decimal: "-129", width: 16, bytesBE: "FF 7F", bytesLE: "7F FF", signedWidth: "-129", unsignedWidth: "65407",
+    });
+    expect(analyzeValue("7F FF", 16, "hex-bytes", 32, signed)).toMatchObject({
+      decimal: "-129", bytesBE: "FF FF FF 7F", signedWidth: "-129", inputBytes: { bits: 16, signed: true },
+    });
+    expect(analyzeValue("7F FF", 16, "hex-bytes", 8, signed)).toMatchObject({ decimal: "-129", bytesBE: "", widthError: true });
+    expect(analyzeValue("+FF", 16, "hex-bytes", 0, signed)).toMatchObject({ decimal: "255", inputBytes: { signed: false } });
+    expect(analyzeValue("00 00 80", 16, "hex-bytes", 0, signed)).toMatchObject({ decimal: "-8388608", width: 24, bytesBE: "80 00 00" });
+  });
+
+  it("tracks trimmed source ranges and exports byte interpretation with the selected output radix", () => {
+    const input = " \r\n 01:80,\t FF FF  \n";
+    const result = convertBaseBatch(input, { mode: "hex-bytes", fallbackBase: 10, width: 0, byteOrder: "little", signedBytes: true, outputRadix: 3 });
+    expect(result.rows?.map(({ input }) => input)).toEqual(["01:80", "FF FF"]);
+    if (!result.rows) throw new Error("Expected analyzed rows");
+    expect(result.inputRanges.map(({ start, end }) => input.slice(start, end))).toEqual(["01:80", "FF FF"]);
+    const csv = baseRowsToCsv(result.rows.map((row, index) => ({ index, row })));
+    expect(csv.split("\n")[0]).toContain("input_byte_order,input_bits,signed_input_bytes,input_bytes,input_ascii,output_radix,custom_output");
+    expect(csv).toContain(`little,16,true,01 80,..,3,${(-32767n).toString(3)}`);
   });
 
   it("uses exact integers across every supported radix and handles the maximum digit count", () => {

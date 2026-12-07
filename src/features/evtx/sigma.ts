@@ -40,8 +40,11 @@ export type SigmaMatch = {
   ruleId: string;
   level: string;
   tags: string[];
-  event: EvtxEvent;
+  eventIndex: number;
 };
+
+export type SigmaEvent = Pick<EvtxEvent,
+  "eventId" | "recordId" | "provider" | "channel" | "computer" | "level" | "levelName" | "userId" | "processId" | "threadId" | "data">;
 
 export type SigmaParseResult = {
   rules: SigmaRule[];
@@ -131,7 +134,7 @@ export function parseSigmaRules(yamlText: string): SigmaParseResult {
   return { rules, errors };
 }
 
-function fieldValue(event: EvtxEvent, field: string) {
+function fieldValue(event: SigmaEvent, field: string) {
   const aliases: Record<string, unknown> = {
     EventID: event.eventId,
     EventRecordID: event.recordId,
@@ -183,7 +186,7 @@ function matchScalar(actual: unknown, expected: SigmaScalar, modifiers: string[]
   return lower === target;
 }
 
-function matchMap(event: EvtxEvent, selection: Record<string, SigmaScalar | SigmaScalar[]>) {
+function matchMap(event: SigmaEvent, selection: Record<string, SigmaScalar | SigmaScalar[]>) {
   return Object.entries(selection).every(([fieldExpression, expected]) => {
     const [field, ...rawModifiers] = fieldExpression.split("|");
     const modifiers = rawModifiers.map((modifier) => modifier.toLowerCase());
@@ -193,7 +196,7 @@ function matchMap(event: EvtxEvent, selection: Record<string, SigmaScalar | Sigm
   });
 }
 
-function matchSelection(event: EvtxEvent, selection: SigmaSelection) {
+function matchSelection(event: SigmaEvent, selection: SigmaSelection) {
   if (object(selection)) return matchMap(event, selection as Record<string, SigmaScalar | SigmaScalar[]>);
   if (Array.isArray(selection)) return selection.some((item) => object(item)
     ? matchMap(event, item as Record<string, SigmaScalar | SigmaScalar[]>)
@@ -251,7 +254,7 @@ function evaluateCondition(condition: string, selectionResults: Record<string, b
   return result;
 }
 
-function logsourceMatches(rule: SigmaRule, event: EvtxEvent) {
+function logsourceMatches(rule: SigmaRule, event: SigmaEvent) {
   const service = rule.logsource.service?.toLowerCase();
   const product = rule.logsource.product?.toLowerCase();
   if (product && product !== "windows") return false;
@@ -267,17 +270,17 @@ function logsourceMatches(rule: SigmaRule, event: EvtxEvent) {
   return (aliases[service] ?? [service]).some((value) => channel === value || channel.includes(value));
 }
 
-export function runSigmaRules(events: EvtxEvent[], rules: SigmaRule[], maxMatches = 10_000) {
+export function runSigmaRules(events: SigmaEvent[], rules: SigmaRule[], maxMatches = 10_000) {
   const matches: SigmaMatch[] = [];
   const errors: string[] = [];
   outer:
   for (const rule of rules) {
     try {
-      for (const event of events) {
+      for (const [eventIndex, event] of events.entries()) {
         if (!logsourceMatches(rule, event)) continue;
         const results = Object.fromEntries(Object.entries(rule.selections).map(([name, selection]) => [name, matchSelection(event, selection)]));
         if (evaluateCondition(rule.condition, results)) {
-          matches.push({ ruleTitle: rule.title, ruleId: rule.id, level: rule.level, tags: rule.tags, event });
+          matches.push({ ruleTitle: rule.title, ruleId: rule.id, level: rule.level, tags: rule.tags, eventIndex });
           if (matches.length >= maxMatches) break outer;
         }
       }
@@ -285,5 +288,5 @@ export function runSigmaRules(events: EvtxEvent[], rules: SigmaRule[], maxMatche
       errors.push(`${rule.title}: ${caught instanceof Error ? caught.message : String(caught)}`);
     }
   }
-  return { matches, errors };
+  return { matches, errors, limitReached: matches.length >= maxMatches };
 }

@@ -21,6 +21,7 @@
 
 import React from "react";
 import {
+  getEvidenceInboxCount,
   getEvidenceInboxSnapshot,
   subscribeEvidenceInbox,
   type EvidenceInboxItem
@@ -39,4 +40,8 @@ export type EvidenceInboxState = {
 export function useEvidenceInbox(): EvidenceInboxState {
   const items = React.useSyncExternalStore(subscribeEvidenceInbox, getEvidenceInboxSnapshot, getEvidenceInboxSnapshot);
   return React.useMemo(() => ({ items, count: items.length }), [items]);
+}
+
+export function useEvidenceInboxCount() {
+  return React.useSyncExternalStore(subscribeEvidenceInbox, getEvidenceInboxCount, getEvidenceInboxCount);
 }

@@ -69,6 +69,16 @@ describe("workbench input routing", () => {
     expect(launchTarget(input)).toBe("urltool");
     expect(parseUrlInput(input).href).toBe("https://example.org/case?id=42");
   });
+  it("keeps a log or list beginning with a URL in IOC extraction", () => {
+    const single = "https://example.org/report.txt?id=abc.def#part.2";
+    expect(launchTarget(single)).toBe("urltool");
+    expect(launchTarget(`\r\n ${single} \r\n`)).toBe("urltool");
+    expect(launchTarget("//example.org/report.txt")).toBe("urltool");
+    expect(launchTarget("example{.}org/report.txt")).toBe("urltool");
+    for (const content of ["\nhttps://other.example/index.txt", "\r\nINFO case complete", " observed in input", "\tseen"]) {
+      expect(recommendTextLaunch(single + content)).toEqual({ tool: "ioc" });
+    }
+  });
   it("bounds automatic detection without losing the large input's intended tool", () => {
     expect(launchTarget('{"data":"' + "x".repeat(100000) + '"}')).toBe("json");
     expect(launchTarget("x".repeat(100000))).toBe("ioc");
@@ -86,6 +96,46 @@ describe("tool discovery", () => {
     expect(find("ＪＳＯＮ  minify")[0]).toBe("json");
     expect(find("凯撒")[0]).toBe("codec");
     expect(find("JSON nonexistent-token")).toEqual([]);
+  });
+  it("finds established route aliases by slug and pasted relative path", () => {
+    const best = (query: string) => searchTools(visibleTools, query)[0]?.id;
+    expect(best("APK-SIGNATURE-ANALYZER")).toBe("android");
+    expect(best("/tools/sqlite-wal-recovery/")).toBe("sqlite");
+    expect(best("event-logs")).toBe("evtx");
+    expect(best("timeline")).toBe("timeline");
+  });
+  it("finds tools from pasted file names and paths, with input-specific ranking", () => {
+    const fileTypes = [
+      ["Session (1).PCAPNG", "pcap"],
+      [String.raw`"C:\Cases\2026 December\NTUSER.DAT"`, "registry"],
+      [String.raw`\\archive\cases\123\Login Data`, "browserartifacts"],
+      ["/cases/places.sqlite", "browserartifacts"],
+      ["/tmp/case.sqlite3-shm", "sqlite"],
+      ["case.db-wal", "sqlite"],
+      ["file:///tmp/cases/Case%20Notes.jsonl", "json"],
+      ["case.eml", "email"], ["dump.sql", "sql"], ["access.log", "timeline"],
+      ["capture.http", "http"], ["report.xlsm", "documentforensics"],
+      ["table.tsv", "sqlite"], ["$MFT", "windows"],
+    ];
+    const find = (query: string) => searchTools(visibleTools, query).map(tool => tool.id);
+    for (const [query, id] of fileTypes) expect(find(query)[0], query).toBe(id);
+    expect(find("app.apk").slice(0, 2)).toEqual(["android", "archive"]);
+    expect(find("places.sqlite").slice(0, 2)).toEqual(["browserartifacts", "sqlite"]);
+    expect(find("export.csv")).toEqual(["sqlite", "timeline"]);
+    expect(find("dump.unknown-extension")).toEqual([]);
+    expect(find("192.0.2.1")).toEqual([]);
+  });
+
+  it("handles complete workbench links, offline hashes and punctuation in combined terms", () => {
+    const find = (query: string) => searchTools(visibleTools, query).map(tool => tool.id);
+    expect(find("https://46pp.com/tools/sqlite-wal-recovery/?lang=zh")).toEqual(["sqlite"]);
+    expect(find("file:///portable/index.html#png")).toEqual(["image"]);
+    expect(find("/tools/sqlite-wal-recovery?lang=zh#json")).toEqual(["sqlite"]);
+    expect(find("#png")).toEqual(["image"]);
+    expect(find("https://example.org/tools/sqlite-wal-recovery/")).toEqual([]);
+    expect(find("https://example.org/file.pdf")).toEqual([]);
+    expect(find("/tools/missing?format=json#json")).toEqual([]);
+    expect(find("hash，sha256")[0]).toBe("hash");
   });
   it("provides help for every visible tool beyond the launcher", () => {
     expect(visibleTools.filter((tool) => tool.id !== "home" && (!tool.help?.zh || !tool.help.en))).toEqual([]);

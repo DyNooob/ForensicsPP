@@ -7,7 +7,7 @@
 
 Forensics++ 将 **36 个工作台** 集中在一个静态 Web 应用中，覆盖图片、文件、数据库、日志、邮件、网络、系统痕迹和文本转换。核心分析在当前浏览器中执行，无需 Forensics++ 分析后端；已实现的重型任务由 Web Worker 承载。界面支持简体中文和英文。
 
-当前源码版本为 **v1.0.3**。SQLite 宽表增加逐条查看，一键解码结果改为分页展示，设置统一了各标签页的窗口高度。完整离线包解压后可直接打开 `index.html`。[更新记录](CHANGELOG.md#103)
+当前源码版本为 **v1.0.4**。完整离线包解压后可直接打开 `index.html`。[发布说明](docs/releases/v1.0.4.md)
 
 ## 选择入口
 
@@ -17,7 +17,7 @@ Forensics++ 将 **36 个工作台** 集中在一个静态 Web 应用中，覆盖
 | 在竞赛、隔离网或离线环境使用 | [下载最新已发布的离线包](https://github.com/DyNooob/ForensicsPP/releases/latest) · [离线指南](docs/OFFLINE.md) |
 | 了解工具输入与结果边界 | [工具手册](docs/TOOLS.md) |
 | 从源码开发或添加分析器 | [开发指南](docs/DEVELOPMENT.md) · [架构说明](docs/ARCHITECTURE.md) |
-| 了解测试覆盖 | [验证体系](docs/VALIDATION.md) · [v1.0.3 验收记录](docs/releases/v1.0.3-audit.md) |
+| 了解测试覆盖 | [验证体系](docs/VALIDATION.md) · [v1.0.4 验收记录](docs/releases/v1.0.4-audit.md) |
 | 提交问题或报告漏洞 | [GitHub Issues](https://github.com/DyNooob/ForensicsPP/issues) · [安全政策](SECURITY.md) |
 
 ## 主要能力
@@ -44,7 +44,7 @@ Forensics++ 将 **36 个工作台** 集中在一个静态 Web 应用中，覆盖
 
 无需安装 Python 或 Node.js，无需命令行、本地服务器或联网。保留完整目录，供 CyberChef 等随包资源使用。
 
-**离线 ZIP 已包含所有运行所需 JS、CSS、WASM、Worker、CyberChef、OpenCC 词库和三类归属地数据库，首次使用无需联网或预热缓存。** 离线页面限制外部运行资源请求。详细校验、启动和重建步骤见[离线指南](docs/OFFLINE.md)。
+**离线 ZIP 包含运行所需的 JS、CSS、WASM、Worker、CyberChef、OpenCC 词库，以及 IPv4、IPv6、手机号段和行政区划四个数据集。首次使用无需联网或预热缓存。** 离线页面限制外部运行资源请求。 [离线指南](docs/OFFLINE.md)
 
 ## 从源码运行
 

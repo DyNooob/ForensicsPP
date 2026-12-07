@@ -20,10 +20,12 @@
  */
 
 import React from "react";
+import { useWorkspaceSessionData } from "../core/runtime/workspaceActivity";
 import { Dropdown } from "antd";
 import { DownOutlined } from "@ant-design/icons";
 import { AutoTextarea } from "../components/AutoTextarea";
 import { useHomeToolDraft } from "../app/useHomeToolDraft";
+import { PagedResults, pagedRowShortcuts, usePagedRowNavigation } from "../components/PageJump";
 import { AButton, ALinearProgress, ASelect, ASegmentedButton, ASegmentedGroup, ToolPanelHeader } from "../components/ui";
 import { copyText } from "../utils/clipboard";
 import { downloadBlob, downloadTextFile, formatBytes } from "../utils/files";
@@ -51,7 +53,7 @@ function displayFields(result: LookupResult, lang: Lang) {
   return Object.entries(result.fields).filter(([, value]) => value).map(([key, value]) => [lookupFieldLabel(key, lang), lookupFieldValue(key, value, lang)] as const);
 }
 
-export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang; active?: boolean }) {
+export function LookupTool({ t, lang, active = true }: { t: Translation; lang: Lang; active?: boolean }) {
   const zh = lang === "zh";
   const labels = React.useMemo(() => zh ? {
     title: "归属地与规则核验",
@@ -74,8 +76,6 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
     filterStatus: "筛选结果状态",
     resetFilter: "重置筛选",
     noMatches: "没有符合筛选条件的结果。",
-    previous: "上一页",
-    next: "下一页",
     input: "输入",
     type: "类型",
     status: "状态",
@@ -119,8 +119,6 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
     filterStatus: "Filter result status",
     resetFilter: "Reset filters",
     noMatches: "No results match the current filters.",
-    previous: "Previous",
-    next: "Next",
     input: "Input",
     type: "Type",
     status: "Status",
@@ -151,7 +149,6 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
   const [resultStatus, setResultStatus] = React.useState("all");
   const [resultPage, setResultPage] = React.useState(0);
   const [exportLimit, setExportLimit] = React.useState(false);
-  const resultsScroll = React.useRef<HTMLDivElement>(null);
   const resultIndex = React.useMemo(() => results.map((result) => {
     const fields = Object.entries(result.fields).flatMap(([key, value]) => {
       const displayed = lookupFieldValue(key, value, lang);
@@ -172,13 +169,14 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
   }, [results, resultIndex, resultQuery, resultStatus]);
   const pageCount = Math.max(1, Math.ceil(filteredResults.length / PAGE_SIZE));
   const currentPage = Math.min(resultPage, pageCount - 1);
-  const visibleResults = filteredResults.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
+  const pageStart = currentPage * PAGE_SIZE;
+  const visibleResults = filteredResults.slice(pageStart, pageStart + PAGE_SIZE);
+  const { viewport: resultsScroll, moveRowFocus } = usePagedRowNavigation<HTMLDivElement>({
+    page: currentPage, pageSize: PAGE_SIZE, rows: filteredResults, selector: ".lookup-row-details > summary", onPageChange: setResultPage,
+  });
   const resultCount = filteredResults.length === results.length
     ? results.length.toLocaleString()
     : `${filteredResults.length.toLocaleString()} / ${results.length.toLocaleString()}`;
-  React.useLayoutEffect(() => {
-    if (resultsScroll.current) resultsScroll.current.scrollTop = 0;
-  }, [currentPage, filteredResults]);
   const resetResultView = () => { setResultQuery(""); setResultStatus("all"); setResultPage(0); setExportLimit(false); };
 
   const exportResults = (format: string) => {
@@ -196,6 +194,7 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
     downloadBlob(`${filename}.xlsx`, new Blob([workbook], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
   };
   const [busy, setBusy] = React.useState(false);
+  useWorkspaceSessionData(Boolean(input || results.length));
   const [error, setError] = React.useState("");
   const [progress, setProgress] = React.useState(0);
   const [packStates, setPackStates] = React.useState<Partial<Record<LookupDataPackId, PackState>>>({});
@@ -271,14 +270,17 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
     workerRef.current = null;
   }, []);
 
-  useHomeToolDraft("lookup", active, (draft) => {
-    stop();
-    resetResultView();
-    setResults((current) => current.length ? [] : current);
-    setError("");
-    clearAnalysisResult("lookup");
-    setInput(draft);
-    setKind("auto");
+  useHomeToolDraft("lookup", active, {
+    hasExistingWork: Boolean(input || results.length || busy),
+    apply: (draft) => {
+      stop();
+      resetResultView();
+      setResults((current) => current.length ? [] : current);
+      setError("");
+      clearAnalysisResult("lookup");
+      setInput(draft);
+      setKind("auto");
+    },
   });
 
   React.useEffect(() => {
@@ -369,7 +371,7 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
           title={results.length ? `${labels.results} · ${resultCount}` : labels.results}
           actions={
             <>
-            <Dropdown placement="bottomRight" trigger={["click"]} disabled={!filteredResults.length} menu={{
+            <Dropdown placement="bottomRight" trigger={["click"]} autoFocus disabled={!filteredResults.length} menu={{
               items: [{ key: "xlsx", label: labels.exportXlsx }, { key: "csv", label: labels.exportCsv }],
               onClick: ({ key }) => exportResults(key),
             }}>
@@ -394,50 +396,54 @@ export function LookupTool({ lang, active = true }: { t: Translation; lang: Lang
             ]} />
             {(resultQuery || resultStatus !== "all") && <AButton variant="text" onClick={resetResultView}>{labels.resetFilter}</AButton>}
           </div>
-          {!filteredResults.length && <div className="empty-state" role="status">{labels.noMatches}</div>}
-          {pageCount > 1 && <div className="lookup-pagination">
-            <span aria-live="polite">{currentPage * PAGE_SIZE + 1}–{Math.min((currentPage + 1) * PAGE_SIZE, filteredResults.length)} / {filteredResults.length.toLocaleString()}</span>
-            <div className="button-row">
-              <AButton variant="outlined" disabled={currentPage === 0} onClick={() => setResultPage(currentPage - 1)}>{labels.previous}</AButton>
-              <AButton variant="outlined" disabled={currentPage >= pageCount - 1} onClick={() => setResultPage(currentPage + 1)}>{labels.next}</AButton>
+          {!filteredResults.length ? <div className="empty-state" role="status">{labels.noMatches}</div> :
+          <PagedResults t={t} label={labels.results} page={currentPage} pageSize={PAGE_SIZE} total={filteredResults.length}
+            scope={filteredResults} onPageChange={setResultPage}>
+            <div className="table-scroll lookup-result-scroll" ref={resultsScroll}>
+              <table className="data-table lookup-result-table" role="table" aria-label={labels.results} aria-rowcount={filteredResults.length + 1}>
+                <thead role="rowgroup"><tr role="row" aria-rowindex={1}>
+                  <th scope="col" role="columnheader">{labels.input}</th>
+                  <th scope="col" role="columnheader">{labels.status}</th>
+                  <th scope="col" role="columnheader">{labels.summary}</th>
+                </tr></thead>
+                <tbody role="rowgroup">{visibleResults.map((result, index) => {
+                  const badge = resultBadges[lookupResultStatus(result)];
+                  const value = result.normalized || result.input;
+                  const fields = displayFields(result, lang);
+                  return <tr key={result.input} role="row" aria-rowindex={pageStart + index + 2}>
+                    <td className="lookup-result-input" role="cell">
+                      <code>{value}</code>
+                      <span className="lookup-kind-chip">{kindLabels[result.kind]}</span>
+                    </td>
+                    <td className="lookup-result-status" role="cell">
+                      <span className={`lookup-status lookup-status--${badge.tone}`}>{badge.label}</span>
+                    </td>
+                    <td className="lookup-result-summary" role="cell">
+                      <strong>{result.summary}</strong>
+                      {result.notes[0] && <small>{result.notes[0]}</small>}
+                      <details className="lookup-row-details" onKeyDown={event => {
+                        const detail = event.currentTarget;
+                        if (event.key !== "Escape" || !detail.open) return;
+                        event.preventDefault();
+                        event.stopPropagation();
+                        detail.open = false;
+                        detail.querySelector("summary")?.focus({ preventScroll: true });
+                      }}>
+                        <summary aria-keyshortcuts={pagedRowShortcuts}
+                          onKeyDown={event => moveRowFocus(event, pageStart + index)}>{labels.details}</summary>
+                        <dl>
+                          {value !== result.input && <div><dt>{labels.originalInput}</dt><dd>{result.input}</dd></div>}
+                          {fields.map(([name, field]) => <div key={name}><dt>{name}</dt><dd>{field}</dd></div>)}
+                          <div><dt>{labels.source}</dt><dd>{result.source} · {result.dataVersion}</dd></div>
+                        </dl>
+                        {result.notes.slice(1).map((note) => <p key={note}>{note}</p>)}
+                      </details>
+                    </td>
+                  </tr>;
+                })}</tbody>
+              </table>
             </div>
-          </div>}
-          <div className="table-scroll lookup-result-scroll" ref={resultsScroll}>
-            <table className="data-table lookup-result-table" role="table" aria-label={labels.results}>
-              <thead role="rowgroup"><tr role="row">
-                <th scope="col" role="columnheader">{labels.input}</th>
-                <th scope="col" role="columnheader">{labels.status}</th>
-                <th scope="col" role="columnheader">{labels.summary}</th>
-              </tr></thead>
-              <tbody role="rowgroup">{visibleResults.map((result) => {
-                const badge = resultBadges[lookupResultStatus(result)];
-                const value = result.normalized || result.input;
-                const fields = displayFields(result, lang);
-                return <tr key={result.input} role="row">
-                  <td className="lookup-result-input" role="cell">
-                    <code>{value}</code>
-                    <span className="lookup-kind-chip">{kindLabels[result.kind]}</span>
-                  </td>
-                  <td className="lookup-result-status" role="cell">
-                    <span className={`lookup-status lookup-status--${badge.tone}`}>{badge.label}</span>
-                  </td>
-                  <td className="lookup-result-summary" role="cell">
-                    <strong>{result.summary}</strong>
-                    {result.notes[0] && <small>{result.notes[0]}</small>}
-                    <details className="lookup-row-details">
-                      <summary>{labels.details}</summary>
-                      <dl>
-                        {value !== result.input && <div><dt>{labels.originalInput}</dt><dd>{result.input}</dd></div>}
-                        {fields.map(([name, field]) => <div key={name}><dt>{name}</dt><dd>{field}</dd></div>)}
-                        <div><dt>{labels.source}</dt><dd>{result.source} · {result.dataVersion}</dd></div>
-                      </dl>
-                      {result.notes.slice(1).map((note) => <p key={note}>{note}</p>)}
-                    </details>
-                  </td>
-                </tr>;
-              })}</tbody>
-            </table>
-          </div>
+          </PagedResults>}
           </>
         )}
       </section>

@@ -71,6 +71,12 @@ export function createPcapIpv6Search(value: string) {
   return createPcapEndpointMatcher(value);
 }
 
+export function filterPcapFlowsByEndpoint<T extends { endpointA: string; endpointB: string }>(flows: T[], address: string | null) {
+  if (!address) return flows;
+  const matches = createPcapEndpointMatcher(address);
+  return flows.filter(flow => matches(flow.endpointA) || matches(flow.endpointB));
+}
+
 export function isPublicPcapHost(host: string) {
   if (host.includes(":")) {
     const ipv6 = normalizeIpv6Host(host);

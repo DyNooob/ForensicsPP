@@ -1,6 +1,6 @@
 # Documentation / 文档中心
 
-Documentation for Forensics++ **v1.0.3**. Start with a task, then follow the corresponding guide.
+Documentation for the Forensics++ **v1.0.4** development version. Start with a task, then follow the corresponding guide.
 
 ## Use the application / 使用
 

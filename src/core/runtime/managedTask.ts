@@ -24,8 +24,7 @@
  *
  * Every tool runtime owns one instance. It tracks the {@link AbortController}s of all
  * in-flight tasks and guarantees that calling {@link ManagedTask.dispose} (on tool unmount /
- * dispose-on-switch eviction) aborts every still-running task so a Worker can never keep
- * running after its host tool has left the screen.
+ * eviction) aborts every still-running task so a Worker can never outlive its host.
  */
 export type ManagedTask = {
   register: () => AbortController;

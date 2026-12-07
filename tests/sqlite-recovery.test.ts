@@ -62,7 +62,7 @@ function sqliteLeafPage(name: string, age: number, rowid: number) {
   return page;
 }
 
-function sqliteWalPages(pages: Uint8Array[]) {
+function sqliteWalPages(pages: Array<{ bytes: Uint8Array; pageNumber: number; commitPages: number }>) {
   const pageSize = 512;
   const frameSize = 24 + pageSize;
   const wal = new Uint8Array(32 + frameSize * pages.length);
@@ -74,13 +74,13 @@ function sqliteWalPages(pages: Uint8Array[]) {
   let state = walChecksum(wal, 0, 24, [0, 0]);
   writeBe32(wal, 24, state[0]);
   writeBe32(wal, 28, state[1]);
-  pages.forEach((page, index) => {
+  pages.forEach(({ bytes, pageNumber, commitPages }, index) => {
     const offset = 32 + frameSize * index;
-    writeBe32(wal, offset, 1);
-    writeBe32(wal, offset + 4, 1);
+    writeBe32(wal, offset, pageNumber);
+    writeBe32(wal, offset + 4, commitPages);
     writeBe32(wal, offset + 8, 11);
     writeBe32(wal, offset + 12, 22);
-    wal.set(page, offset + 24);
+    wal.set(bytes, offset + 24);
     state = walChecksum(wal, offset, 8, state);
     state = walChecksum(wal, offset + 24, pageSize, state);
     writeBe32(wal, offset + 16, state[0]);
@@ -133,12 +133,75 @@ describe("SQLite deleted-record reconstruction", () => {
 
   it("recovers superseded table-leaf rows from historical committed WAL frames", () => {
     const database = sqliteLeafPage("prior", 10, 1);
-    const wal = sqliteWalPages([sqliteLeafPage("alice", 42, 7), sqliteLeafPage("bravo", 43, 8)]);
+    const wal = sqliteWalPages([
+      { bytes: sqliteLeafPage("alice", 42, 7), pageNumber: 1, commitPages: 1 },
+      { bytes: sqliteLeafPage("bravo", 43, 8), pageNumber: 1, commitPages: 1 }
+    ]);
     const result = inspectSqliteDatabase(database, wal);
     const historical = result.recoveredRecords.find((record) => record.area === "wal-frame" && record.walFrame === 1 && record.rowid === "7");
     expect(historical?.values.map((value) => value.value)).toEqual(["alice", "42"]);
     expect(historical?.notes.join(" ")).toContain("newer frame superseded");
     expect(result.recoveredRecords.some((record) => record.area === "wal-frame" && record.walFrame === 2)).toBe(false);
+  });
+
+  it("links recovered records and odd-aligned UTF-16 fragments to original WAL offsets", () => {
+    const main = sqliteLeafPage("prior", 10, 1);
+    const current = sqliteLeafPage("bravo", 43, 8);
+    const payload = recordPayload("flora", 51);
+    current.set([payload.length, ...Array(8).fill(0xff), 0xe9, ...payload], 315);
+    const text = "odd UTF-16 source";
+    const utf16 = Uint8Array.from([...text].flatMap((character) => [character.charCodeAt(0), 0]));
+    current.set(utf16, 163);
+    const wal = sqliteWalPages([{ bytes: current, pageNumber: 1, commitPages: 1 }]);
+    const result = inspectSqliteDatabase(main, wal);
+    expect(result.pages[0]).toMatchObject({ offset: 0, fileOffset: 56, walFrame: 1 });
+    const record = result.recoveredRecords.find((candidate) => candidate.rowid === "-23");
+    expect(record).toMatchObject({ offset: 315, fileOffset: 371, payloadFileOffset: 381, walFrame: 1 });
+    const fragment = result.fragments.find((candidate) => candidate.text === text);
+    expect(fragment).toMatchObject({ offset: 163, fileOffset: 219, walFrame: 1, encoding: "UTF-16LE" });
+    expect(wal.subarray(fragment!.fileOffset, fragment!.fileOffset + utf16.length)).toEqual(utf16);
+  });
+
+  it("marks committed frames outside the final size as historical", () => {
+    const main = new Uint8Array(1024);
+    main.set(sqliteLeafPage("prior", 10, 1));
+    const removed = sqliteLeafPage("gone!", 42, 7);
+    removed.copyWithin(0, 100, 110);
+    const wal = sqliteWalPages([
+      { bytes: removed, pageNumber: 2, commitPages: 2 },
+      { bytes: sqliteLeafPage("bravo", 43, 8), pageNumber: 1, commitPages: 1 }
+    ]);
+    const result = inspectSqliteDatabase(main, wal);
+    expect(result.pages).toHaveLength(1);
+    expect(result.wal?.frames[0]).toMatchObject({ committed: true, latestForPage: false });
+    const recovered = result.recoveredRecords.find((record) => record.walFrame === 1 && record.rowid === "7");
+    expect(recovered?.notes[0]).toContain("final commit excludes this page");
+  });
+
+  it("keeps the main database available when a checksummed WAL produces an invalid header", () => {
+    const main = sqliteLeafPage("prior", 10, 1);
+    const wal = sqliteWalPages([{ bytes: new Uint8Array(512), pageNumber: 1, commitPages: 1 }]);
+    const result = inspectSqliteDatabase(main, wal);
+    expect(result).toMatchObject({ wal: null, walError: expect.any(String) });
+    expect(result.pages[0]).toMatchObject({ source: "main", offset: 0, fileOffset: 0 });
+  });
+
+  it("keeps the last usable commit when newer frames leave a gap in the database", () => {
+    const main = sqliteLeafPage("prior", 10, 1);
+    const wal = sqliteWalPages([
+      { bytes: sqliteLeafPage("first", 42, 7), pageNumber: 1, commitPages: 1 },
+      { bytes: new Uint8Array(512), pageNumber: 3, commitPages: 0 },
+      { bytes: new Uint8Array(512), pageNumber: 3, commitPages: 3 }
+    ]);
+    const result = inspectSqliteDatabase(main, wal);
+    expect(result.pages).toHaveLength(1);
+    expect(result.wal?.info).toMatchObject({ databasePages: 1, committedFrames: 1, invalidFrame: 3 });
+    expect(result.wal?.frames[2]).toMatchObject({ valid: false, reason: "commit references a missing page" });
+    const complete = sqliteWalPages([
+      { bytes: new Uint8Array(512), pageNumber: 3, commitPages: 0 },
+      { bytes: new Uint8Array(512), pageNumber: 2, commitPages: 3 }
+    ]);
+    expect(inspectSqliteDatabase(main, complete).wal?.info).toMatchObject({ databasePages: 3, committedFrames: 2, invalidFrame: null });
   });
 
   it("reconstructs a table-leaf payload across an overflow page", () => {
@@ -161,6 +224,8 @@ describe("SQLite deleted-record reconstruction", () => {
     expect(record).toMatchObject({ recovery: "cell-overflow", rowid: "1", overflowPages: [2], overflowBytes: payload.length - localBytes });
     expect(record?.values[0].kind).toBe("TEXT");
     expect(record?.values[0].value).toBe("A".repeat(500));
+    writeBe32(database, 512, 2);
+    expect(recoverSqliteTableLeafCell(database, cellOffset, 512, "UTF-8", { pageNumber: 1, area: "unallocated", source: "main" })).toBeNull();
   });
 
   it("ranks candidate tables from live schema affinity without asserting a table", () => {

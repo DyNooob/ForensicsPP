@@ -19,7 +19,8 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import CryptoJS from "crypto-js";
+import { md5 } from "@noble/hashes/legacy.js";
+import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 import type { PcapTcpStream, PcapTcpStreamSegment, PcapTlsCertificate, PcapTlsHandshake } from "../../models";
 import { sha256Bytes } from "../../utils/sha256";
 import { parseX509Certificate } from "../../utils/x509";
@@ -53,7 +54,7 @@ function isGrease(value: number) {
 }
 
 function md5Text(value: string) {
-  return CryptoJS.MD5(value).toString();
+  return bytesToHex(md5(utf8ToBytes(value)));
 }
 
 function extensionList(bytes: Uint8Array, offset: number, length: number) {

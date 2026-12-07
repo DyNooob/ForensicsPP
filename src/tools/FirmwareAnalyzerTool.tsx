@@ -19,44 +19,46 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { WarningNotice, ErrorNotice } from "../components/AnalysisNotice";
+import { ErrorNotice, FileOpenFeedback, WarningNotice } from "../components/AnalysisNotice";
 import React from "react";
 import { EntropyChart } from "../components/EntropyChart";
-import { AButton, ALinearProgress, InfoTable, PanelTitle, ToolFactGrid, ToolPanelHeader } from "../components/ui";
+import { PagedResults, pagedRowShortcuts, usePagedRowNavigation } from "../components/PageJump";
+import { AButton, ALinearProgress, InfoTable, PanelTitle, ResponsiveDataTable, ToolFactGrid, ToolPanelHeader } from "../components/ui";
 import { analyzerTargetLabel } from "../core/analyzerRouting";
 import { describeEvidenceFile } from "../core/evidence/identity";
 import { evidenceReaderFromBlob, type EvidenceReader } from "../core/evidence/reader";
 import { buildDerivedEvidenceFile, dispatchToolHandoff, subscribeToolHandoff, takeToolHandoff } from "../core/toolHandoff";
-import { useToolRuntime } from "../core/runtime";
+import type { ToolNavigationOptions } from "../app/useToolNavigation";
+import { createManagedTask, useToolRuntime } from "../core/runtime";
+import { useWorkspaceSessionData } from "../core/runtime/workspaceActivity";
 import { appVersion, type ToolId } from "../config/app";
 import { clearAnalysisResult, currentWorkspaceAnalysisResult, publishAnalysisResult } from "../features/analysis/resultStore";
 import {
-  buildFirmwareManifest, firmwareManifestObject, materializeFirmwareObject, previewFirmwareObject,
+  buildFirmwareManifest, firmwareManifestObject, materializeFirmwareObject,
   type FirmwareAnalysisSession, type FirmwareObject
 } from "../features/firmware/analyzer";
+import { FirmwareBytePreview, type FirmwarePreviewTarget } from "../features/firmware/BytePreview";
 import type { FirmwareWorkerProgress, FirmwareWorkerRequest } from "../features/firmware/firmware.worker";
 import { copy } from "../i18n";
 import type { CaseEvidenceFile } from "../models";
+import { parseByteOffset } from "../utils/binary";
 import { downloadBlob, downloadJsonFile, formatBytes } from "../utils/files";
 import { runWorkerTask } from "../utils/workerTask";
+import { takeToolDropFiles } from "../utils/droppedFiles";
 
 const MAX_ACTION_BYTES = 256 * 1024 * 1024;
-const PREVIEW_BYTES = 512;
+const OBJECTS_PER_PAGE = 40;
+type ObjectOrigin = "all" | FirmwareObject["origin"];
+type ReturnPosition = {
+  trigger: HTMLElement;
+  host: HTMLElement | null;
+  scrollTop: number;
+  directory?: { id: string; filter: string; origin: ObjectOrigin; page: number; scrollTop: number; scrollLeft: number };
+};
 
 function firmwareObjectName(source: string, object: FirmwareObject) {
   const locator = object.origin === "signature" ? `0x${object.offset.toString(16).toUpperCase()}` : object.id;
   return `${source}-${locator}.${object.extension || "bin"}`;
-}
-
-function hexPreview(bytes: Uint8Array, baseOffset: number) {
-  const lines: string[] = [];
-  for (let row = 0; row < bytes.length; row += 16) {
-    const chunk = bytes.subarray(row, row + 16);
-    const hex = Array.from(chunk, (value) => value.toString(16).padStart(2, "0").toUpperCase()).join(" ").padEnd(16 * 3 - 1, " ");
-    const ascii = Array.from(chunk, (value) => value >= 32 && value <= 126 ? String.fromCharCode(value) : ".").join("");
-    lines.push(`${(baseOffset + row).toString(16).padStart(8, "0").toUpperCase()}  ${hex}  |${ascii}|`);
-  }
-  return lines.join("\n");
 }
 
 export function FirmwareAnalyzerTool({
@@ -66,43 +68,57 @@ export function FirmwareAnalyzerTool({
 }: {
   t: (typeof copy)["zh"];
   active?: boolean;
-  setActiveTool?: (tool: ToolId, options?: { replaceHash?: boolean }) => void;
+  setActiveTool?: (tool: ToolId, options?: ToolNavigationOptions) => void;
 }) {
   const english = t.waiting === "Waiting";
-  const rt = useToolRuntime("firmware", active);
+  const rt = useToolRuntime("firmware", active, { background: true });
+  const [objectTasks] = React.useState(createManagedTask);
   const [session, setSession] = React.useState<FirmwareAnalysisSession | null>(null);
+  const [openingFile, setOpeningFile] = React.useState("");
   const [progress, setProgress] = React.useState({ loaded: 0, total: 0, phase: "scan" as "scan" | "resolve" | "recursive" });
   const [filter, setFilter] = React.useState("");
+  const [origin, setOrigin] = React.useState<ObjectOrigin>("all");
   const [objectPage, setObjectPage] = React.useState(0);
-  const [selectedId, setSelectedId] = React.useState("");
-  const [preview, setPreview] = React.useState<{ text: string; offset: number; expanded: boolean } | null>(null);
+  const [inspection, setInspection] = React.useState<{ target: FirmwarePreviewTarget; key: number } | null>(null);
+  const [sourceContext, setSourceContext] = React.useState<{ offset: number; returnTo: ReturnPosition } | null>(null);
+  const [pendingReturn, setPendingReturn] = React.useState<ReturnPosition | null>(null);
   const [busyObjectId, setBusyObjectId] = React.useState("");
   const [objectError, setObjectError] = React.useState("");
   const inputRef = React.useRef<HTMLInputElement | null>(null);
   const readerRef = React.useRef<EvidenceReader | null>(null);
-  const previewControllerRef = React.useRef<AbortController | null>(null);
+  const returnPosition = React.useRef<ReturnPosition | null>(null);
   const objectControllerRef = React.useRef<AbortController | null>(null);
   const previewRef = React.useRef<HTMLDivElement>(null);
+  const focusPreview = React.useRef(false);
   const loading = rt.status === "running";
+  const cancelled = rt.status === "cancelled";
   const error = rt.error?.error ?? "";
+  useWorkspaceSessionData(Boolean(session || rt.retry));
 
-  const clearResult = () => {
-    previewControllerRef.current = null;
+  React.useEffect(() => () => objectTasks.abortAll(), [active, objectTasks]);
+
+  const resetObjectView = () => {
+    objectTasks.abortAll();
     objectControllerRef.current = null;
-    setSession(null);
+    returnPosition.current = null;
+    focusPreview.current = false;
     setFilter("");
-    setSelectedId("");
-    setPreview(null);
+    setOrigin("all");
+    setObjectPage(0);
+    setInspection(null);
+    setSourceContext(null);
+    setPendingReturn(null);
     setBusyObjectId("");
     setObjectError("");
-    setProgress({ loaded: 0, total: 0, phase: "scan" });
-    clearAnalysisResult("firmware");
   };
 
   const clear = () => {
     rt.reset();
     readerRef.current = null;
-    clearResult();
+    resetObjectView();
+    setSession(null);
+    setOpeningFile("");
+    clearAnalysisResult("firmware");
     if (inputRef.current) inputRef.current.value = "";
   };
 
@@ -151,15 +167,15 @@ export function FirmwareAnalyzerTool({
   const handleFile = async (file?: File, derived?: CaseEvidenceFile) => {
     if (!file || !active) return;
     rt.cancel();
+    setOpeningFile(file.name);
+    setProgress({ loaded: 0, total: 0, phase: "scan" });
     let reqId = 0;
-    clearResult();
-    const reader = evidenceReaderFromBlob(file);
-    readerRef.current = reader;
     const startedAt = new Date().toISOString();
     try {
       const next = await rt.run(
-        ({ signal, requestId }) => {
+        async ({ signal, requestId }) => {
           reqId = requestId;
+          if (!file.size) throw new Error(t.emptyAnalysisInput);
           return runWorkerTask<FirmwareWorkerRequest, FirmwareAnalysisSession, FirmwareWorkerProgress>({
             createWorker: () => new Worker(new URL("../features/firmware/firmware.worker.ts", import.meta.url), { type: "module" }),
             request: { file },
@@ -170,13 +186,15 @@ export function FirmwareAnalyzerTool({
             }
           });
         },
-        { stage: "firmware scan", recovery: "reset" }
+        { stage: "firmware scan", recovery: file.size ? "retry" : "reset", retry: () => void handleFile(file, derived) }
       );
       rt.commit(reqId, () => {
+        resetObjectView();
+        readerRef.current = evidenceReaderFromBlob(file);
         setSession(next);
         publish(file, derived ?? describeEvidenceFile(file), next, startedAt, new Date().toISOString());
         const first = next.analysis.objects[0];
-        if (first) setSelectedId(first.id);
+        setInspection({ key: 0, target: first ? { kind: "object", object: first } : { kind: "source", offset: 0 } });
       });
     } catch {
       // rt.error already carries ToolErrorInfo; UI renders rt.error?.error
@@ -198,49 +216,93 @@ export function FirmwareAnalyzerTool({
     return subscribeToolHandoff("firmware", consume);
   }, [active]);
 
-  const selected = React.useMemo(() => session?.analysis.objects.find((object) => object.id === selectedId) ?? null, [session, selectedId]);
+  const target = inspection?.target;
+  const selected = target?.kind === "object" ? target.object : null;
+  const objectLabels = React.useMemo(() => ({
+    extent: { exact: t.firmwareExtentExact, structural: t.firmwareExtentStructural, heuristic: t.firmwareExtentHeuristic,
+      repaired: t.firmwareExtentRepaired, unknown: t.unknown },
+    confidence: { low: t.firmwareConfidenceLow, medium: t.firmwareConfidenceMedium, high: t.firmwareConfidenceHigh },
+  }), [t]);
+  const indexedObjects = React.useMemo(() => (session?.analysis.objects ?? []).map(object => ({
+    object,
+    text: [object.label, object.virtualPath, object.architecture, object.sha256, object.analyzer, object.extension, object.extent,
+      objectLabels.extent[object.extent], objectLabels.confidence[object.confidence],
+      object.origin === "signature" ? `0x${object.offset.toString(16)}` : undefined].join(" ").normalize("NFKC").toLowerCase(),
+  })), [objectLabels, session]);
   const visibleObjects = React.useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    return (session?.analysis.objects ?? []).filter((object) => !q || [object.label, object.virtualPath, object.architecture ?? "", object.sha256 ?? "", object.analyzer, object.origin === "signature" ? `0x${object.offset.toString(16)}` : ""].join(" ").toLowerCase().includes(q));
-  }, [filter, session]);
+    const q = filter.normalize("NFKC").trim().toLowerCase();
+    const offset = q.startsWith("0x") ? parseByteOffset(q, Number.MAX_SAFE_INTEGER) : null;
+    return indexedObjects.flatMap(({ object, text }) => {
+      if (origin !== "all" && object.origin !== origin) return [];
+      const matches = offset === null ? text.includes(q)
+        : object.origin === "signature" && (object.offset === offset || (object.offset < offset && offset < object.endOffset));
+      return matches ? [object] : [];
+    });
+  }, [filter, indexedObjects, origin]);
 
-  const objectPages = Math.max(1, Math.ceil(visibleObjects.length / 100));
+  const objectPages = Math.max(1, Math.ceil(visibleObjects.length / OBJECTS_PER_PAGE));
   const currentObjectPage = Math.min(objectPage, objectPages - 1);
-  React.useEffect(() => setObjectPage(0), [filter, session]);
+  const objectStart = currentObjectPage * OBJECTS_PER_PAGE;
+  const { viewport: objectList, moveRowFocus } = usePagedRowNavigation<HTMLDivElement>({
+    page: currentObjectPage, pageSize: OBJECTS_PER_PAGE, rows: visibleObjects, selector: "[data-firmware-object]", onPageChange: setObjectPage,
+  });
+  const originLabels = { all: t.firmwareAllOrigins, signature: t.firmwareSignatureOrigin,
+    "archive-entry": t.firmwareArchiveOrigin, decompressed: t.firmwareDecompressedOrigin };
 
-  const showPreview = React.useCallback(async (offset: number, object?: FirmwareObject | null) => {
-    const reader = readerRef.current;
-    if (!reader || !session) return;
-    previewControllerRef.current?.abort();
-    const controller = rt.managed.register();
-    previewControllerRef.current = controller;
-    const expanded = object != null && object.origin !== "signature";
-    const base = expanded ? 0 : offset;
-    setPreview(null);
-    try {
-      const bytes = object ? await previewFirmwareObject(reader, session, object, PREVIEW_BYTES, controller.signal)
-        : await reader.read(offset, Math.min(PREVIEW_BYTES, Math.max(0, reader.size - offset)), { signal: controller.signal });
-      if (!controller.signal.aborted && readerRef.current === reader && previewControllerRef.current === controller) {
-        setPreview({ text: bytes ? hexPreview(bytes, base) : t.firmware_preview_unavailable, offset: base, expanded });
-      }
-    } catch (caught) {
-      if (!controller.signal.aborted && readerRef.current === reader && previewControllerRef.current === controller) {
-        setPreview({ text: caught instanceof Error ? caught.message : String(caught), offset: base, expanded });
-      }
-    } finally {
-      if (previewControllerRef.current === controller) previewControllerRef.current = null;
-      rt.managed.release(controller);
+  const inspect = (next: FirmwarePreviewTarget, trigger: HTMLElement) => {
+    const host = trigger.closest<HTMLElement>(".tool-body");
+    returnPosition.current = {
+      trigger, host, scrollTop: host?.scrollTop ?? 0,
+      ...(next.kind === "object" ? { directory: { id: next.object.id, filter, origin, page: currentObjectPage,
+        scrollTop: objectList.current?.scrollTop ?? 0, scrollLeft: objectList.current?.scrollLeft ?? 0 } } : {}),
+    };
+    focusPreview.current = true;
+    setSourceContext(null);
+    setInspection(previous => ({ target: next, key: (previous?.key ?? 0) + 1 }));
+  };
+
+  const openSourceContext = (offset: number, trigger: HTMLElement) => {
+    const host = trigger.closest<HTMLElement>(".tool-body");
+    focusPreview.current = true;
+    setSourceContext({ offset, returnTo: { trigger, host, scrollTop: host?.scrollTop ?? 0 } });
+  };
+
+  React.useLayoutEffect(() => {
+    if (!focusPreview.current) return;
+    focusPreview.current = false;
+    previewRef.current?.focus({ preventScroll: true });
+    previewRef.current?.scrollIntoView({ block: "start", behavior: "instant" });
+  }, [inspection, sourceContext]);
+  const returnToSelection = () => {
+    if (sourceContext) {
+      setPendingReturn(sourceContext.returnTo);
+      setSourceContext(null);
+      return;
     }
-  }, [session, rt.managed, t.firmware_preview_unavailable]);
-
-  React.useEffect(() => {
-    if (selected) void showPreview(selected.offset, selected);
-  }, [selected, showPreview]);
+    const position = returnPosition.current;
+    if (!position) return;
+    if (position.directory) {
+      setFilter(position.directory.filter);
+      setOrigin(position.directory.origin);
+      setObjectPage(position.directory.page);
+    }
+    setPendingReturn(position);
+  };
+  React.useLayoutEffect(() => {
+    if (!pendingReturn) return;
+    const { directory, host, scrollTop, trigger } = pendingReturn;
+    const button = directory ? objectList.current?.querySelector<HTMLElement>(`[data-firmware-object="${CSS.escape(directory.id)}"]`) : trigger;
+    if (directory) objectList.current?.scrollTo({ top: directory.scrollTop, left: directory.scrollLeft, behavior: "instant" });
+    host?.scrollTo({ top: scrollTop, behavior: "instant" });
+    button?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    button?.focus({ preventScroll: true });
+    setPendingReturn(null);
+  }, [objectList, pendingReturn]);
 
   const materialize = React.useCallback(async (object: FirmwareObject) => {
     const reader = readerRef.current;
     if (!session || !reader || objectControllerRef.current || object.size <= 0 || object.size > MAX_ACTION_BYTES) return null;
-    const controller = rt.managed.register();
+    const controller = objectTasks.register();
     objectControllerRef.current = controller;
     const sourceResult = currentWorkspaceAnalysisResult("firmware");
     setBusyObjectId(object.id);
@@ -259,13 +321,13 @@ export function FirmwareAnalyzerTool({
       }
       return null;
     } finally {
-      rt.managed.release(controller);
+      objectTasks.release(controller);
       if (objectControllerRef.current === controller) {
         objectControllerRef.current = null;
         setBusyObjectId("");
       }
     }
-  }, [session, rt.managed, t.firmware_preview_unavailable]);
+  }, [session, objectTasks, t.firmware_preview_unavailable]);
 
   const downloadObject = React.useCallback(async (object: FirmwareObject) => {
     const result = await materialize(object);
@@ -273,7 +335,7 @@ export function FirmwareAnalyzerTool({
     downloadBlob(result.filename, new Blob([result.bytes.slice()], { type: object.mime || "application/octet-stream" }));
   }, [materialize]);
 
-  const analyzeObject = React.useCallback(async (object: FirmwareObject) => {
+  const analyzeObject = React.useCallback(async (object: FirmwareObject, sourceTrigger: HTMLElement) => {
     if (!setActiveTool) return;
     const result = await materialize(object);
     if (!result) return;
@@ -289,7 +351,7 @@ export function FirmwareAnalyzerTool({
         artifactId: object.id, artifactType: "embedded-file", artifactLabel: object.label
       } : undefined
     });
-    setActiveTool(object.analyzer);
+    setActiveTool(object.analyzer, { sourceTrigger });
   }, [materialize, setActiveTool]);
 
   const exportManifest = React.useCallback(() => {
@@ -303,7 +365,7 @@ export function FirmwareAnalyzerTool({
       (object.origin !== "signature" && !session?.retained.has(object.id));
     return <div className="button-row compact-buttons">
       <AButton variant="text" disabled={disabled} onClick={event => { event.stopPropagation(); void downloadObject(object); }}>{t.extract}</AButton>
-      <AButton variant="text" disabled={disabled || !setActiveTool} onClick={event => { event.stopPropagation(); void analyzeObject(object); }}>
+      <AButton variant="text" disabled={disabled || !setActiveTool} onClick={event => { event.stopPropagation(); void analyzeObject(object, event.currentTarget); }}>
         {t.analyze} → {analyzerTargetLabel(object.analyzer, english)}
       </AButton>
     </div>;
@@ -314,24 +376,29 @@ export function FirmwareAnalyzerTool({
     : progress.phase === "resolve"
       ? (t.resolving_object_boundaries)
       : (t.recursive_container_analysis);
-  const progressRatio = progress.total ? Math.min(1, progress.loaded / progress.total) : 0;
+  const progressPercent = progress.total ? Math.min(100, progress.loaded / progress.total * 100) : undefined;
+  const progressLabel = progressPercent === undefined ? phaseLabel : `${phaseLabel} · ${progressPercent.toFixed(1)}%`;
 
   return (
     <div className="tool-grid firmware-workbench">
       <div className="tool-panel wide-panel firmware-source-panel">
         <PanelTitle title={t.firmware} />
         <input ref={inputRef} type="file" aria-hidden="true" tabIndex={-1} accept=".bin,.img,.rom,.fw,.trx,.chk,.ubi,.ubifs,.squashfs,.jffs2,.tar,.gz,.zip,.apk,*/*" onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; void handleFile(file); }} />
-        <button type="button" className="desktop-drop-zone" onClick={() => inputRef.current?.click()} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); void handleFile(event.dataTransfer.files?.[0]); }}>
+        <button type="button" className="desktop-drop-zone" onClick={() => inputRef.current?.click()} onDragOver={(event) => event.preventDefault()} onDrop={(event) => {
+          const file = takeToolDropFiles(event)?.[0];
+          if (file) void handleFile(file);
+        }}>
           <strong>{session?.analysis.name ?? (t.open_firmware_raw_image)}</strong>
           <span>{session ? `${formatBytes(session.analysis.size)} · SHA-256 ${session.analysis.sha256.slice(0, 16)}…` : (t.streaming_signature_scan_boundary_resolution_entropy_map_recursive_container_expansion_and_analyzer_handoff)}</span>
         </button>
         <div className="action-row">
-          <AButton variant="filled" onClick={() => inputRef.current?.click()}>{t.selectFile}</AButton>
+          <AButton variant="filled" data-file-open-picker onClick={() => inputRef.current?.click()}>{t.selectFile}</AButton>
           <AButton variant="outlined" disabled={!session} onClick={exportManifest}>{t.export_manifest}</AButton>
-          <AButton variant="text" disabled={!session && !loading && !error} onClick={clear}>{t.clear}</AButton>
+          <AButton variant="text" disabled={!session && !loading && !error && !cancelled} onClick={clear}>{t.clear}</AButton>
         </div>
-        {loading && <div className="firmware-progress"><ALinearProgress /><small>{phaseLabel} · {(progressRatio * 100).toFixed(1)}%</small></div>}
-        {error && <ErrorNotice message={error} />}
+        {loading && <ALinearProgress percent={progressPercent} label={phaseLabel} />}
+        <FileOpenFeedback fileName={openingFile} currentName={session?.analysis.name} loading={loading} cancelled={cancelled} error={error}
+          progress={progressLabel} onCancel={rt.cancel} onRetry={rt.retry} t={t} />
       </div>
 
       {session && <>
@@ -360,12 +427,11 @@ export function FirmwareAnalyzerTool({
         </div>
 
         <div className="tool-panel wide-panel firmware-entropy-panel">
-          <ToolPanelHeader title={t.entropy_map} subtitle={t.click_a_block_to_preview_its_bytes} />
+          <ToolPanelHeader title={t.entropy_map} subtitle={t.click_a_block_to_preview_its_bytes}
+            actions={<AButton variant="outlined" onClick={event => inspect({ kind: "source", offset: 0 }, event.currentTarget)}>{t.firmwareBrowseSource}</AButton>} />
           <EntropyChart blocks={session.analysis.entropy} label={t.firmware_entropy_map} t={t}
-            selectedOffset={preview && !preview.expanded ? preview.offset : undefined} onSelect={(offset) => {
-              setSelectedId("");
-              void showPreview(offset, null);
-            }} />
+            selectedOffset={target?.kind === "source" ? target.offset : undefined}
+            onSelect={(offset, trigger) => inspect({ kind: "source", offset }, trigger)} />
         </div>
 
         <div className="tool-panel wide-panel firmware-object-panel">
@@ -374,55 +440,83 @@ export function FirmwareAnalyzerTool({
               source: session.analysis.name, sha256: session.analysis.sha256, truncated: session.analysis.truncated,
               objects: visibleObjects.map(firmwareManifestObject)
             })}>{t.exportJson}</AButton>} />
-          <input className="text-input" value={filter} onChange={(event) => setFilter(event.currentTarget.value)} aria-label={t.filter_type_path_architecture_sha_256} placeholder={t.filter_type_path_architecture_sha_256} />
-          {objectError && <ErrorNotice message={objectError} />}
-          <div className="table-scroll firmware-object-scroll">
-            <table className="data-table responsive-data-table">
-              <thead><tr><th>{t.object}</th><th>{t.offset_path}</th><th>{t.fileSize}</th><th>{t.boundary}</th><th>{t.identifyConfidence}</th><th>{t.architecture}</th><th>SHA-256</th><th>{t.commandGroupActions}</th></tr></thead>
-              <tbody>{visibleObjects.slice(currentObjectPage * 100, (currentObjectPage + 1) * 100).map(object => (
-                <tr key={object.id} className={selectedId === object.id ? "selected-row" : ""} onClick={() => setSelectedId(object.id)}>
-                  <td><span className="responsive-data-label">{t.object}</span>
-                    <div className="firmware-object-title">
-                      <AButton variant="text" title={object.virtualPath} aria-pressed={selectedId === object.id} onClick={() => {
-                        setSelectedId(object.id);
-                        previewRef.current?.focus({ preventScroll: true });
-                        previewRef.current?.scrollIntoView({ block: "start" });
-                      }}>{object.label}</AButton>
-                      <small>{object.origin}</small>
-                    </div>
-                  </td>
-                  <td><span className="responsive-data-label">{t.offset_path}</span>
-                    <span>{object.origin === "signature" ? `0x${object.offset.toString(16).toUpperCase()}` : object.virtualPath}</span>
-                  </td>
-                  <td><span className="responsive-data-label">{t.fileSize}</span><span>{formatBytes(object.size)}</span></td>
-                  <td title={object.detail}><span className="responsive-data-label">{t.boundary}</span><span>{object.extent}</span></td>
-                  <td><span className="responsive-data-label">{t.identifyConfidence}</span><span>{object.confidence}</span></td>
-                  <td><span className="responsive-data-label">{t.architecture}</span><span>{object.architecture || "--"}</span></td>
-                  <td title={object.sha256}><span className="responsive-data-label">SHA-256</span><span>{object.sha256 ? object.sha256.slice(0, 14) + "…" : "--"}</span></td>
-                  <td><span className="responsive-data-label">{t.commandGroupActions}</span>{objectActions(object)}</td>
-                </tr>
-              ))}
-              </tbody>
-            </table>
+          <div className="firmware-object-filters">
+            <input className="text-input" type="search" value={filter} onChange={event => { setFilter(event.currentTarget.value); setObjectPage(0); }}
+              aria-label={t.firmwareObjectSearch} placeholder={t.firmwareObjectSearchPlaceholder} aria-keyshortcuts="ArrowDown Enter"
+              onKeyDown={event => {
+                if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.repeat
+                  || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                const first = objectList.current?.querySelector<HTMLButtonElement>("[data-firmware-object]");
+                if (!first) return;
+                if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  first.focus();
+                } else if (event.key === "Enter" && visibleObjects.length === 1) {
+                  event.preventDefault();
+                  inspect({ kind: "object", object: visibleObjects[0] }, first);
+                }
+              }} />
+            <select className="text-input" aria-label={t.firmwareObjectOrigin} value={origin}
+              onChange={event => { setOrigin(event.currentTarget.value as ObjectOrigin); setObjectPage(0); }}>
+              {(Object.keys(originLabels) as ObjectOrigin[]).map(value => <option key={value} value={value}>{originLabels[value]}</option>)}
+            </select>
           </div>
-          {objectPages > 1 && <div className="button-row compact-buttons">
-            <AButton disabled={!currentObjectPage} onClick={() => setObjectPage(currentObjectPage - 1)}>{t.previous}</AButton>
-            <span>{currentObjectPage + 1} / {objectPages}</span>
-            <AButton disabled={currentObjectPage + 1 >= objectPages} onClick={() => setObjectPage(currentObjectPage + 1)}>{t.next}</AButton>
-          </div>}
+          {objectError && <ErrorNotice message={objectError} />}
+          {visibleObjects.length ? <PagedResults t={t} label={t.embedded_objects} page={currentObjectPage} pageSize={OBJECTS_PER_PAGE}
+            total={visibleObjects.length} scope={visibleObjects} onPageChange={setObjectPage} className="firmware-object-pager">
+            <ResponsiveDataTable label={t.embedded_objects} scrollClassName="firmware-object-scroll" scrollRef={objectList}
+              headings={[t.object, t.offset_path, t.fileSize, t.boundary, t.identifyConfidence, t.architecture, "SHA-256", t.commandGroupActions]}
+              pagination={{ first: objectStart, total: visibleObjects.length }}
+              rows={visibleObjects.slice(objectStart, objectStart + OBJECTS_PER_PAGE).map((object, index) => ({
+                key: object.id, selected: selected?.id === object.id,
+                cells: [
+                  <div className="firmware-object-title">
+                    <AButton variant="text" title={object.virtualPath} data-firmware-object={object.id}
+                      aria-label={`${object.label} · ${object.virtualPath}`} aria-pressed={selected?.id === object.id}
+                      aria-keyshortcuts={pagedRowShortcuts} onKeyDown={event => moveRowFocus(event, objectStart + index)}
+                      onClick={event => inspect({ kind: "object", object }, event.currentTarget)}>{object.label}</AButton>
+                    <small>{originLabels[object.origin]}</small>
+                  </div>,
+                  object.origin === "signature" ? `0x${object.offset.toString(16).toUpperCase()}` : object.virtualPath,
+                  formatBytes(object.size), <span title={object.detail}>{objectLabels.extent[object.extent]}</span>, objectLabels.confidence[object.confidence],
+                  object.architecture || "--", <span title={object.sha256}>{object.sha256 ? object.sha256.slice(0, 14) + "…" : "--"}</span>,
+                  objectActions(object),
+                ],
+              }))} />
+          </PagedResults> : <div className="empty-state" role="status">{t.no_matching_entries}</div>}
         </div>
 
-        <div className="tool-panel wide-panel firmware-preview-panel" ref={previewRef} tabIndex={-1}>
+        <div className="tool-panel wide-panel firmware-preview-panel" ref={previewRef} tabIndex={-1} onKeyDown={event => {
+          if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229
+            || (!sourceContext && !returnPosition.current)) return;
+          const control = event.target;
+          if (control instanceof HTMLElement && (control.isContentEditable || control.closest("input, textarea, select"))) return;
+          event.preventDefault();
+          event.stopPropagation();
+          returnToSelection();
+        }}>
           <ToolPanelHeader title={t.hex_context}
-            subtitle={preview ? `${preview.expanded ? t.archive_entry_preview + " · " : ""}0x${preview.offset.toString(16).toUpperCase()}` : undefined}
-            actions={selected && objectActions(selected)} />
-          {selected && <InfoTable rows={[
+            subtitle={sourceContext ? session.analysis.name : selected?.virtualPath ?? session.analysis.name}
+            actions={<>
+              {(sourceContext || returnPosition.current) && <AButton variant="text" className="firmware-preview-return" aria-keyshortcuts="Escape" onClick={returnToSelection}>
+                {sourceContext ? t.firmwareBackToObject : returnPosition.current?.directory ? t.backToResultRow : t.firmwareBackToMap}
+              </AButton>}
+              {selected && !sourceContext && objectActions(selected)}
+            </>} />
+          {inspection && readerRef.current && <div className="firmware-byte-scope" hidden={Boolean(sourceContext)}>
+            <FirmwareBytePreview key={inspection.key} reader={readerRef.current}
+              session={session} target={inspection.target} active={active} t={t}
+              sourceAction={selected?.origin === "signature" ? { label: t.firmwareViewInSource, onOpen: openSourceContext } : undefined} />
+          </div>}
+          {sourceContext && readerRef.current && <div className="firmware-byte-scope">
+            <FirmwareBytePreview reader={readerRef.current} session={session} target={{ kind: "source", offset: sourceContext.offset }} active={active} t={t} />
+          </div>}
+          {selected && !sourceContext && <InfoTable rows={[
             [t.object, selected.label],
             [t.virtual_path, selected.virtualPath],
             [t.analyzer, analyzerTargetLabel(selected.analyzer, english)],
             [t.boundary_evidence, selected.detail]
           ]} />}
-          <pre className="mono-block firmware-hex-preview">{preview?.text || t.select_an_object_or_entropy_block}</pre>
         </div>
       </>}
     </div>

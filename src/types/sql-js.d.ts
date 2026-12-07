@@ -22,14 +22,15 @@
 declare module "sql.js" {
   export type SqlValue = string | number | null | Uint8Array;
 
-  export type QueryExecResult = {
+  export type QueryExecResult<T = SqlValue> = {
     columns: string[];
-    values: SqlValue[][];
+    values: T[][];
   };
 
   export type Statement = {
     bind(values?: SqlValue[] | Record<string, SqlValue>): boolean;
     step(): boolean;
+    get(params: null, config: { useBigInt: true }): (SqlValue | bigint)[];
     getAsObject(): Record<string, SqlValue>;
     getColumnNames(): string[];
     free(): void;
@@ -37,8 +38,11 @@ declare module "sql.js" {
 
   export type Database = {
     exec(sql: string): QueryExecResult[];
+    exec(sql: string, params: undefined, config: { useBigInt: true }): QueryExecResult<SqlValue | bigint>[];
     run(sql: string, params?: SqlValue[]): Database;
+    create_function(name: string, callback: (...values: SqlValue[]) => SqlValue): Database;
     prepare(sql: string): Statement;
+    getRowsModified(): number;
     export(): Uint8Array;
     close(): void;
   };
@@ -47,7 +51,10 @@ declare module "sql.js" {
     Database: new (data?: Uint8Array) => Database;
   };
 
-  export default function initSqlJs(config?: { locateFile?: (file: string) => string }): Promise<SqlJsStatic>;
+  export default function initSqlJs(config?: {
+    locateFile?: (file: string) => string;
+    wasmBinary?: ArrayBuffer;
+  }): Promise<SqlJsStatic>;
 }
 
 declare module "*.wasm?url" {

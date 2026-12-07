@@ -51,12 +51,14 @@ export function LegalConsentModal({ t, open, onAccept }: LegalConsentModalProps)
         </div>
       )}
     >
-      <p className="legal-consent-body">{t.legalNoticeBody}</p>
-      <ul className="legal-consent-list">
-        {[t.legalAuthorization, t.legalLawfulUse, t.legalOutputReview, t.legalDataCare, t.legalLocalData].map((item) => (
-          <li key={item}><CheckCircleFilled aria-hidden="true" /><span>{item}</span></li>
-        ))}
-      </ul>
+      <div className="legal-consent-summary" role="region" aria-label={t.legalNoticeTitle} tabIndex={0}>
+        <p className="legal-consent-body">{t.legalNoticeBody}</p>
+        <ul className="legal-consent-list">
+          {[t.legalAuthorization, t.legalLawfulUse, t.legalOutputReview, t.legalDataCare, t.legalLocalData].map((item) => (
+            <li key={item}><CheckCircleFilled aria-hidden="true" /><span>{item}</span></li>
+          ))}
+        </ul>
+      </div>
     </Modal>
   );
 }

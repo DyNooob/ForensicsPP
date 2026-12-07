@@ -59,16 +59,22 @@ function derChildren(bytes: Uint8Array, node: DerNode) {
 }
 
 function decodeOid(bytes: Uint8Array, node: DerNode) {
-  if (node.tag !== 0x06 || node.contentStart >= node.end) return "";
-  const first = bytes[node.contentStart];
-  const parts = [Math.floor(first / 40), first % 40];
-  let value = 0;
-  for (let cursor = node.contentStart + 1; cursor < node.end; cursor += 1) {
-    value = value * 128 + (bytes[cursor] & 0x7f);
-    if ((bytes[cursor] & 0x80) === 0) {
+  const length = node.end - node.contentStart;
+  if (node.tag !== 0x06 || length === 0 || length > 128 || (bytes[node.end - 1] & 0x80)) return "";
+  const parts: bigint[] = [];
+  let value = 0n;
+  for (let cursor = node.contentStart; cursor < node.end; cursor += 1) {
+    const byte = bytes[cursor];
+    if (value === 0n && byte === 0x80) return ""; // Redundant leading base-128 group.
+    value = (value << 7n) | BigInt(byte & 0x7f);
+    if (byte & 0x80) continue;
+    if (parts.length === 0) {
+      const firstArc = value >= 80n ? 2n : value / 40n;
+      parts.push(firstArc, value - firstArc * 40n);
+    } else {
       parts.push(value);
-      value = 0;
     }
+    value = 0n;
   }
   return parts.join(".");
 }
@@ -83,28 +89,62 @@ const oidLabels: Record<string, string> = {
   "1.2.840.113549.1.9.1": "emailAddress"
 };
 
-function decodeDerString(bytes: Uint8Array, node: DerNode) {
-  const raw = bytes.subarray(node.contentStart, node.end);
-  try {
-    if (node.tag === 0x1e) return new TextDecoder("utf-16be").decode(raw);
-    if (node.tag === 0x0c) return new TextDecoder("utf-8").decode(raw);
-  } catch {
-    // Fall back to byte-preserving ASCII-ish decoding below.
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const utf16be = new TextDecoder("utf-16be", { fatal: true, ignoreBOM: true });
+const utf8Encoder = new TextEncoder();
+
+function decodeUniversalString(raw: Uint8Array): string | null {
+  if (raw.length % 4 !== 0) return null;
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  let text = "";
+  for (let offset = 0; offset < view.byteLength; offset += 4) {
+    const codePoint = view.getUint32(offset);
+    if (codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return null;
+    text += String.fromCodePoint(codePoint);
   }
-  return Array.from(raw, (byte) => byte >= 0x20 && byte <= 0x7e ? String.fromCharCode(byte) : "").join("");
+  return text;
+}
+
+function decodeDerString(raw: Uint8Array, tag: number): string | null {
+  try {
+    if (tag === 0x0c) return utf8.decode(raw);
+    if (tag === 0x1c) return decodeUniversalString(raw);
+    if (tag === 0x1e) {
+      const text = utf16be.decode(raw);
+      return /[\u{10000}-\u{10ffff}]/u.test(text) ? null : text;
+    }
+  } catch {
+    return null;
+  }
+  // NumericString, PrintableString, TeletexString (ASCII subset), IA5String, VisibleString.
+  if ([0x12, 0x13, 0x14, 0x16, 0x1a].includes(tag) && raw.every((byte) => byte < 0x80)) return utf8.decode(raw);
+  return null;
+}
+
+function escapeNameValue(text: string) {
+  return text.replace(/[\\",+=<>;]|^#|^ | $/g, "\\$&")
+    .replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, (character) =>
+      Array.from(utf8Encoder.encode(character), (byte) => `\\${byte.toString(16).padStart(2, "0").toUpperCase()}`).join(""));
 }
 
 function decodeName(bytes: Uint8Array, node: DerNode) {
   if (node.tag !== 0x30) return "--";
   const parts: string[] = [];
   for (const set of derChildren(bytes, node)) {
+    if (set.tag !== 0x31) continue;
+    const relativeName: string[] = [];
     for (const sequence of derChildren(bytes, set)) {
+      if (sequence.tag !== 0x30) continue;
       const fields = derChildren(bytes, sequence);
-      if (fields.length < 2) continue;
-      const oid = decodeOid(bytes, fields[0]);
-      const value = decodeDerString(bytes, fields[1]);
-      if (value) parts.push(`${oidLabels[oid] ?? oid}=${value}`);
+      if (fields.length !== 2) continue;
+      const [type, value] = fields;
+      const oid = decodeOid(bytes, type);
+      if (!oid) continue;
+      const text = decodeDerString(bytes.subarray(value.contentStart, value.end), value.tag);
+      const formatted = text === null ? `#${hex(bytes, value.start, value.end - value.start, 128)}` : escapeNameValue(text);
+      relativeName.push(`${oidLabels[oid] ?? oid}=${formatted}`);
     }
+    if (relativeName.length) parts.push(relativeName.join("+"));
   }
   return parts.join(", ") || "--";
 }

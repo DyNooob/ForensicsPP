@@ -20,10 +20,11 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { copyText } from "../src/utils/clipboard";
+import { clearCopyFeedback, copyText, getCopyFeedback, subscribeCopyFeedback } from "../src/utils/clipboard";
 
 describe("clipboard fallback", () => {
   afterEach(() => {
+    clearCopyFeedback();
     vi.unstubAllGlobals();
   });
 
@@ -56,5 +57,30 @@ describe("clipboard fallback", () => {
     expect(textarea.value).toBe("static release");
     expect(documentMock.execCommand).toHaveBeenCalledWith("copy");
     expect(textarea.remove).toHaveBeenCalled();
+  });
+
+  it("ignores a denied write that settles after a newer copy", async () => {
+    let denyEarlierWrite: (reason: Error) => void = () => {};
+    const earlier = new Promise<void>((_, reject) => { denyEarlierWrite = reject; });
+    const writeText = vi.fn((text: string) => text === "older" ? earlier : Promise.resolve());
+    const execCommand = vi.fn(() => false);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    vi.stubGlobal("document", { body: {}, execCommand });
+    const listener = vi.fn();
+    const unsubscribe = subscribeCopyFeedback(listener);
+
+    try {
+      const pending = copyText("older");
+      await expect(copyText("newer")).resolves.toBe(true);
+      const newerFeedback = getCopyFeedback();
+      expect(newerFeedback?.kind).toBe("success");
+      denyEarlierWrite(new Error("Clipboard access denied"));
+      await expect(pending).resolves.toBe(false);
+      expect(execCommand).not.toHaveBeenCalled();
+      expect(getCopyFeedback()).toBe(newerFeedback);
+      expect(listener).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+    }
   });
 });

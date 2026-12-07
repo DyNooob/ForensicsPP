@@ -35,7 +35,7 @@ type RuleSourceRange = NonNullable<YaraRuleDef["sourceRange"]>;
 function RuleMatches({ result, t, onSelect, onOpenSource }: {
   result: YaraRuleResult;
   t: Translation;
-  onSelect: (offset: number) => void;
+  onSelect?: (offset: number) => void;
   onOpenSource: (range: RuleSourceRange) => void;
 }) {
   const [expanded, setExpanded] = React.useState(false);
@@ -87,7 +87,9 @@ function RuleMatches({ result, t, onSelect, onOpenSource }: {
           rows={hit.matches.slice(first, first + OFFSETS_PER_PAGE).map(match => ({
             key: match.offset,
             cells: [
-              <AButton variant="text" aria-label={`${t.hex_viewer} · ${hex(match.offset)}`} onClick={() => onSelect(match.offset)}>{hex(match.offset)}</AButton>,
+              onSelect
+                ? <AButton variant="text" aria-label={`${t.hex_viewer} · ${hex(match.offset)}`} onClick={() => onSelect(match.offset)}>{hex(match.offset)}</AButton>
+                : <code>{hex(match.offset)}</code>,
               String(match.length),
               match.context || "—"
             ]
@@ -105,7 +107,7 @@ function RuleMatches({ result, t, onSelect, onOpenSource }: {
 export function YaraResults({ result, t, onSelect, onOpenSource }: {
   result: YaraScanResult;
   t: Translation;
-  onSelect: (offset: number) => void;
+  onSelect?: (offset: number) => void;
   onOpenSource: (range: RuleSourceRange) => void;
 }) {
   const [query, setQuery] = React.useState("");

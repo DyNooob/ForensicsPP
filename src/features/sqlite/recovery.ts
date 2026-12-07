@@ -43,6 +43,8 @@ export type SqliteRecoveredRecord = {
   pageNumber: number;
   offset: number;
   payloadOffset: number;
+  fileOffset: number;
+  payloadFileOffset: number;
   source: "main" | "wal";
   area: SqliteRecoveryArea;
   walFrame: number | null;
@@ -221,27 +223,22 @@ function localTableLeafPayloadBytes(payloadSize: number, usableSize: number) {
 }
 
 function readOverflowPayload(database: Uint8Array, firstPage: number, bytesNeeded: number, pageSize: number, usableSize: number) {
-  const output = new Uint8Array(bytesNeeded);
+  const payloadPerPage = usableSize - 4;
+  const pageCount = Math.floor(database.length / pageSize);
+  const requiredPages = Math.ceil(bytesNeeded / payloadPerPage);
+  if (!firstPage || requiredPages > Math.min(pageCount, 256)) return null;
   const pages: number[] = [];
   const seen = new Set<number>();
-  let cursor = 0;
+  const view = new DataView(database.buffer, database.byteOffset, database.byteLength);
   let page = firstPage;
-  while (page && cursor < bytesNeeded && pages.length < 256) {
-    if (seen.has(page)) return null;
+  while (pages.length < requiredPages) {
+    if (!page || page > pageCount || seen.has(page)) return null;
     seen.add(page);
-    const pageStart = (page - 1) * pageSize;
-    if (pageStart < 0 || pageStart + 4 > database.length) return null;
-    const pageEnd = Math.min(database.length, pageStart + usableSize);
-    const next = new DataView(database.buffer, database.byteOffset + pageStart, 4).getUint32(0, false);
-    const available = Math.max(0, pageEnd - (pageStart + 4));
-    const take = Math.min(bytesNeeded - cursor, available);
-    if (!take) return null;
-    output.set(database.subarray(pageStart + 4, pageStart + 4 + take), cursor);
-    cursor += take;
     pages.push(page);
-    page = next;
+    page = view.getUint32((page - 1) * pageSize, false);
   }
-  return cursor === bytesNeeded ? { bytes: output, pages } : null;
+  if (page) return null;
+  return pages;
 }
 function recordKey(record: SqliteRecoveredRecord) {
   return `${record.pageNumber}:${record.payloadOffset}:${record.values.map((value) => `${value.serialType}:${value.value}`).join("|")}`;
@@ -267,7 +264,8 @@ export function recoverSqliteTableLeafCell(
   offset: number,
   end: number,
   encoding: string,
-  context: Pick<SqliteRecoveryRegion, "pageNumber" | "area" | "source" | "walFrame">
+  context: Pick<SqliteRecoveryRegion, "pageNumber" | "area" | "source" | "walFrame">,
+  geometry = sqlitePageGeometry(bytes)
 ): SqliteRecoveredRecord | null {
   const payloadLengthVarint = readVarint(bytes, offset, end);
   if (!payloadLengthVarint) return null;
@@ -278,11 +276,11 @@ export function recoverSqliteTableLeafCell(
   if (!rowidVarint) return null;
   const payloadOffset = rowidOffset + rowidVarint.length;
 
-  let payloadBytes: Uint8Array;
+  let payloadBytes = bytes;
+  let parsedOffset = payloadOffset;
   let overflowPages: number[] = [];
   let overflowBytes = 0;
   let recovery: SqliteRecoveryMode = "cell";
-  const geometry = sqlitePageGeometry(bytes);
   if (geometry) {
     const localBytes = localTableLeafPayloadBytes(payloadSize, geometry.usableSize);
     const localEnd = payloadOffset + localBytes;
@@ -290,34 +288,40 @@ export function recoverSqliteTableLeafCell(
     if (localBytes < payloadSize) {
       if (localEnd + 4 > end || localEnd + 4 > bytes.length) return null;
       const firstOverflowPage = new DataView(bytes.buffer, bytes.byteOffset + localEnd, 4).getUint32(0, false);
-      const overflow = readOverflowPayload(bytes, firstOverflowPage, payloadSize - localBytes, geometry.pageSize, geometry.usableSize);
-      if (!overflow) return null;
+      overflowBytes = payloadSize - localBytes;
+      const pages = readOverflowPayload(bytes, firstOverflowPage, overflowBytes, geometry.pageSize, geometry.usableSize);
+      if (!pages) return null;
       payloadBytes = new Uint8Array(payloadSize);
       payloadBytes.set(bytes.subarray(payloadOffset, localEnd));
-      payloadBytes.set(overflow.bytes, localBytes);
-      overflowPages = overflow.pages;
-      overflowBytes = overflow.bytes.length;
+      let cursor = localBytes;
+      for (const page of pages) {
+        const start = (page - 1) * geometry.pageSize + 4;
+        const length = Math.min(geometry.usableSize - 4, payloadSize - cursor);
+        payloadBytes.set(bytes.subarray(start, start + length), cursor);
+        cursor += length;
+      }
+      parsedOffset = 0;
+      overflowPages = pages;
       recovery = "cell-overflow";
-    } else {
-      payloadBytes = bytes.slice(payloadOffset, payloadOffset + payloadSize);
     }
   } else {
     const payloadEnd = payloadOffset + payloadSize;
     if (payloadEnd > end) return null;
-    payloadBytes = bytes.slice(payloadOffset, payloadEnd);
   }
 
-  const parsed = parseRecordPayload(payloadBytes, 0, payloadBytes.length, encoding);
+  const parsed = parseRecordPayload(payloadBytes, parsedOffset, parsedOffset + payloadSize, encoding);
   if (!parsed || parsed.size !== payloadSize) return null;
   return {
     pageNumber: context.pageNumber,
     offset,
     payloadOffset,
+    fileOffset: offset,
+    payloadFileOffset: payloadOffset,
     source: context.source,
     area: context.area,
     walFrame: context.walFrame ?? null,
     recovery,
-    rowid: rowidVarint.value.toString(),
+    rowid: BigInt.asIntN(64, rowidVarint.value).toString(),
     payloadSize,
     columnCount: parsed.values.length,
     values: parsed.values,
@@ -336,6 +340,7 @@ export function recoverSqliteTableLeafCell(
 export function recoverSqliteRecords(bytes: Uint8Array, regions: SqliteRecoveryRegion[], encoding: string) {
   const output: SqliteRecoveredRecord[] = [];
   const seen = new Set<string>();
+  const geometry = sqlitePageGeometry(bytes);
   let scanned = 0;
 
   for (const region of regions) {
@@ -348,7 +353,7 @@ export function recoverSqliteRecords(bytes: Uint8Array, regions: SqliteRecoveryR
     scanned += regionBudget;
 
     for (let offset = start; offset < scanEnd - 3 && output.length < maximumRecoveredRecords; offset += 1) {
-      const cell = recoverSqliteTableLeafCell(bytes, offset, scanEnd, encoding, region);
+      const cell = recoverSqliteTableLeafCell(bytes, offset, scanEnd, encoding, region, geometry);
       if (cell) addRecord(output, seen, cell);
 
       const payload = parseRecordPayload(bytes, offset, scanEnd, encoding);
@@ -357,6 +362,8 @@ export function recoverSqliteRecords(bytes: Uint8Array, regions: SqliteRecoveryR
         pageNumber: region.pageNumber,
         offset,
         payloadOffset: offset,
+        fileOffset: offset,
+        payloadFileOffset: offset,
         source: region.source,
         area: region.area,
         walFrame: region.walFrame ?? null,

@@ -33,6 +33,7 @@ import {
   type AnalysisEnvelope,
   type AnalysisSource
 } from "../src/features/analysis/resultStore";
+import { rememberDroppedFilePath } from "../src/utils/filePaths";
 
 function makeResult(toolId: "binary", source: AnalysisSource[], label: string): AnalysisEnvelope {
   return {
@@ -153,6 +154,16 @@ describe("result store — multi-run export / import (beta.6 §10)", () => {
     clearWorkspaceAnalysisResult("binary");
     expect(currentAnalysisSourceFiles("binary", live)).toEqual([]);
     expect(currentAnalysisResult("binary")).toBe(live);
+  });
+
+  it("preserves the relative path of the exact file supplied by the workspace", () => {
+    const file = new File([new Uint8Array(10)], "a.bin");
+    rememberDroppedFilePath(file, "Case Files/device-b/a.bin", {});
+    publishAnalysisResult("binary", makeResult("binary", evidence, "dropped"), [file]);
+    const result = currentAnalysisResult("binary")!;
+    expect(result.source[0].name).toBe("Case Files/device-b/a.bin");
+    expect(currentAnalysisSourceFiles("binary", result)).toEqual([file]);
+    expect(analysisResultSnapshots()[0].result.source[0].name).toBe(result.source[0].name);
   });
 
   it("replaces a prior case archive without evicting workbench runs of the same evidence", () => {

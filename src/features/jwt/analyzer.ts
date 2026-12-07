@@ -20,11 +20,13 @@
  */
 
 import CryptoJS from "crypto-js";
-import { uniqueValues } from "../../utils/collections";
 import { base64UrlDecode, base64UrlEncode, base64UrlToBytes } from "../../utils/base64";
+import { readLosslessJson } from "../json/lossless";
 
 export const MAX_JWT_INPUT_CHARS = 8 * 1024 * 1024;
 export const MAX_JWT_TOKEN_CHARS = 2 * 1024 * 1024;
+export const MAX_JWT_TOKENS = 200;
+const MAX_JWT_CANDIDATES = 1000;
 
 export function signJwtHS256(header: string, payload: string, secret: string) {
   return signJwtHmac("HS256", header, payload, secret);
@@ -204,6 +206,42 @@ function parseJwtPart(part: string) {
   return JSON.parse(base64UrlDecode(part));
 }
 
+function decodeJwtObject(part: string) {
+  const bytes = base64UrlToBytes(part);
+  const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  const value: unknown = JSON.parse(source);
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("JWT header and claims must be JSON objects");
+  return { value: value as Record<string, unknown>, source, bytes: bytes.length };
+}
+
+function layoutJwtObject(source: string) {
+  const result = readLosslessJson(source);
+  return "normalized" in result
+    ? { text: result.normalized || source, duplicates: result.duplicateCount, paths: result.paths }
+    : { text: source, duplicates: 0, paths: [] };
+}
+
+export type JwtTimeStatus = "missing" | "invalid" | "issued" | "future" | "started" | "waiting" | "expired" | "unexpired";
+
+export function jwtTimeClaims(payload: Record<string, unknown> | null, nowMs: number) {
+  return (["iat", "nbf", "exp"] as const).map(name => {
+    const value = payload?.[name];
+    let status: JwtTimeStatus = "missing";
+    if (!payload || !Object.prototype.hasOwnProperty.call(payload, name)) return { name, value, utc: "", status };
+    const milliseconds = typeof value === "number" ? value * 1000 : NaN;
+    const date = new Date(milliseconds);
+    if (!Number.isFinite(milliseconds) || Number.isNaN(date.getTime())) {
+      status = "invalid";
+      return { name, value, utc: "", status };
+    }
+    const future = milliseconds > nowMs;
+    if (name === "exp") status = future ? "unexpired" : "expired";
+    else if (name === "nbf") status = future ? "waiting" : "started";
+    else status = future ? "future" : "issued";
+    return { name, value, utc: date.toISOString(), status };
+  });
+}
+
 function formatJwtDate(value: unknown) {
   if (typeof value !== "number" || !Number.isFinite(value)) return "--";
   const date = new Date(value * 1000);
@@ -301,33 +339,50 @@ export async function verifyJwtAsymmetricSignature(token: string, keyText: strin
 
 function stringifyClaim(value: unknown) {
   if (value == null) return "--";
-  if (Array.isArray(value)) return value.join(", ");
-  if (typeof value === "object") return JSON.stringify(value);
+  if (Array.isArray(value) && value.every(item => typeof item === "string")) return value.join(", ");
+  if (typeof value === "object") {
+    try { return JSON.stringify(value); } catch { return "…"; }
+  }
   return String(value);
 }
 
-export function inspectJwtToken(token: string, secret: string) {
+export type JwtSignatureState = "unverified" | "valid" | "invalid" | "missing" | "unsigned" | "unsupported" | "malformed" | "encrypted";
+
+function inspectionMessage(message: string, failed = false) {
+  return {
+    rows: [["JWT", message]] as [string, string][],
+    claimRows: [] as [string, string][],
+    findings: failed ? [{ level: "warn", title: "JWT parse failed", detail: message }] : [],
+    headerText: "", payloadText: "", rawHeader: "", rawPayload: "",
+    headerObject: null, payloadObject: null,
+    signatureState: "malformed" as JwtSignatureState,
+    result: message,
+  };
+}
+
+export function inspectJwtToken(token: string, secret: string, nowMs = Date.now()) {
   const trimmed = token.trim();
-  if (!trimmed) {
-    return {
-      rows: [["JWT", "Paste or generate a token"]] as Array<[string, string]>,
-      claimRows: [] as Array<[string, string]>,
-      findings: [] as Array<{ level: string; title: string; detail: string }>,
-      headerText: "",
-      payloadText: "",
-      headerObject: null as Record<string, unknown> | null,
-      payloadObject: null as Record<string, unknown> | null,
-      result: ""
-    };
-  }
+  if (!trimmed) return inspectionMessage("Paste or generate a token");
 
   try {
-    const parts = trimmed.split(".");
-    if (parts.length < 2 || parts.length > 3) throw new Error("JWT should contain header.payload.signature");
+    if (trimmed.length > MAX_JWT_TOKEN_CHARS) throw new Error("JWT exceeds the single-token input limit");
+    const parts = trimmed.split(".", 6);
+    if (parts.length < 2 || parts.length === 4 || parts.length > 5) throw new Error("Expected a compact JWS or JWE");
     const [encodedHeader, encodedPayload, signature = ""] = parts;
-    const headerObject = parseJwtPart(encodedHeader) as Record<string, unknown>;
-    const payloadObject = parseJwtPart(encodedPayload) as Record<string, unknown>;
-    const alg = String(headerObject.alg ?? "unknown");
+    const { value: headerObject, source: rawHeader, bytes: headerBytes } = decodeJwtObject(encodedHeader);
+    const alg = typeof headerObject.alg === "string" && headerObject.alg ? headerObject.alg : "unknown";
+    const prettyHeader = layoutJwtObject(rawHeader);
+    if (parts.length === 5) {
+      if (typeof headerObject.enc !== "string" || !headerObject.enc || alg === "unknown" || !parts[2] || !parts[4]) throw new Error("Invalid compact JWE structure");
+      return {
+        ...inspectionMessage("Encrypted JWE"),
+        rows: [["alg", alg], ["enc", headerObject.enc], ["kid", stringifyClaim(headerObject.kid)], ["typ", stringifyClaim(headerObject.typ)], ["segments", "5"]] as [string, string][],
+        headerObject, rawHeader, headerText: prettyHeader.text,
+        signatureState: "encrypted" as JwtSignatureState,
+      };
+    }
+    const { value: payloadObject, source: rawPayload, bytes: payloadBytes } = decodeJwtObject(encodedPayload);
+    const prettyPayload = layoutJwtObject(rawPayload);
     const rows: Array<[string, string]> = [
       ["alg", alg],
       ["typ", stringifyClaim(headerObject.typ)],
@@ -340,83 +395,108 @@ export function inspectJwtToken(token: string, secret: string) {
       ["scope", stringifyClaim(payloadObject.scope ?? payloadObject.scp)],
       ["azp / client_id", stringifyClaim(payloadObject.azp ?? payloadObject.client_id)],
       ["segments", String(parts.length)],
-      ["header bytes", String(new Blob([base64UrlDecode(encodedHeader)]).size)],
-      ["payload bytes", String(new Blob([base64UrlDecode(encodedPayload)]).size)],
+      ["header bytes", String(headerBytes)],
+      ["payload bytes", String(payloadBytes)],
       ["signature bytes", signature ? String(Math.floor(signature.length * 3 / 4)) : "0"]
     ];
     const registeredClaims = new Set(["iss", "sub", "aud", "exp", "nbf", "iat", "jti"]);
+    const originalValues = new Map(prettyPayload.paths.map(row => [row.path, row]));
     const claimRows: Array<[string, string]> = [
       ["iat", formatJwtDate(payloadObject.iat)],
       ["nbf", formatJwtDate(payloadObject.nbf)],
       ["exp", formatJwtDate(payloadObject.exp)],
       ...Object.entries(payloadObject)
         .filter(([key]) => !["iat", "nbf", "exp"].includes(key))
-        .map(([key, value]) => [registeredClaims.has(key) ? `${key} (registered)` : key, stringifyClaim(value)] as [string, string])
+        .map(([key, value]): [string, string] => {
+          const label = registeredClaims.has(key) ? `${key} (registered)` : key;
+          const location = /^[A-Za-z_$][\w$]*$/.test(key) ? "$." + key : "$[" + JSON.stringify(key) + "]";
+          const original = originalValues.get(location);
+          if (!original) return [label, "…"];
+          if (original.type === "string") {
+            const text = typeof value === "string" ? value : stringifyClaim(value);
+            return [label, text.length > 512 ? text.slice(0, 512) + "…" : text];
+          }
+          const end = Math.min(original.end, original.start + 512);
+          return [label, rawPayload.slice(original.start, end) + (end < original.end ? "…" : "")];
+        })
     ];
     const messages: string[] = [];
     const findings: Array<{ level: string; title: string; detail: string }> = [];
-    const nowSeconds = Math.floor(Date.now() / 1000);
+    const nowSeconds = nowMs / 1000;
+    const timeClaims = jwtTimeClaims(payloadObject, nowMs);
     let expires = "--";
     let notBefore = "--";
     let signatureStatus = "--";
+    let signatureState: JwtSignatureState = "unverified";
 
-    if (typeof payloadObject.exp === "number") {
+    if (typeof payloadObject.exp === "number" && timeClaims[2].status !== "invalid") {
       const diff = payloadObject.exp - nowSeconds;
-      expires = diff < 0 ? `expired ${formatSecondsDuration(diff)} ago` : `valid for ${formatSecondsDuration(diff)}`;
+      expires = diff <= 0 ? `expired ${formatSecondsDuration(Math.floor(-diff))} ago` : `valid for ${formatSecondsDuration(Math.ceil(diff))}`;
       messages.push(`exp: ${expires}`);
-      if (diff < 0) findings.push({ level: "warn", title: "Token expired", detail: `exp=${formatJwtDate(payloadObject.exp)}` });
+      if (diff <= 0) findings.push({ level: "warn", title: "Token expired", detail: `exp=${formatJwtDate(payloadObject.exp)}` });
       if (typeof payloadObject.iat === "number" && payloadObject.exp - payloadObject.iat > 86400 * 30) findings.push({ level: "warn", title: "Long validity window", detail: `exp - iat = ${formatSecondsDuration(payloadObject.exp - payloadObject.iat)}` });
-    } else {
+    } else if (timeClaims[2].status === "missing") {
       findings.push({ level: "warn", title: "Missing exp claim", detail: "No explicit expiration claim was found." });
     }
-    if (typeof payloadObject.nbf === "number" && payloadObject.nbf > nowSeconds) {
-      notBefore = `not valid for ${formatSecondsDuration(payloadObject.nbf - nowSeconds)}`;
+    for (const claim of timeClaims.filter(item => item.status === "invalid")) {
+      findings.push({ level: "warn", title: "Invalid time claim", detail: claim.name });
+    }
+    if (typeof payloadObject.nbf === "number" && timeClaims[1].status === "waiting") {
+      notBefore = `not valid for ${formatSecondsDuration(Math.ceil(payloadObject.nbf - nowSeconds))}`;
       messages.push(`nbf: ${notBefore}`);
       findings.push({ level: "warn", title: "Token not valid yet", detail: `nbf=${formatJwtDate(payloadObject.nbf)}` });
-    } else if (typeof payloadObject.nbf === "number") {
+    } else if (timeClaims[1].status === "started") {
       notBefore = "valid";
     }
     if (typeof payloadObject.iat === "number" && payloadObject.iat > nowSeconds + 300) findings.push({ level: "warn", title: "Issued-at is in the future", detail: `iat=${formatJwtDate(payloadObject.iat)}` });
     if (alg.toLowerCase() === "none") {
-      signatureStatus = "unsigned (alg=none)";
-      messages.push("alg=none: unsigned token");
-      findings.push({ level: "warn", title: "Unsigned JWT", detail: "Header alg is none." });
-    }
-    if (["HS256", "HS384", "HS512"].includes(alg) && signature) {
+      signatureState = signature ? "malformed" : "unsigned";
+      signatureStatus = signature ? "unexpected signature (alg=none)" : "unsigned (alg=none)";
+      messages.push(signatureStatus);
+      findings.push({ level: "warn", title: signature ? "Unexpected signature" : "Unsigned JWT", detail: "Header alg is none." });
+    } else if (["HS256", "HS384", "HS512"].includes(alg) && signature) {
       if (!secret) {
         signatureStatus = `secret required (${alg})`;
         findings.push({ level: "info", title: "HMAC secret required", detail: `Enter the shared secret to verify ${alg}.` });
         messages.push(`${alg} signature present. Enter the shared secret to verify it.`);
       } else {
         const expected = jwtHmacSignature(alg, `${encodedHeader}.${encodedPayload}`, secret);
+        signatureState = expected === signature ? "valid" : "invalid";
         signatureStatus = expected === signature ? `${alg} valid` : `${alg} invalid`;
         findings.push({ level: expected === signature ? "info" : "warn", title: expected === signature ? "HMAC signature valid" : "HMAC signature invalid", detail: `${alg} ${expected === signature ? "matched" : "did not match"} with the current secret.` });
-        messages.push(expected === signature ? `${alg} signature: valid` : `${alg} signature: invalid\nExpected: ${expected}\nActual:   ${signature}`);
+        messages.push(`${alg} signature: ${signatureState}`);
       }
     } else if (signature && jwtCryptoAlgorithm(alg)) {
       signatureStatus = `public key required (${alg})`;
       messages.push(`Signature present. Paste a matching public key or JWK to verify alg=${alg}.`);
       findings.push({ level: "info", title: "Public key required", detail: `${alg} signatures can be verified locally after a PEM public key or JWK is provided.` });
     } else if (signature) {
+      signatureState = "unsupported";
       signatureStatus = `unsupported local verify (${alg})`;
       messages.push(`Signature present, but local verification does not support alg=${alg}`);
       findings.push({ level: "warn", title: "Signature algorithm not supported", detail: `No local verifier is available for alg=${alg}.` });
-    } else if (alg.toLowerCase() !== "none") {
+    } else {
+      signatureState = "missing";
       signatureStatus = "missing";
       messages.push("No signature segment");
       findings.push({ level: "warn", title: "Missing signature segment", detail: "Token has no signature segment while alg is not none." });
     }
-    if (/(?:\.\.\/|%2e%2e%2f|\/|\\|https?:\/\/)/i.test(String(headerObject.kid ?? ""))) findings.push({ level: "warn", title: "kid header worth review", detail: String(headerObject.kid) });
+    const keyId = stringifyClaim(headerObject.kid);
+    if (/(?:\.\.\/|%2e%2e%2f|\/|\\|https?:\/\/)/i.test(keyId)) findings.push({ level: "warn", title: "kid header worth review", detail: keyId });
     if (headerObject.jku || headerObject.x5u) findings.push({ level: "warn", title: "Remote key reference", detail: `jku=${stringifyClaim(headerObject.jku)} x5u=${stringifyClaim(headerObject.x5u)}` });
     if (headerObject.crit) findings.push({ level: "warn", title: "Critical header present", detail: stringifyClaim(headerObject.crit) });
-    const sensitiveClaims = Object.entries(payloadObject).filter(([key, value]) => /(pass(word)?|secret|api[_-]?key|token|session|cookie|private[_-]?key)/i.test(key) || /(bearer\s+|AKIA[0-9A-Z]{16}|-----BEGIN)/i.test(String(value)));
+    const sensitiveClaims = Object.entries(payloadObject).filter(([key, value]) => /(pass(word)?|secret|api[_-]?key|token|session|cookie|private[_-]?key)/i.test(key) || (typeof value === "string" && /(bearer\s+|AKIA[0-9A-Z]{16}|-----BEGIN)/i.test(value)));
     if (sensitiveClaims.length) findings.push({ level: "warn", title: "Sensitive-looking claim", detail: sensitiveClaims.slice(0, 8).map(([key]) => key).join(", ") });
-    if (String(payloadObject.role ?? payloadObject.scope ?? payloadObject.scp ?? "").toLowerCase().includes("admin")) findings.push({ level: "info", title: "Privileged claim", detail: "role/scope contains admin-like text." });
+    if (stringifyClaim(payloadObject.role ?? payloadObject.scope ?? payloadObject.scp).toLowerCase().includes("admin")) findings.push({ level: "info", title: "Privileged claim", detail: "role/scope contains admin-like text." });
     if (!payloadObject.iss) findings.push({ level: "warn", title: "Missing issuer", detail: "No iss claim was found." });
     if (!payloadObject.aud) findings.push({ level: "warn", title: "Missing audience", detail: "No aud claim was found." });
     if (!payloadObject.sub) findings.push({ level: "warn", title: "Missing subject", detail: "No sub claim was found." });
     if (typeof payloadObject.iat === "number" && typeof payloadObject.exp === "number" && payloadObject.iat > payloadObject.exp) findings.push({ level: "warn", title: "Invalid claim order", detail: "iat is later than exp." });
-    if (String(payloadObject.scope ?? payloadObject.scp ?? "").split(/\s+/).filter(Boolean).length > 8) findings.push({ level: "warn", title: "Broad scope set", detail: stringifyClaim(payloadObject.scope ?? payloadObject.scp) });
+    const scope = stringifyClaim(payloadObject.scope ?? payloadObject.scp);
+    if (scope.split(/\s+/).filter(Boolean).length > 8) findings.push({ level: "warn", title: "Broad scope set", detail: scope });
+    if (prettyHeader.duplicates || prettyPayload.duplicates) {
+      findings.push({ level: "warn", title: "Duplicate JSON names", detail: "The copied source retains all occurrences. Summary fields use the last occurrence." });
+    }
 
     rows.push(["signature", signatureStatus], ["exp status", expires], ["nbf status", notBefore]);
 
@@ -424,49 +504,88 @@ export function inspectJwtToken(token: string, secret: string) {
       rows,
       claimRows,
       findings,
-      headerText: JSON.stringify(headerObject, null, 2),
-      payloadText: JSON.stringify(payloadObject, null, 2),
+      headerText: prettyHeader.text,
+      payloadText: prettyPayload.text,
+      rawHeader, rawPayload, signatureState,
       headerObject,
       payloadObject,
       result: messages.join("\n")
     };
   } catch (error) {
-    return {
-      rows: [["JWT", error instanceof Error ? error.message : String(error)]] as Array<[string, string]>,
-      claimRows: [] as Array<[string, string]>,
-      findings: [{ level: "warn", title: "JWT parse failed", detail: error instanceof Error ? error.message : String(error) }],
-      headerText: "",
-      payloadText: "",
-      headerObject: null as Record<string, unknown> | null,
-      payloadObject: null as Record<string, unknown> | null,
-      result: error instanceof Error ? error.message : String(error)
-    };
+    return inspectionMessage(error instanceof Error ? error.message : String(error), true);
   }
 }
 
-const JWT_CANDIDATE_RE = /\b[A-Za-z0-9_\-+/=]{4,}\.[A-Za-z0-9_\-+/=]{2,}(?:\.[A-Za-z0-9_\-+/=]+)?(?![A-Za-z0-9_\-+/=])/g;
+function isBase64Character(code: number) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57)
+    || code === 95 || code === 45 || code === 43 || code === 47;
+}
 
-/**
- * A token counts as a JWT only when its first two segments decode to JSON
- * objects. This accepts compact (eyJ...) and pretty-printed (ewog...) headers
- * alike, and rejects base64 pairs, version numbers, and other log noise.
- */
-function isJwtShapedToken(token: string) {
-  const parts = token.split(".");
-  if (parts.length < 2 || parts.length > 3) return false;
-  try {
-    const header = JSON.parse(base64UrlDecode(parts[0]));
-    const payload = JSON.parse(base64UrlDecode(parts[1]));
-    return header !== null && typeof header === "object" && payload !== null && typeof payload === "object";
-  } catch {
-    return false;
+function* compactRanges(text: string) {
+  let start = -1;
+  let dots = 0;
+  let padding = 0;
+  let invalid = false;
+  for (let cursor = 0; cursor <= text.length; cursor += 1) {
+    const code = text.charCodeAt(cursor);
+    if (isBase64Character(code)) {
+      // Field names followed by '=' can precede a token, while padding after
+      // a dot is part of the candidate and cannot open a second token.
+      if (start === -1 || (padding && !dots)) {
+        start = cursor;
+        padding = 0;
+        invalid = false;
+      } else if (padding) invalid = true;
+    } else if (start !== -1 && code === 61) {
+      padding += 1;
+      if (padding > 2) invalid = true;
+    } else if (start !== -1 && code === 46) {
+      dots += 1;
+      padding = 0;
+    } else {
+      if (dots) yield { start, end: cursor, dots, invalid };
+      start = -1;
+      dots = 0;
+      padding = 0;
+      invalid = false;
+    }
   }
+}
+
+export function scanJwtTokens(text: string) {
+  const entries: { token: string; alg: string; sub: string; iss: string; kind: "claims" | "encrypted" }[] = [];
+  const seen = new Set<string>();
+  let candidateCount = 0;
+  let limited = false;
+  for (const { start, end, dots, invalid } of compactRanges(text)) {
+    if (++candidateCount > MAX_JWT_CANDIDATES || entries.length === MAX_JWT_TOKENS) {
+      limited = true;
+      break;
+    }
+    if (invalid || end - start > MAX_JWT_TOKEN_CHARS || (dots !== 1 && dots !== 2 && dots !== 4)) continue;
+    const token = text.slice(start, end);
+    if (seen.has(token)) continue;
+    seen.add(token);
+    const parts = token.split(".", 6);
+    if (parts.length !== 2 && parts.length !== 3 && parts.length !== 5) continue;
+    try {
+      const { value: header } = decodeJwtObject(parts[0]);
+      const alg = typeof header.alg === "string" && header.alg ? header.alg : "--";
+      if (parts.length === 5) {
+        if (alg !== "--" && typeof header.enc === "string" && header.enc && parts[2] && parts[4]) {
+          entries.push({ token, alg, sub: "--", iss: "--", kind: "encrypted" });
+        }
+      } else {
+        const { value: claims } = decodeJwtObject(parts[1]);
+        entries.push({ token, alg, sub: stringifyClaim(claims.sub).slice(0, 512), iss: stringifyClaim(claims.iss).slice(0, 512), kind: "claims" });
+      }
+    } catch {
+      continue;
+    }
+  }
+  return { entries, limited };
 }
 
 export function extractJwtTokens(text: string) {
-  const candidates = text.match(JWT_CANDIDATE_RE) ?? [];
-  return uniqueValues(
-    candidates.slice(0, 1000).filter((token) => token.length <= MAX_JWT_TOKEN_CHARS && isJwtShapedToken(token)),
-    200
-  );
+  return scanJwtTokens(text).entries.map(({ token }) => token);
 }

@@ -22,15 +22,19 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import {
-  analyzerForCapturedFile,
+  analyzerForEvidenceInput,
   captureEvidence,
   clearEvidenceInbox,
+  evidenceInputForSelection,
+  evidenceInputFromAcquisition,
   getEvidenceInboxSnapshot,
-  handoffCapturedEvidence,
+  handoffEvidenceInput,
   noteEvidenceUsed,
+  resolveEvidenceAcquisition,
   subscribeEvidenceInbox
 } from "../src/core/evidence/inbox";
 import { takeToolHandoff } from "../src/core/toolHandoff";
+import { createEvidenceInventory, filterEvidenceInventory } from "../src/core/evidence/inventory";
 
 beforeEach(() => clearEvidenceInbox());
 
@@ -41,18 +45,73 @@ describe("evidence inbox store", () => {
     const other = new File(["shm"], "History-shm");
     captureEvidence([wal, database], "upload", "home");
     captureEvidence([other], "paste", "home");
-    expect(await analyzerForCapturedFile(database)).toMatchObject({ target: "sqlite" });
-    handoffCapturedEvidence(wal, "evidence-inbox", "sqlite");
+    expect(await analyzerForEvidenceInput(evidenceInputFromAcquisition(database))).toMatchObject({ target: "sqlite" });
+    handoffEvidenceInput(evidenceInputFromAcquisition(wal), "evidence-inbox", "sqlite");
     expect(takeToolHandoff("sqlite")).toMatchObject({ file: database, companionFiles: [wal] });
     expect(getEvidenceInboxSnapshot().find((item) => item.file === other)?.usedByTools).toEqual(["home"]);
     expect(getEvidenceInboxSnapshot().find((item) => item.file === wal)?.usedByTools).toEqual(["home", "sqlite"]);
 
     clearEvidenceInbox();
     captureEvidence([wal], "upload", "home");
-    handoffCapturedEvidence(wal, "evidence-inbox", "sqlite");
+    handoffEvidenceInput(evidenceInputFromAcquisition(wal), "evidence-inbox", "sqlite");
     const next = takeToolHandoff("sqlite");
     expect(next?.file).toBe(wal);
     expect(next?.companionFiles).toBeUndefined();
+  });
+
+  it("keeps the acquisition group when the same file is reused in another selection", () => {
+    const database = new File(["SQLite format 3\0"], "History");
+    const originalWal = new File(["original"], "History-wal");
+    const newWal = new File(["new"], "History-wal");
+    captureEvidence([database, originalWal], "upload", "home");
+    captureEvidence([database, newWal], "drop", "binary");
+    handoffEvidenceInput(evidenceInputFromAcquisition(database), "evidence-inbox", "sqlite");
+    expect(takeToolHandoff("sqlite")).toMatchObject({ file: database, companionFiles: [originalWal] });
+    const [newItem, original, main] = getEvidenceInboxSnapshot();
+    expect(main.batch).toBe(original.batch);
+    expect(main.batchSize).toBe(2);
+    expect(newItem.batch).not.toBe(main.batch);
+    expect(newItem.batchSize).toBe(1);
+    expect(newItem.usedByTools).toEqual(["binary"]);
+    expect(evidenceInputForSelection([database, newWal])).toEqual({ file: database, companionFiles: [newWal] });
+  });
+
+  it("shares one header probe when the database and its companion recommend the same analysis", async () => {
+    const database = new File(["SQLite format 3\0"], "History");
+    const wal = new File(["wal"], "History-wal");
+    captureEvidence([database, wal], "upload");
+    const slice = vi.spyOn(database, "slice");
+    try {
+      const routes = await Promise.all([resolveEvidenceAcquisition(database), resolveEvidenceAcquisition(wal)]);
+      for (const route of routes) expect(route).toEqual({ target: "sqlite", fromContent: true, input: { file: database, companionFiles: [wal] } });
+      await resolveEvidenceAcquisition(wal);
+      expect(slice.mock.calls.filter(([start, end]) => start === 0 && end === 64 * 1024)).toHaveLength(1);
+    } finally {
+      slice.mockRestore();
+    }
+  });
+
+  it("recommends the original file when a name-based SQLite group has a non-database primary file", async () => {
+    const image = new File([Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)], "History");
+    const sidecar = new File(["unrelated"], "History-wal");
+    captureEvidence([image, sidecar], "drop");
+    expect(await resolveEvidenceAcquisition(image)).toEqual({ target: "image", fromContent: true, input: { file: image } });
+    expect(await resolveEvidenceAcquisition(sidecar)).toEqual({ target: "sqlite", fromContent: false, input: { file: sidecar } });
+  });
+
+  it("opens exactly one SQLite input group and defers mixed or ambiguous selections", async () => {
+    const database = new File(["SQLite format 3\0"], "History");
+    const wal = new File(["wal"], "History-wal");
+    const shm = new File(["shm"], "History-shm");
+    const duplicateWal = new File(["other"], "History-wal");
+    const unrelated = new File(["notes"], "notes.txt");
+    const selection = evidenceInputForSelection([shm, wal, database]);
+    expect(selection).toEqual({ file: database, companionFiles: [wal, shm] });
+    expect(await analyzerForEvidenceInput(selection!)).toMatchObject({ target: "sqlite" });
+    expect(evidenceInputForSelection([database, wal, duplicateWal])).toBeNull();
+    expect(evidenceInputForSelection([wal, shm])).toBeNull();
+    expect(evidenceInputForSelection([database, wal, unrelated])).toBeNull();
+    expect(evidenceInputForSelection([unrelated, unrelated])).toEqual({ file: unrelated });
   });
 
   it("captures a file and stamps it with the loading tool", () => {
@@ -83,6 +142,55 @@ describe("evidence inbox store", () => {
     const hashes = new Map(getEvidenceInboxSnapshot().map((item) => [item.file, item.sha256]));
     expect(hashes.get(first)).toBe(createHash("sha256").update("abc").digest("hex"));
     expect(hashes.get(second)).toBe(createHash("sha256").update("xyz").digest("hex"));
+    const [newest, earlier] = getEvidenceInboxSnapshot();
+    expect(newest.number).toBe(earlier.number + 1);
+    expect(newest.batch).toBe(earlier.batch);
+    expect(newest.batchSize).toBe(2);
+    clearEvidenceInbox();
+    captureEvidence([second], "paste");
+    expect(getEvidenceInboxSnapshot()[0].number).toBeGreaterThan(newest.number);
+  });
+
+  it("filters by acquisition, source, batch, tool and digest with exact inventory fields", async () => {
+    const a = new File(["note A"], "record.txt", { type: "text/plain", lastModified: 400 });
+    const b = new File(["note B"], "record.txt", { type: "text/plain", lastModified: 400 });
+    const c = new File(["unnamed"], "clipboard.txt");
+    captureEvidence([a, b], "upload", "hash");
+    captureEvidence([c], "paste");
+    await vi.waitFor(() => expect(getEvidenceInboxSnapshot().every(item => !item.hashing)).toBe(true));
+    const items = getEvidenceInboxSnapshot();
+    const [clipboard, second, first] = items;
+    const only = (filters: Partial<Parameters<typeof filterEvidenceInventory>[1]>) =>
+      filterEvidenceInventory(items, { query: "", source: "all", tool: "all", batch: null, ...filters });
+    expect(only({ query: `#${first.number}` })).toEqual([first]);
+    expect(only({ query: "record", source: "upload", tool: "hash", batch: first.batch })).toEqual([second, first]);
+    expect(only({ tool: "unused" })).toEqual([clipboard]);
+    expect(only({ query: "SHA-256:" + second.sha256!.slice(15, 35).toUpperCase() })).toEqual([second]);
+    const manifest = createEvidenceInventory([second], 12_000);
+    expect(manifest).toMatchObject({
+      version: 1, count: 1, exportedAt: "1970-01-01T00:00:12.000Z",
+      files: [{
+        acquisition: second.number, batch: second.batch, batchSize: 2,
+        name: "record.txt", source: "upload", sha256: second.sha256, fingerprintStatus: "calculated",
+        usedByTools: ["hash"],
+      }],
+    });
+    expect(manifest.files[0]).not.toHaveProperty("file");
+  });
+
+  it("limits explicit SHA-256 searches to verified fingerprints", async () => {
+    const digest = createHash("sha256").update("original").digest("hex");
+    const query = `SHA-256:${digest}`;
+    const original = new File(["original"], "record.txt");
+    const other = new File(["different"], query);
+    const repeated = new File(["original"], "other-name.txt");
+    captureEvidence([original, other], "upload");
+    captureEvidence([repeated], "drop");
+    await vi.waitFor(() => expect(getEvidenceInboxSnapshot().every(item => !item.hashing)).toBe(true));
+    const filter = { query, source: "all", tool: "all", batch: null } as const;
+    expect(filterEvidenceInventory(getEvidenceInboxSnapshot(), filter).map(item => item.file)).toEqual([repeated, original]);
+    expect(filterEvidenceInventory(getEvidenceInboxSnapshot(), { ...filter, query: digest }).map(item => item.file))
+      .toEqual([repeated, other, original]);
   });
 
   it("does not apply fingerprints from an acquisition that was cleared", async () => {

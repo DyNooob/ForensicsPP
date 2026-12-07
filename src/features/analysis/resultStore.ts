@@ -21,6 +21,7 @@
 
 import { isToolId, type ToolId } from "../../config/app";
 import { describeEvidenceFile, evidenceKeyFromSources } from "../../core/evidence/identity";
+import { fileDisplayPath } from "../../utils/filePaths";
 import { MAX_CASE_RUNS } from "../reporter/caseLimits";
 import type { AnalysisEnvelope } from "./result";
 import { isAnalysisSnapshot, serializeAnalysisSnapshot } from "./snapshot";
@@ -54,14 +55,14 @@ function compareByCompletion(a: AnalysisEnvelope, b: AnalysisEnvelope) {
 export function publishAnalysisResult(toolId: ToolId, result: AnalysisEnvelope, sourceFiles: readonly (File | undefined)[] = []) {
   const files = result.source.map((source, index) => {
     const file = sourceFiles[index];
-    return file && source.size === file.size && (source.name === file.name || source.name === file.webkitRelativePath)
+    return file && source.size === file.size && (source.name === file.name || source.name === fileDisplayPath(file))
       ? file : undefined;
   });
   const source = result.source.map((entry, index) => {
     const file = files[index];
     if (!file) return entry;
     const metadata = describeEvidenceFile(file);
-    return { ...entry, id: entry.id || metadata.id, lastModified: entry.lastModified || metadata.lastModified };
+    return { ...entry, id: entry.id || metadata.id, name: metadata.name, lastModified: entry.lastModified || metadata.lastModified };
   });
   const stamped = storeRun(toolId, { ...result, source }, "workspace");
   if (!stamped) return;

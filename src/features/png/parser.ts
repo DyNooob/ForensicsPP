@@ -24,6 +24,7 @@ import { crc32, hexPreview, previewText, readAscii, shannonEntropy } from "../..
 
 export const knownPngChunks = new Set(["IHDR", "PLTE", "IDAT", "IEND", "tEXt", "zTXt", "iTXt", "gAMA", "cHRM", "sRGB", "pHYs", "bKGD", "tIME", "iCCP", "sBIT", "tRNS", "hIST", "eXIf", "oFFs", "pCAL", "sCAL", "sPLT", "acTL", "fcTL", "fdAT"]);
 export const pngCriticalChunks = new Set(["IHDR", "PLTE", "IDAT", "IEND"]);
+export const PNG_CHUNK_LIMIT = 2_000;
 
 export function pngChunkRisks(type: string, data: Uint8Array, ok: boolean, ancillary: boolean, privateUse: boolean, entropy: number) {
   const risk: string[] = [];
@@ -58,7 +59,7 @@ export function parsePngFile(bytes: Uint8Array) {
   const chunks: PngChunkInfo[] = [];
   let offset = 8;
   let iendEnd = -1;
-  while (offset + 12 <= bytes.length && chunks.length < 2000) {
+  while (offset + 12 <= bytes.length && chunks.length < PNG_CHUNK_LIMIT) {
     const length = view.getUint32(offset);
     const type = readAscii(bytes, offset + 4, 4);
     if (offset + 12 + length > bytes.length) break;

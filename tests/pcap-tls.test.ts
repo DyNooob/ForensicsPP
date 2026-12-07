@@ -23,6 +23,7 @@ import { describe, expect, it } from "vitest";
 import { createHash, X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { PcapTcpStream } from "../src/models";
+import { filterPcapProtocols } from "../src/features/pcap/protocolDirectory";
 import { parseTlsFromTcpStreams } from "../src/features/pcap/tls";
 
 function uint16(value: number) {
@@ -120,6 +121,26 @@ function certificateHandshake(entries: Uint8Array[], tls13 = false) {
   return Buffer.concat([Buffer.from([11]), uint24(payload.length), payload]);
 }
 
+function der(tag: number, ...contents: Uint8Array[]) {
+  const body = Buffer.concat(contents);
+  const length = body.length < 128 ? [body.length] : [0x81, body.length];
+  return Buffer.concat([Buffer.from([tag, ...length]), body]);
+}
+
+function nameAttribute(oid: number[], tag: number, value: Uint8Array) {
+  return der(0x30, der(0x06, Buffer.from(oid)), der(tag, value));
+}
+
+function readSyntheticCertificateName(...relativeNames: Buffer[]) {
+  const algorithm = der(0x30, der(0x06, Buffer.from([0x2a, 0x03])));
+  const name = der(0x30, ...relativeNames);
+  const tbs = der(0x30, der(0x02, Buffer.of(1)), algorithm, name, der(0x30), name, der(0x30));
+  const certificate = der(0x30, tbs, algorithm, der(0x03, Buffer.of(0)));
+  const entries = [Buffer.concat([uint24(certificate.length), certificate])];
+  const [result] = parseTlsFromTcpStreams([stream(record(certificateHandshake(entries)))]);
+  return result.certificates[0];
+}
+
 const certificates = readFileSync(new URL("./fixtures/pcap-cert-chain.pem", import.meta.url), "utf8")
   .match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g)!
   .map((pem) => new X509Certificate(pem));
@@ -175,9 +196,12 @@ describe("PCAP TLS metadata parser", () => {
       const entries = certificates.map(({ raw }) => Buffer.concat([uint24(raw.length), raw, Buffer.alloc(tls13 ? 2 : 0)]));
       const [result] = parseTlsFromTcpStreams([stream(record(certificateHandshake(entries, tls13)))]);
       expect(result).toMatchObject({ type: "Certificate", certificates: [
-        { subject: "CN=fixture.example.test, O=Forensics++ QA", issuer: "CN=Fixture Root, O=Forensics++ QA", serial: "1001" },
-        { subject: "CN=Fixture Root, O=Forensics++ QA", issuer: "CN=Fixture Root, O=Forensics++ QA", serial: "1000" },
+        { subject: "CN=fixture.example.test, O=Forensics\\+\\+ QA", issuer: "CN=Fixture Root, O=Forensics\\+\\+ QA", serial: "1001" },
+        { subject: "CN=Fixture Root, O=Forensics\\+\\+ QA", issuer: "CN=Fixture Root, O=Forensics\\+\\+ QA", serial: "1000" },
       ] });
+      const capture = { httpItems: [], dnsItems: [], tlsItems: [result] };
+      expect(filterPcapProtocols(capture, "Forensics++ QA").tls).toEqual([result]);
+      expect(filterPcapProtocols(capture, "Forensics\\+\\+ QA").tls).toEqual([result]);
       expect(result.certificatesPartial).toBeUndefined();
       for (const [index, certificate] of certificates.entries()) {
         expect(result.certificates[index]).toMatchObject({
@@ -218,5 +242,28 @@ describe("PCAP TLS metadata parser", () => {
     der.write("32", offset + 4, 2, "ascii");
     const [result] = parseTlsFromTcpStreams([stream(record(certificateHandshake([Buffer.concat([uint24(der.length), der])])))]);
     expect(result.certificates[0].validFrom).toBe(encoded.slice(0, 4) + "32" + encoded.slice(6));
+  });
+
+  it("keeps Unicode names, custom object identifiers, and relative name boundaries", () => {
+    const commonName = nameAttribute([0x55, 0x04, 0x03], 0x1c, Buffer.from([0, 0, 0x8b, 0xc1, 0, 1, 0xf5, 0x0e]));
+    const custom = nameAttribute([0x88, 0x37, 0x03], 0x0c, Buffer.from("case, O=notes + 附注"));
+    const parsed = readSyntheticCertificateName(der(0x31, commonName, custom));
+    const expected = "CN=证🔎+2.999.3=case\\, O\\=notes \\+ 附注";
+    expect(parsed).toMatchObject({ subject: expected, issuer: expected });
+  });
+
+  it("keeps large OID components exact and does not assign a label to an incomplete OID", () => {
+    const largeOid = [0x2a, 0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
+    const large = nameAttribute(largeOid, 0x13, Buffer.from("known"));
+    const incomplete = nameAttribute([0x55, 0x04, 0x03, 0x81], 0x0c, Buffer.from("unlabeled"));
+    const parsed = readSyntheticCertificateName(der(0x31, large), der(0x31, incomplete));
+    expect(parsed.subject).toBe("1.2.18446744073709551617=known");
+  });
+
+  it("shows the encoded bytes of invalid strings and escapes invisible name controls", () => {
+    const invalid = nameAttribute([0x55, 0x04, 0x03], 0x1c, Buffer.from([0, 0, 0xd8, 0]));
+    const organization = nameAttribute([0x55, 0x04, 0x0a], 0x0c, Buffer.from("QA\u202E\n"));
+    const parsed = readSyntheticCertificateName(der(0x31, invalid), der(0x31, organization));
+    expect(parsed.subject).toBe("CN=#1C040000D800, O=QA\\E2\\80\\AE\\0A");
   });
 });

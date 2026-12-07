@@ -22,13 +22,20 @@
 import initSqlJs, { type Database, type SqlJsStatic } from "sql.js";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
+  analyzeBrowserArtifact,
   analyzeBrowserArtifacts,
   browserArtifactRecordsToCsv,
   chromiumTimeToIso,
+  filterBrowserArtifactRecords,
   firefoxTimeToIso,
   persistableBrowserArtifactAnalysis,
-  type BrowserArtifactInput
+  restoreBrowserArtifactAnalysis,
+  summarizeBrowserArtifacts,
+  type BrowserArtifactInput,
+  type BrowserArtifactRecord,
 } from "../src/features/browserArtifacts/analyzer";
+import { buildBrowserArtifactEnvelope } from "../src/features/browserArtifacts/envelope";
+import { utcDateRange } from "../src/utils/utcDateRange";
 
 let SQL: SqlJsStatic;
 
@@ -53,9 +60,73 @@ describe("browser artifact timestamps", () => {
     expect(chromiumTimeToIso(13_348_638_245_000_000)).toBe("2024-01-02T03:04:05.000Z");
     expect(firefoxTimeToIso(1_704_164_645_000_000)).toBe("2024-01-02T03:04:05.000Z");
   });
+
+  it("combines the original source, full keyword fields and inclusive UTC days", () => {
+    const shared: BrowserArtifactRecord = { id: "", category: "downloads", browser: "Chromium", profile: "Default",
+      source: "Profile 1/History", time: "", primary: "report.zip", secondary: "", detail: "", url: "https://example.test/report", path: "/tmp/case/report.zip", recordId: "" };
+    const records = [
+      { ...shared, time: "2024-06-01T00:00:00.000Z", id: "start" },
+      { ...shared, time: "2024-06-01T23:59:59.999Z", id: "end" },
+      { ...shared, time: "2024-06-02T00:00:00.000Z", id: "after" },
+      { ...shared, id: "undated" },
+      { ...shared, time: "2024-06-01T04:00:00.000Z", source: "Profile 2/History", id: "other" },
+    ];
+    const scope = { source: shared.source, from: "2024-06-01", through: "2024-06-01" };
+    expect(filterBrowserArtifactRecords(records, "/TMP/CASE", scope).map(record => record.id)).toEqual(["start", "end"]);
+    expect(filterBrowserArtifactRecords(records, "", { ...scope, from: "", through: "" }).map(record => record.id)).toContain("undated");
+    expect(filterBrowserArtifactRecords(records, "", { ...scope, from: "2024-06-02" })).toEqual([]);
+    expect(utcDateRange("2024-02-30", "")).toBeNull();
+  });
+
+  it("searches exact stored URLs, paths and original IDs across categories", () => {
+    const sample: BrowserArtifactRecord = { id: "visit", category: "visits", browser: "Chromium", profile: "Default",
+      source: "History", sourceId: "source-1", time: "", primary: "Case", secondary: "", detail: "",
+      url: "https://example.test/Case", path: "", recordId: "42" };
+    const records = [sample,
+      { ...sample, id: "download", category: "downloads" as const, path: "/Case Log.txt ", recordId: "420" },
+      { ...sample, id: "different", sourceId: "source-2", url: "https://example.test/case" }];
+    const scope = { source: "", from: "", through: "" };
+    expect(filterBrowserArtifactRecords(records, sample.url, scope, "url").map(record => record.id)).toEqual(["visit", "download"]);
+    expect(filterBrowserArtifactRecords(records, "/Case Log.txt ", scope, "path").map(record => record.id)).toEqual(["download"]);
+    expect(filterBrowserArtifactRecords(records, "/Case Log.txt", scope, "path")).toEqual([]);
+    expect(filterBrowserArtifactRecords(records, "42", { ...scope, sourceId: "source-2" }, "recordId").map(record => record.id)).toEqual(["different"]);
+  });
 });
 
 describe("Browser Artifact Studio", () => {
+  it("keeps same-name inputs and reused record IDs distinct in filters, exports, and case timeline links", () => {
+    const encode = (title: string) => new TextEncoder().encode(JSON.stringify({ roots: {
+      bar: { type: "folder", name: "Bar", children: [{ id: "7", type: "url", name: title, url: "https://example.test/", date_added: "13348638245000000" }] },
+    } }));
+    const first = input("Bookmarks", "Bookmarks", encode("First"));
+    const second = input("Bookmarks", "Bookmarks", encode("Second"));
+    const unreadable = analyzeBrowserArtifact({ name: "History", path: "History", size: 123, readError: "File could not be read" }, SQL, 2);
+    const result = summarizeBrowserArtifacts([analyzeBrowserArtifact(first, SQL, 0), analyzeBrowserArtifact(second, SQL, 1), unreadable]);
+
+    expect(result.files.map(({ sourceId, path, status }) => [sourceId, path, status])).toEqual([
+      ["source-1", "Bookmarks", "parsed"], ["source-2", "Bookmarks", "parsed"], ["source-3", "History", "error"],
+    ]);
+    expect(new Set(result.records.map(record => record.id)).size).toBe(2);
+    expect(result.records.map(record => record.recordId)).toEqual(["7", "7"]);
+    const legacyScope = { source: "Bookmarks", from: "", through: "" };
+    expect(filterBrowserArtifactRecords(result.records, "", legacyScope)).toHaveLength(2);
+    const selected = filterBrowserArtifactRecords(result.records, "", { ...legacyScope, sourceId: "source-2" });
+    expect(selected.map(record => record.primary)).toEqual(["Second"]);
+    expect(browserArtifactRecordsToCsv(selected)).toMatch(/source_id\n[\s\S]*,source-2$/);
+
+    const sourceEvidence = result.files.map((file, index) => ({ id: `evid:00000000-0000-4000-8000-00000000000${index + 1}`,
+      name: file.path, size: file.size, type: "application/octet-stream" }));
+    const envelope = buildBrowserArtifactEnvelope(result, { sourceEvidence });
+    expect(envelope.timeline?.map(event => event.sourceId)).toEqual(sourceEvidence.slice(0, 2).map(file => file.id));
+
+    const old = restoreBrowserArtifactAnalysis({ ...result,
+      files: result.files.map(file => ({ ...file, sourceId: undefined })),
+      records: result.records.map(record => ({ ...record, id: "Bookmarks:visits:7", sourceId: undefined })),
+    });
+    expect(old.records.map(record => record.id)).toEqual(["legacy-record-0", "legacy-record-1"]);
+    expect(old.records.map(record => record.sourceId)).toEqual([undefined, undefined]);
+  });
+
   it("parses Chromium history, redirect chains and download metadata", () => {
     const db = new SQL.Database();
     db.run(`

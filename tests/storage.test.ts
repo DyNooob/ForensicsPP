@@ -20,7 +20,7 @@
  */
 
 import { describe, expect, it, vi } from "vitest";
-import { clearToolSessions, getToolSessionGeneration, readToolSessionResult, writeToolSession } from "../src/utils/toolSessions";
+import { clearToolSessions, getToolSessionClearRevision, getToolSessionGeneration, markToolSessionCleared, readToolSessionResult, writeToolSession } from "../src/utils/toolSessions";
 import { isForensicsDataCache, isStoredValueCompatible, parseStoredState, shouldUseIndexedState } from "../src/utils/storage";
 
 describe("browser state persistence", () => {
@@ -108,7 +108,30 @@ describe("browser state persistence", () => {
       await clearToolSessions();
       await expect(queued).resolves.toBe(false);
       await expect(writeToolSession("storage-test", "delayed", generation)).resolves.toBe(false);
-      expect(getToolSessionGeneration()).toBeGreaterThan(generation);
+      expect(getToolSessionGeneration()).not.toBe(generation);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("skips queued and delayed snapshots from before that workspace was cleared", async () => {
+    const values = new Map<string, string>();
+    const open = vi.fn();
+    vi.stubGlobal("window", { localStorage: {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+    } });
+    vi.stubGlobal("indexedDB", { open });
+    try {
+      const previous = getToolSessionClearRevision("storage-test");
+      const generation = getToolSessionGeneration();
+      const queued = writeToolSession("storage-test", "queued", generation, previous);
+      const revision = markToolSessionCleared("storage-test");
+      expect(revision).not.toBeNull();
+      expect(getToolSessionClearRevision("storage-test")).toBe(revision);
+      await expect(queued).resolves.toBe(false);
+      await expect(writeToolSession("storage-test", "delayed", generation, previous)).resolves.toBe(false);
+      expect(open).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();
     }

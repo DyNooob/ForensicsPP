@@ -21,6 +21,7 @@
 
 import { parseArchive, type ArchiveParseResult } from "./archiveParse";
 import { inflateZipEntry } from "./zipEntry";
+import { MAX_CLASSIC_ZIP_ENTRIES, readZipDirectory } from "./zipDirectory";
 
 type ZipEntryRequest = {
   action: "zip-entry";
@@ -34,14 +35,22 @@ export type ArchiveWorkerRequest = ZipEntryRequest | {
   action: "list";
   bytes: ArrayBuffer;
   maxEntries: number;
+} | {
+  action: "zip-directory";
+  file: Blob;
 };
 
 export type ArchiveWorkerListing = Omit<ArchiveParseResult, "contentBytes"> & { contentBytes?: Uint8Array };
 
 if (typeof self !== "undefined") {
-  self.onmessage = (event: MessageEvent<ArchiveWorkerRequest>) => {
+  self.onmessage = async (event: MessageEvent<ArchiveWorkerRequest>) => {
     try {
       const request = event.data;
+      if (request.action === "zip-directory") {
+        const result = await readZipDirectory(request.file, { maxEntries: MAX_CLASSIC_ZIP_ENTRIES });
+        self.postMessage({ type: "result", result });
+        return;
+      }
       if (request.action === "list") {
         const parsed = parseArchive(new Uint8Array(request.bytes), request.maxEntries);
         if (!parsed) {

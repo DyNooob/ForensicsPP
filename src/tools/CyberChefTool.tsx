@@ -31,21 +31,41 @@ const starterRecipes = {
   hex: "To_Hex('Space',0)",
 } as const;
 
+type LoadState = "loading" | "slow" | "failed" | "ready";
+
 export function CyberChefTool({ t, active = true }: { t: Translation; active?: boolean }) {
   const resourceBase = (import.meta.env as { VITE_ASSET_CDN_URL?: string }).VITE_ASSET_CDN_URL;
-  const cyberChefUrl = resourceBase ? `${resourceBase}/${cyberChef.entry}` : new URL(`${import.meta.env.BASE_URL}${cyberChef.entry}`, window.location.href).href;
+  const frameUrl = new URL(resourceBase ? `${resourceBase}/${cyberChef.entry}` : `${import.meta.env.BASE_URL}${cyberChef.entry}`, window.location.href);
+  const cyberChefUrl = frameUrl.href;
+  const frameOrigin = frameUrl.origin;
+  const isFileFrame = frameUrl.protocol === "file:";
   const panelRef = React.useRef<HTMLDivElement>(null);
   const frameRef = React.useRef<HTMLIFrameElement>(null);
   const [fullScreen, setFullScreen] = React.useState(false);
   const [expanded, setExpanded] = React.useState(false);
+  const [loadState, setLoadState] = React.useState<LoadState>("loading");
+  const [reloadPrompt, setReloadPrompt] = React.useState(false);
+  const [frameKey, setFrameKey] = React.useState(0);
+  const [recipe, setRecipe] = React.useState<keyof typeof starterRecipes | "">("");
+  const [hasActivated, setHasActivated] = React.useState(active);
+  const ready = loadState === "ready";
+  const exitExpanded = React.useCallback(() => {
+    setExpanded(false);
+    panelRef.current?.querySelector<HTMLButtonElement>(".chef-expand-button")?.focus();
+  }, []);
+
   React.useEffect(() => {
     const sync = () => setFullScreen(Boolean(panelRef.current && document.fullscreenElement === panelRef.current));
     document.addEventListener("fullscreenchange", sync);
     return () => document.removeEventListener("fullscreenchange", sync);
   }, []);
   React.useEffect(() => {
-    if (active) return;
+    if (active) {
+      setHasActivated(true);
+      return;
+    }
     setExpanded(false);
+    setReloadPrompt(false);
     if (panelRef.current && document.fullscreenElement === panelRef.current) {
       void document.exitFullscreen().catch(() => {});
     }
@@ -54,7 +74,7 @@ export function CyberChefTool({ t, active = true }: { t: Translation; active?: b
     const panel = panelRef.current;
     if (!panel) return;
     if (expanded) {
-      setExpanded(false);
+      exitExpanded();
       return;
     }
     if (document.fullscreenElement === panel) {
@@ -71,67 +91,47 @@ export function CyberChefTool({ t, active = true }: { t: Translation; active?: b
     }
     setExpanded(true);
   };
-  const [loaded, setLoaded] = React.useState(false);
-  const [showFallback, setShowFallback] = React.useState(false);
-  const [frameKey, setFrameKey] = React.useState(0);
-  const [recipe, setRecipe] = React.useState<keyof typeof starterRecipes | "">("");
   const openWindow = () => {
     const width = Math.min(window.screen.availWidth, 1440);
     const height = Math.min(window.screen.availHeight, 900);
     window.open(cyberChefUrl, "_blank", `popup,noopener,noreferrer,width=${width},height=${height}`);
   };
-  const launchRecipe = () => {
-    if (!recipe) return;
-    const target = new URL(cyberChefUrl);
-    target.hash = `recipe=${starterRecipes[recipe]}`;
-    window.open(target.href, "_blank", "noopener,noreferrer");
-  };
-  // Defer mounting the ~12MB CyberChef iframe until the tool is actually opened,
-  // so it is only fetched when the user navigates to this page.
-  const [hasActivated, setHasActivated] = React.useState(active);
+  const recipeUrl = recipe ? new URL(cyberChefUrl) : null;
+  if (recipeUrl && recipe) recipeUrl.hash = `recipe=${starterRecipes[recipe]}`;
 
-  React.useEffect(() => {
-    if (!resourceBase) return;
-    const ready = (event: MessageEvent) => {
-      const frame = frameRef.current;
-      if (event.origin === new URL(cyberChefUrl).origin && event.source === frame?.contentWindow && event.data === "forensicspp:cyberchef-ready") {
-        setLoaded(true);
-        setShowFallback(false);
-      }
+  React.useLayoutEffect(() => {
+    const onFrameMessage = (event: MessageEvent) => {
+      const child = frameRef.current?.contentWindow;
+      const originMatches = isFileFrame ? event.origin === "null" || event.origin === "file://" : event.origin === frameOrigin;
+      if (!child || event.source !== child || !originMatches) return;
+      if (event.data === "forensicspp:cyberchef-ready") setLoadState("ready");
+      if (event.data === "forensicspp:cyberchef-failed") setLoadState("failed");
+      if (event.data === "forensicspp:cyberchef-escape" && expanded) exitExpanded();
     };
-    window.addEventListener("message", ready);
-    return () => window.removeEventListener("message", ready);
-  }, [resourceBase, cyberChefUrl, frameKey]);
+    window.addEventListener("message", onFrameMessage);
+    return () => window.removeEventListener("message", onFrameMessage);
+  }, [frameOrigin, isFileFrame, expanded, exitExpanded]);
 
   React.useEffect(() => {
-    if (active) setHasActivated(true);
-  }, [active]);
-
-  React.useEffect(() => {
-    if (!hasActivated || loaded) return;
+    if (!hasActivated || loadState !== "loading") return;
     const timeout = window.setTimeout(() => {
-      if (!loaded) setShowFallback(true);
+      setLoadState(state => state === "loading" ? "slow" : state);
     }, 8000);
     return () => window.clearTimeout(timeout);
-  }, [hasActivated, loaded, frameKey]);
+  }, [hasActivated, loadState, frameKey]);
 
   React.useEffect(() => {
     if (!expanded) return;
     const exitOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented) setExpanded(false);
+      if (event.key === "Escape" && !event.defaultPrevented) exitExpanded();
     };
-    const frameDocument = frameRef.current?.contentDocument;
     document.addEventListener("keydown", exitOnEscape);
-    frameDocument?.addEventListener("keydown", exitOnEscape);
-    return () => {
-      document.removeEventListener("keydown", exitOnEscape);
-      frameDocument?.removeEventListener("keydown", exitOnEscape);
-    };
-  }, [expanded, loaded, frameKey]);
+    return () => document.removeEventListener("keydown", exitOnEscape);
+  }, [expanded, exitExpanded]);
 
   const reload = () => {
-    setLoaded(false);
-    setShowFallback(false);
+    setReloadPrompt(false);
+    setLoadState("loading");
     setFrameKey((value) => value + 1);
   };
 
@@ -139,7 +139,7 @@ export function CyberChefTool({ t, active = true }: { t: Translation; active?: b
     <div className={`cyberchef-panel${expanded && active ? " is-expanded" : ""}`} ref={panelRef}>
       <div className="chef-toolbar">
         <div className="chef-window-actions">
-          <AButton variant="filled" aria-pressed={fullScreen || expanded}
+          <AButton className="chef-expand-button" variant="filled" aria-pressed={fullScreen || expanded}
             icon={fullScreen || expanded ? <FullscreenExitOutlined /> : <FullscreenOutlined />}
             onClick={() => void toggleFullScreen()}>
             {fullScreen ? t.cyberChefExitFullScreen : expanded ? t.cyberChefExitExpanded : t.cyberChefFullScreen}
@@ -148,7 +148,8 @@ export function CyberChefTool({ t, active = true }: { t: Translation; active?: b
             {t.openCyberChef}
           </AButton>
           <AButton variant="outlined" onClick={openWindow}>{t.cyberChefNewWindow}</AButton>
-          <AButton className="chef-reload" variant="text" icon={<ReloadOutlined />} aria-label={t.cyberChefReload} title={t.cyberChefReload} onClick={reload} />
+          <AButton className="chef-reload" variant="text" icon={<ReloadOutlined />} aria-label={t.cyberChefReload} title={t.cyberChefReload}
+            aria-expanded={reloadPrompt} onClick={() => ready ? setReloadPrompt(current => !current) : reload()} />
         </div>
         <div className="chef-recipe-actions">
           <ASelect className="chef-recipe-picker" aria-label={t.cyberChefRecipe} placeholder={t.cyberChefRecipe}
@@ -159,42 +160,39 @@ export function CyberChefTool({ t, active = true }: { t: Translation; active?: b
               { value: "url", label: t.cyberChefRecipeUrl },
               { value: "hex", label: t.cyberChefRecipeHex },
             ]} />
-          <AButton variant="outlined" disabled={!recipe} onClick={launchRecipe}>
+          <AButton variant="outlined" {...(recipeUrl ? { href: recipeUrl.href, target: "_blank", rel: "noopener noreferrer" } : { disabled: true })}>
             {t.cyberChefOpenRecipe}
           </AButton>
         </div>
-        {showFallback && <p className="chef-notice" role="status">{t.cyberChefHint}</p>}
-        <p className="chef-pan-hint">{t.cyberChefPan}</p>
+        {reloadPrompt && <div className="chef-reload-confirm">
+          <span role="status">{t.cyberChefReloadPrompt}</span>
+          <AButton variant="outlined" onClick={reload}>{t.cyberChefReload}</AButton>
+          <AButton variant="text" onClick={() => setReloadPrompt(false)}>{t.cyberChefKeepWorking}</AButton>
+        </div>}
+        {ready && <p className="chef-pan-hint">{t.cyberChefPan}</p>}
       </div>
-      <div className="cyberchef-stage">
+      <div className="cyberchef-stage" data-load-state={loadState}>
         {hasActivated && (
           <iframe
             key={frameKey}
             ref={frameRef}
-            className={loaded ? "is-loaded" : ""}
+            className={ready ? "is-loaded" : ""}
             title="CyberChef"
             src={cyberChefUrl}
+            aria-hidden={!ready}
+            tabIndex={ready ? 0 : -1}
             onLoad={(event) => {
-              if (resourceBase && new URL(cyberChefUrl).origin !== window.location.origin) return;
-              // A missing asset can be rewritten to the app shell by a host.
-              // Only dismiss the loader for the actual embedded application.
-              try {
-                const document = event.currentTarget.contentDocument;
-                const valid = window.location.protocol === "file:" && !document || Boolean(document?.title.includes("CyberChef") && document.getElementById("input-text"));
-                setLoaded(valid);
-                setShowFallback(!valid);
-              } catch {
-                // file:// documents have opaque origins in some browsers.
-                // Their exact bundled path cannot be rewritten by an SPA host.
-                if (resourceBase) return; // Wait for the verified frame's ready message.
-                if (window.location.protocol === "file:") setLoaded(true);
-                else setShowFallback(true);
+              // A host can serve its ordinary app shell for a missing iframe URL.
+              if (isFileFrame || frameOrigin !== window.location.origin) return;
+              const page = event.currentTarget.contentDocument;
+              if (page && page.URL !== "about:blank" && (page.title !== "CyberChef" || !page.getElementById("input-text"))) {
+                setLoadState("failed");
               }
             }}
           />
         )}
-        {hasActivated && !loaded && (
-          <div className="cyberchef-loader" role="status" aria-live="polite">
+        {hasActivated && loadState === "loading" && (
+          <div className="cyberchef-loader" role="status">
             <div className="chef-loader-orbit" aria-hidden="true">
               <span className="chef-loader-ring" />
               <span className="chef-loader-ring chef-loader-ring-2" />
@@ -216,6 +214,15 @@ export function CyberChefTool({ t, active = true }: { t: Translation; active?: b
               <span>{t.cyberChefLoadingHint}</span>
             </div>
             <div className="chef-loader-bar" aria-hidden="true"><span /></div>
+          </div>
+        )}
+        {hasActivated && (loadState === "failed" || loadState === "slow") && (
+          <div className="cyberchef-loader">
+            <div className="chef-loader-text" role="status">
+              <strong>{loadState === "failed" ? t.cyberChefFailed : t.cyberChefSlow}</strong>
+              <span>{t.cyberChefHint}</span>
+            </div>
+            <AButton className="chef-retry" variant="filled" icon={<ReloadOutlined />} onClick={reload}>{t.cyberChefReload}</AButton>
           </div>
         )}
       </div>

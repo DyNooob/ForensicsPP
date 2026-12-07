@@ -6,7 +6,11 @@
 
 [`toolRuntimeRegistry.tsx`](../../src/components/toolRuntimeRegistry.tsx) lazy-loads workspaces and supplies required services. `ToolHost` mounts the selected runtime without owning parser-specific state. Catalog metadata controls capability/resource behavior; route aliases resolve before selecting a runtime.
 
-[`resourcePolicy.ts`](../../src/core/runtime/resourcePolicy.ts) resolves declared profiles. Transform tools normally retain state. Large analyzers can suspend or dispose on switch. [`retainedTools.ts`](../../src/core/runtime/retainedTools.ts) bounds retained workspaces and immediately evicts inactive `dispose-on-switch` tools.
+[`resourcePolicy.ts`](../../src/core/runtime/resourcePolicy.ts) resolves declared profiles. Transform tools normally retain state. Large analyzers can suspend or dispose on switch. [`retainedTools.ts`](../../src/core/runtime/retainedTools.ts) drives both rendering and the workspace cache. It protects the active tool, the Home launcher after its first use, and workspaces with pending edits, background activity, or content that a remount cannot fully restore. Tools report session content through `useWorkspaceSessionData`. The cache releases eligible `dispose-on-switch` tools immediately and then evicts the oldest eligible workspaces at the limit. Protected workspaces can use more than the usual number of slots. Clearing session content or closing the workspace releases its protection.
+
+A missing tool route hides the retained workspaces in the same browser tab. SQLite marks both open edits and changes to the working database for protection. An open edit stays in memory until the user applies, cancels, or closes it. A browser snapshot can only restore changes that it has already saved.
+
+Confirming a local-data clear cancels pending reference-pack downloads and advances the browser storage revision. After a successful clear, the initiating tab returns to Home and resets its in-memory workspaces. Other tabs can still display results from before the clear. Their old workspace instances and pending report saves cannot recreate the deleted snapshots. Reopening a workspace under the current revision enables automatic saving again.
 
 ## One action, one current run
 
@@ -33,6 +37,10 @@ Error handling should distinguish input validation, unsupported data, timeout an
 [`analyzerRouting.ts`](../../src/core/analyzerRouting.ts) chooses a target from artifact type/capabilities. [`toolHandoff.ts`](../../src/core/toolHandoff.ts) uses an in-memory per-target FIFO with at most eight pending items and five-minute expiry. Handoff does not upload or persist raw bytes. The target consumes the file and applies its own size and format checks.
 
 The caller records the derived object's provenance; it should not duplicate the target parser. Queuing a handoff is not proof that the target successfully analyzed it.
+
+The evidence inbox records acquisitions immediately and runs at most two background SHA-256 jobs per tab. The inbox and report share an in-flight job for the same File object. Each caller can stop waiting independently. When every caller cancels, the worker stops. Completed digests follow their File objects, so files with the same name and metadata retain independent identities and verification results.
+
+The report's **Verify folder** action uses the browser's case-sensitive relative paths, including the selected folder name. Choose the original folder root. When a registered entry or selected file has only a basename, verification can match on that name. A verified match requires equal byte counts and valid, equal SHA-256 digests. The register displays the selected file beside each comparison and counts files outside the register without hashing them.
 
 ## Resource ownership
 

@@ -19,11 +19,13 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import type { TimelineEvent } from "../../models";
+import type { TimelineEvent, TimelineTimeBasis } from "../../models";
 import { FILETIME_EPOCH_OFFSET_MS, isUsableDate } from "../../utils/forensics";
 import { limitReportText } from "../../utils/files";
-import { isCalendarDay, parseCivilTimestamp } from "./civilTime";
+import { spreadsheetCsvCell } from "../../utils/csv";
+import { COMMON_LOG_TIME, LEGACY_SYSLOG_TIME, isCalendarDay, parseCivilTimestamp, parseLegacySyslogTimestamp, type AssumedTimeZone, type CivilClock } from "./civilTime";
 import { parseUuidFields, readUuidTime, TIMED_UUID_TOKEN, UUID_GREGORIAN_OFFSET_MS, type UuidFields } from "../uuid/fields";
+import { findTimelineKeyword } from "../timeline/sourceContext";
 
 export const DOTNET_EPOCH_OFFSET_MS = 62135596800000n;
 export const COCOA_EPOCH_MS = 978307200000;
@@ -36,7 +38,7 @@ export const DAY_MS = 86400000;
 const ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const KSUID_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 export const MAX_TIMESTAMP_BATCH_CHARS = 32 * 1024 * 1024;
-const MAX_SINGLE_VALUE_CHARS = 256;
+export const MAX_SINGLE_VALUE_CHARS = 256;
 
 export function formatTimelineDuration(seconds: number) {
   const safe = Math.max(0, Math.floor(seconds));
@@ -147,7 +149,7 @@ function fractionalUnixMilliseconds(value: string) {
   return milliseconds - fractionalMs - (/[1-9]/.test(fraction.slice(3)) ? 1n : 0n);
 }
 
-export function parseTimestampRows(raw: string): Array<[string, string]> {
+export function parseTimestampRows(raw: string, clock?: CivilClock): Array<[string, string]> {
   const text = raw.trim();
   const now = new Date();
   if (!text) return dateRows(now);
@@ -160,6 +162,7 @@ export function parseTimestampRows(raw: string): Array<[string, string]> {
     return [["Input", text], [candidate.format, iso], ["Current", iso], ...dateRows(candidate.date)];
   }
   const candidates: Array<{ label: string; date: Date }> = [];
+  let cocoaFractionMs: bigint | undefined;
   const numeric = /^-?\d+$/.test(text) ? BigInt(text) : /^0x[0-9a-f]+$/i.test(text) ? BigInt(text) : null;
   const numericFloat = /^-?\d+(?:\.\d+)?$/.test(text) ? Number(text) : null;
 
@@ -208,19 +211,30 @@ export function parseTimestampRows(raw: string): Array<[string, string]> {
       }
     }
     if (numericFloat != null && Number.isFinite(numericFloat)) {
-      if (text.includes(".")) addBigInt("Unix seconds with fraction", fractionalUnixMilliseconds(text));
+      if (text.includes(".")) {
+        const milliseconds = fractionalUnixMilliseconds(text);
+        addBigInt("Unix seconds with fraction", milliseconds);
+        cocoaFractionMs = milliseconds + BigInt(COCOA_EPOCH_MS);
+      }
       if (numericFloat > 20000 && numericFloat < 1000000) add("OLE Automation days", Math.round((numericFloat - 25569) * DAY_MS));
     }
   } else {
-    const civil = parseCivilTimestamp(text);
-    if (civil) add(civil.format, civil.ms);
+    const civil = parseCivilTimestamp(text, clock);
+    if (civil) {
+      add(civil.format, civil.ms);
+      if (civil.alternateMs !== undefined) add(civil.format, civil.alternateMs);
+    }
   }
 
-  const sortedCandidates = candidates.sort((a, b) => Math.abs(now.getTime() - a.date.getTime()) - Math.abs(now.getTime() - b.date.getTime()));
-  const best = sortedCandidates[0]?.date;
+  if (candidates.length !== 2 || candidates[0].label !== candidates[1].label) {
+    candidates.sort((a, b) => Math.abs(now.getTime() - a.date.getTime()) - Math.abs(now.getTime() - b.date.getTime()));
+  }
+  // A decimal value can also come from Cocoa. Keep the original default for unlabelled decimals.
+  if (cocoaFractionMs !== undefined) addBigInt("Cocoa / CoreData seconds", cocoaFractionMs);
+  const best = candidates[0]?.date;
   return [
     ["Input", text],
-    ...sortedCandidates.map((candidate) => [candidate.label, candidate.date.toISOString()] as [string, string]),
+    ...candidates.map((candidate) => [candidate.label, candidate.date.toISOString()] as [string, string]),
     ["Current", best ? best.toISOString() : "--"],
     ...dateRows(best ?? new Date(Number.NaN))
   ];
@@ -240,7 +254,8 @@ export function timestampRowsToCsv(input: string, selected: [string, string], ro
     ...candidates.map(([name, value]) => ["candidate", name, value]),
     ...rows.map(([name, value]) => ["output", name, value])
   ];
-  return ["section,name,value", ...entries.map((entry) => entry.map(escape).join(","))].join("\n");
+  return ["section,name,value", ...entries.map((entry) =>
+    entry.map((cell, index) => entry[0] === "input" && index === 2 ? spreadsheetCsvCell(cell) : escape(cell)).join(","))].join("\n");
 }
 
 export function timestampReportText(input: string, rows: Array<[string, string]>, candidates: Array<[string, string]>) {
@@ -259,6 +274,28 @@ export function timestampReportText(input: string, rows: Array<[string, string]>
 
 export function timestampCandidateKey(candidate: [string, string], index: number) {
   return `${index}::${candidate[0]}::${candidate[1]}`;
+}
+
+export function timestampSourceExcerpt(source: string, event: Pick<TimelineEvent, "line" | "column" | "raw">) {
+  if (!event.column || !Number.isSafeInteger(event.column) || event.column < 1 || !Number.isSafeInteger(event.line) || event.line < 1
+    || !event.raw) return null;
+  const breaks = /\r\n|[\n\r]/g;
+  let lineStart = 0;
+  for (let line = 1; line < event.line; line++) {
+    const next = breaks.exec(source);
+    if (!next) return null;
+    lineStart = next.index + next[0].length;
+  }
+  const lineEnd = breaks.exec(source)?.index ?? source.length;
+  const matchStart = lineStart + event.column - 1;
+  const matchEnd = matchStart + event.raw.length;
+  if (matchEnd > lineEnd || source.slice(matchStart, matchEnd) !== event.raw) return null;
+  const excerptStart = Math.max(lineStart, matchStart - 240);
+  const excerptEnd = Math.min(lineEnd, matchEnd + 240);
+  return {
+    before: source.slice(excerptStart, matchStart), match: event.raw, after: source.slice(matchEnd, excerptEnd),
+    truncatedBefore: excerptStart > lineStart, truncatedAfter: excerptEnd < lineEnd,
+  };
 }
 
 export function timestampSelectedIso(rows: Array<[string, string]>) {
@@ -381,7 +418,9 @@ export function timestampBatchTriageCards(events: TimelineEvent[], filteredEvent
   ];
 }
 
-export function parseTimelineTimestamp(raw: string) {
+type ParsedTimelineTime = { format: string; date: Date; timeBasis?: TimelineTimeBasis };
+
+export function parseTimelineTimestamp(raw: string, clock?: CivilClock): ParsedTimelineTime | null {
   const value = raw.trim();
   if (value.length > MAX_SINGLE_VALUE_CHARS) return null;
   const uuidFields = parseUuidFields(value);
@@ -431,12 +470,15 @@ export function parseTimelineTimestamp(raw: string) {
     if (numericFloat > 20000 && numericFloat < 1000000) add("OLE Automation days", Math.round((numericFloat - 25569) * DAY_MS));
     if (numericFloat > 0 && numericFloat < 4102444800) add("Unix seconds with fraction", Number(fractionalUnixMilliseconds(value)));
   } else {
-    const civil = parseCivilTimestamp(value);
+    const civil = parseCivilTimestamp(value, clock);
     // Explicit dates carry their own calendar information. Only inferred values need a plausible year range.
-    if (civil) candidates.push({ format: civil.format, date: new Date(civil.ms) });
+    if (civil) return { format: civil.format, date: new Date(civil.ms), ...(civil.timeBasis && { timeBasis: civil.timeBasis }) };
   }
   const now = Date.now();
-  return candidates.sort((a, b) => Math.abs(now - a.date.getTime()) - Math.abs(now - b.date.getTime()))[0] ?? null;
+  const selected = candidates.sort((a, b) => Math.abs(now - a.date.getTime()) - Math.abs(now - b.date.getTime()))[0];
+  if (!selected) return null;
+  if (clock && candidates.length > 1) return { ...selected, timeBasis: { kind: "inferred", alternatives: candidates.length } };
+  return selected;
 }
 
 export function classifyTimelineContext(context: string, source: string) {
@@ -467,8 +509,24 @@ export function timelineContextRisks(context: string) {
 
 export const TIMELINE_EVENT_LIMIT = 5000;
 const MAX_TIMELINE_CONTEXT_CHARS = 4000;
+const TIMESTAMP_VALUE_CACHE_LIMIT = 1024;
+
+export type TimestampBatchRange = { from?: number; until?: number };
+export type TimelineEventOrder = "time" | "line";
+export type TimestampBatchOptions = {
+  assumedZone?: AssumedTimeZone;
+  fold?: CivilClock["fold"];
+  syslogYear?: number;
+  range?: TimestampBatchRange;
+  query?: string;
+  format?: string;
+  includeMatches?: boolean;
+  order?: TimelineEventOrder;
+};
 
 const timestampToken = new RegExp([
+  `(?<=^|^<\\d{1,3}>)(?<syslog>${LEGACY_SYSLOG_TIME.source})(?=\\s|$)`,
+  `\\b${COMMON_LOG_TIME.source}\\b`,
   TIMED_UUID_TOKEN,
   /\b[0-9a-f]{24}\b/,
   /\b[0-9A-HJKMNP-TV-Z]{26}\b/,
@@ -482,49 +540,123 @@ const timestampToken = new RegExp([
   /(?<![\w.+-])-?\d{9,10}\.\d+(?!\w|\.\d)/,
   /(?<![\w.+-])-?(?:\d{10}|\d{13}|\d{16,19})(?!\w|\.\d)/,
   /(?<![\w.])\d{5,6}\.\d{1,8}(?!\w|\.\d)/
-].map((pattern) => pattern.source).join("|"), "gi");
+].map((pattern) => typeof pattern === "string" ? pattern : pattern.source).join("|"), "gi");
 
-export function parseTimestampBatch(raw: string, source = "pasted text", limit = TIMELINE_EVENT_LIMIT, sourceId?: string) {
+function timelineContextStart(text: string, offset: number, width: number) {
+  return Math.min(Math.max(0, offset - Math.max(0, Math.floor((MAX_TIMELINE_CONTEXT_CHARS - width) / 2))),
+    Math.max(0, text.length - MAX_TIMELINE_CONTEXT_CHARS));
+}
+
+export function parseTimestampBatch(raw: string, source = "pasted text", limit = TIMELINE_EVENT_LIMIT, sourceId?: string, options?: TimestampBatchOptions) {
   if (raw.length > MAX_TIMESTAMP_BATCH_CHARS) {
     throw new RangeError(`TIMESTAMP_BATCH_TOO_LARGE:${MAX_TIMESTAMP_BATCH_CHARS}`);
   }
-  type Match = { raw: string; date: Date; format: string; line: number; column: number; context: string };
+  type Match = ParsedTimelineTime & { raw: string; line: number; column: number; context: string; lineHit: number };
   const byTime = (a: Match, b: Match) => a.date.getTime() - b.date.getTime();
   const matches: Match[] = [];
+  const localFormat = new Intl.DateTimeFormat(undefined, {
+    year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric"
+  });
+  const clock = options?.assumedZone
+    ? { assumedZone: options.assumedZone, systemZone: localFormat.resolvedOptions().timeZone, fold: options.fold } : undefined;
+  const syslogClock = clock ?? { assumedZone: "system", systemZone: localFormat.resolvedOptions().timeZone } as const;
+  const { from = -Infinity, until = Infinity } = options?.range ?? {};
+  const needle = options?.query?.trim().toLowerCase() ?? "";
+  const sourceMatches = !needle || source.toLowerCase().includes(needle);
+  const formatFilter = options?.format;
+  const includeMatches = options?.includeMatches !== false;
+  const byLine = options?.order === "line";
+  const formats = new Set<string>();
+  const parsedValues = new Map<string, ParsedTimelineTime | "missing-year" | "invalid-time" | null>();
+  const unresolvedSyslog = { missingYear: 0, invalidTime: 0 };
+  let previousEpoch = NaN;
+  let previousLocal = "";
+  const formatLocal = (epoch: number) => {
+    if (epoch !== previousEpoch) {
+      previousLocal = localFormat.format(epoch);
+      previousEpoch = epoch;
+    }
+    return previousLocal;
+  };
   let total = 0;
+  let inRangeTotal = 0;
+  let matchingTotal = 0;
+  let firstMatch = Infinity;
+  let lastMatch = -Infinity;
   let line = 0;
-  for (const text of raw.split(/\r\n|[\n\r]/)) {
+  let lineStart = 0;
+  let latestRetainedTime = Infinity;
+  for (const end of raw.matchAll(/\r\n|[\n\r]|$/g)) {
+    const text = raw.slice(lineStart, end.index);
+    lineStart = end.index + end[0].length;
     line += 1;
+    let lineHit: number | undefined;
     for (const match of text.matchAll(timestampToken)) {
       const value = match[0];
-      const parsed = parseTimelineTimestamp(value);
+      let parsed = parsedValues.get(value);
+      if (parsed === undefined) {
+        parsed = match.groups?.syslog
+          ? parseLegacySyslogTimestamp(value, options?.syslogYear, syslogClock)
+          : parseTimelineTimestamp(value, clock);
+        if (value.length <= MAX_SINGLE_VALUE_CHARS) {
+          if (parsedValues.size >= TIMESTAMP_VALUE_CACHE_LIMIT) parsedValues.clear();
+          parsedValues.set(value, parsed);
+        }
+      }
+      if (parsed === "missing-year") {
+        unresolvedSyslog.missingYear += 1;
+        continue;
+      }
+      if (parsed === "invalid-time") {
+        unresolvedSyslog.invalidTime += 1;
+        continue;
+      }
       if (!parsed) continue;
       total += 1;
-      if (limit <= 0) continue;
-      matches.push({ ...parsed, raw: value, line, column: match.index ?? 0, context: text });
-      if (matches.length >= limit * 2) {
+      const epochMs = parsed.date.getTime();
+      if (epochMs < from || epochMs >= until) continue;
+      inRangeTotal += 1;
+      if (!includeMatches) continue;
+      formats.add(parsed.format);
+      if (formatFilter && parsed.format !== formatFilter) continue;
+      if (!sourceMatches) {
+        lineHit ??= findTimelineKeyword(text, needle)?.start ?? -1;
+        if (lineHit < 0 && !parsed.format.toLowerCase().includes(needle)
+          && !parsed.date.toISOString().toLowerCase().includes(needle) && !formatLocal(epochMs).toLowerCase().includes(needle)) continue;
+      }
+      matchingTotal += 1;
+      firstMatch = Math.min(firstMatch, epochMs);
+      lastMatch = Math.max(lastMatch, epochMs);
+      // Earlier input wins a tie at the retention boundary.
+      if (limit <= 0 || (byLine ? matches.length >= limit : epochMs >= latestRetainedTime)) continue;
+      matches.push({ ...parsed, raw: value, line, column: match.index ?? 0, context: text, lineHit: lineHit ?? -1 });
+      if (!byLine && matches.length >= limit * 2) {
         matches.sort(byTime);
         matches.length = limit;
+        latestRetainedTime = matches[limit - 1].date.getTime();
       }
     }
   }
   const recentThreshold = Date.now() + DAY_MS;
   const oldThreshold = Date.UTC(1980, 0, 1);
-  const localFormat = new Intl.DateTimeFormat(undefined, {
-    year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric"
-  });
-  const events: TimelineEvent[] = matches.sort(byTime).slice(0, limit).map((match) => {
-    const { date, raw, line, column, context: sourceLine, format } = match;
+  if (!byLine) matches.sort(byTime);
+  const events: TimelineEvent[] = matches.slice(0, limit).map((match) => {
+    const { date, raw, line, column, context: sourceLine, format, timeBasis, lineHit } = match;
     const epochMs = date.getTime();
     const contextTruncated = sourceLine.length > MAX_TIMELINE_CONTEXT_CHARS;
-    const contextStart = contextTruncated
-      ? Math.min(Math.max(0, column - Math.floor((MAX_TIMELINE_CONTEXT_CHARS - raw.length) / 2)), sourceLine.length - MAX_TIMELINE_CONTEXT_CHARS)
-      : 0;
+    const contextStart = timelineContextStart(sourceLine, column, raw.length);
     const context = sourceLine.slice(contextStart, contextStart + MAX_TIMELINE_CONTEXT_CHARS).trim();
+    let matchingContext: TimelineEvent["matchingContext"];
+    if (contextTruncated && lineHit >= 0 && !context.toLowerCase().includes(needle)) {
+      const start = timelineContextStart(sourceLine, lineHit, needle.length);
+      if (start !== contextStart) matchingContext = {
+        text: sourceLine.slice(start, start + MAX_TIMELINE_CONTEXT_CHARS), column: start + 1,
+      };
+    }
     return {
       id: `${sourceId ?? source}-${line}-${column}-${raw}`,
       iso: date.toISOString(),
-      local: localFormat.format(date),
+      local: formatLocal(epochMs),
       raw,
       format,
       category: classifyTimelineContext(context, source),
@@ -534,6 +666,8 @@ export function parseTimestampBatch(raw: string, source = "pasted text", limit =
       ...(sourceId ? { sourceId } : {}),
       context,
       ...(contextTruncated ? { contextTruncated } : {}),
+      ...(matchingContext ? { matchingContext } : {}),
+      ...(timeBasis ? { timeBasis } : {}),
       epochMs,
       risk: [
         ...(epochMs > recentThreshold ? ["future timestamp"] : []),
@@ -542,7 +676,8 @@ export function parseTimestampBatch(raw: string, source = "pasted text", limit =
       ]
     };
   });
-  return { events, total };
+  return { events, total, inRangeTotal, matchingTotal, unresolvedSyslog, formats: Array.from(formats),
+    bounds: matchingTotal ? { first: firstMatch, last: lastMatch } : null };
 }
 
 export function parseTimestampCandidates(raw: string, source = "pasted text", limit = TIMELINE_EVENT_LIMIT) {
@@ -685,13 +820,30 @@ export function timelineToCsv(events: TimelineEvent[]) {
   };
   const columns = ["iso", "local", "epoch_ms", "format", "category", "raw", "line", "source", "risk", "context"];
   const includeLocation = events.some((event) => event.column != null || event.sourceId || event.contextTruncated);
+  const includeTimeBasis = events.some((event) => event.timeBasis);
+  const includeAssumedYear = events.some((event) => event.timeBasis?.kind === "assumed" && event.timeBasis.assumedYear !== undefined);
+  const includeAlternate = events.some((event) => event.timeBasis?.kind === "assumed" && event.timeBasis.alternateIso !== undefined);
+  const includeSearchContext = events.some((event) => event.matchingContext);
   if (includeLocation) columns.push("column", "source_id", "context_truncated");
+  if (includeTimeBasis) columns.push("time_basis", "time_zone", "utc_offset_minutes", "possible_interpretations");
+  if (includeAssumedYear) columns.push("assumed_year");
+  if (includeAlternate) columns.push("alternate_utc");
+  if (includeSearchContext) columns.push("search_context_column", "search_context");
   return [columns.join(","), ...events.map((event) => {
     const cells = [event.iso, event.local, event.epochMs ?? "", event.format,
       event.category ?? classifyTimelineContext(event.context, event.source), event.raw, event.line, event.source,
       event.risk?.join("; ") ?? "", event.context];
     if (includeLocation) cells.push(event.column ?? "", event.sourceId ?? "", event.contextTruncated ? "true" : "");
-    return cells.map(escape).join(",");
+    if (includeTimeBasis) {
+      const basis = event.timeBasis;
+      cells.push(basis?.kind ?? "", basis && "zone" in basis ? basis.zone : "",
+        basis && "offsetMinutes" in basis ? basis.offsetMinutes : "", basis?.kind === "inferred" ? basis.alternatives : "");
+    }
+    if (includeAssumedYear) cells.push(event.timeBasis?.kind === "assumed" ? event.timeBasis.assumedYear ?? "" : "");
+    if (includeAlternate) cells.push(event.timeBasis?.kind === "assumed" ? event.timeBasis.alternateIso ?? "" : "");
+    const encoded = cells.map((cell, index) => (index === 7 || index === 9) ? spreadsheetCsvCell(cell) : escape(cell));
+    if (includeSearchContext) encoded.push(escape(event.matchingContext?.column ?? ""), spreadsheetCsvCell(event.matchingContext?.text));
+    return encoded.join(",");
   })].join("\n");
 }
 

@@ -19,8 +19,39 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import type { SqlColumn, SqlFinding, SqlParseResult, SqlTable } from "../../models";
+import type { SqlColumn, SqlDumpRow, SqlFinding, SqlParseResult, SqlTable } from "../../models";
+import { spreadsheetCsvCell } from "../../utils/csv";
 import { detectHashType } from "../../utils/hash";
+
+const identifier = String.raw`(?:"(?:[^"]|"")*"|\x60(?:[^\x60]|\x60\x60)*\x60|\[(?:[^\]]|\]\])*\]|[\w$\u0080-\uFFFF]+)`;
+const qualified = identifier + String.raw`(?:\s*\.\s*` + identifier + ")*";
+const createPattern = new RegExp(String.raw`^CREATE\s+(?:(?:TEMP|TEMPORARY)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?` + "(" + qualified + ")" + String.raw`\s*\(`, "i");
+const columnPattern = new RegExp("^(" + identifier + ")" + String.raw`(?:\s+([\s\S]+))?$`);
+const insertPattern = new RegExp(String.raw`^(?:INSERT\s+(?:(?:LOW_PRIORITY|DELAYED|HIGH_PRIORITY|IGNORE|OR\s+(?:ABORT|FAIL|IGNORE|REPLACE|ROLLBACK))\s+)*|REPLACE\s+(?:(?:LOW_PRIORITY|DELAYED)\s+)*)INTO\s+` + "(" + qualified + ")" + String.raw`\s*`, "i");
+const usePattern = new RegExp("^USE\\s+(" + identifier + ")$", "i");
+
+const DEFAULT_LIMITS = { rows: 100_000, cells: 500_000 };
+
+function quotedEnd(text: string, index: number) {
+  const first = text[index];
+  if (first === "$" && (index === 0 || !/[\w$]/.test(text[index - 1]))) {
+    const tag = /^\$(?:[A-Za-z_][\w]*)?\$/.exec(text.slice(index, index + 256))?.[0];
+    if (tag) {
+      const close = text.indexOf(tag, index + tag.length);
+      return close < 0 ? text.length : close + tag.length;
+    }
+  }
+  if (first !== "'" && first !== '"' && first !== '\x60' && first !== "[") return index;
+  const close = first === "[" ? "]" : first;
+  for (let cursor = index + 1; cursor < text.length; cursor += 1) {
+    if (text[cursor] === "\\" && first !== "[") cursor += 1;
+    else if (text[cursor] === close) {
+      if (text[cursor + 1] !== close) return cursor + 1;
+      cursor += 1;
+    }
+  }
+  return text.length;
+}
 
 function sqlLayout(source: string, compact: boolean) {
   const chunks: string[] = [];
@@ -33,31 +64,14 @@ function sqlLayout(source: string, compact: boolean) {
   };
   while (cursor < source.length) {
     const char = source[cursor];
-    let end = cursor;
+    let end = quotedEnd(source, cursor);
     let keep = true;
-    if (char === "'" || char === '"' || char === "`" || char === "[") {
-      const close = char === "[" ? "]" : char;
-      end += 1;
-      while (end < source.length) {
-        if (source[end] === "\\" && char !== "[") end += 2;
-        else if (source[end] === close) {
-          end += 1;
-          if (source[end] !== close) break;
-          end += 1;
-        } else end += 1;
-      }
-    } else if (char === "$" && (cursor === 0 || !/[\w$]/.test(source[cursor - 1]))) {
-      const tag = /^\$(?:[A-Za-z_][\w]*)?\$/.exec(source.slice(cursor, cursor + 256))?.[0];
-      if (tag) {
-        const closing = source.indexOf(tag, cursor + tag.length);
-        end = closing < 0 ? source.length : closing + tag.length;
-      }
-    } else if (source.startsWith("/*", cursor)) {
+    if (end === cursor && source.startsWith("/*", cursor)) {
       const close = source.indexOf("*/", cursor + 2);
       end = close < 0 ? source.length : close + 2;
       keep = compact && ["!", "+"].includes(source[cursor + 2]);
-    } else if ((source.startsWith("--", cursor) && (cursor + 2 === source.length || /\s/.test(source[cursor + 2])))
-      || (char === "#" && lineStartsWithWhitespace)) {
+    } else if (end === cursor && ((source.startsWith("--", cursor) && (cursor + 2 === source.length || /\s/.test(source[cursor + 2])))
+      || (char === "#" && lineStartsWithWhitespace))) {
       const close = source.indexOf("\n", cursor);
       end = close < 0 ? source.length : close;
       keep = false;
@@ -86,194 +100,151 @@ export function minifySqlText(value: string) {
   return sqlLayout(value, true).trim();
 }
 
-function splitSqlStatements(sql: string) {
-  const statements: string[] = [];
-  let current = "";
-  let quote: "'" | '"' | "`" | null = null;
-
-  for (let index = 0; index < sql.length; index += 1) {
-    const char = sql[index];
-    current += char;
-    if (quote) {
-      if (char === "\\") {
-        index += 1;
-        current += sql[index] ?? "";
-      } else if (char === quote) {
-        if ((quote === "'" || quote === '"') && sql[index + 1] === quote) {
-          index += 1;
-          current += sql[index];
-        } else quote = null;
+function* sqlStatements(sql: string) {
+  let start = 0;
+  let cursor = 0;
+  let delimiter = ";";
+  while (cursor < sql.length) {
+    // MySQL client directives keep a routine body together, so its internal INSERTs are not dump rows.
+    if ((sql[cursor] === "D" || sql[cursor] === "d") && sql.slice(cursor, cursor + 9).toUpperCase() === "DELIMITER"
+      && !sql.slice(start, cursor).trim()) {
+      const end = sql.indexOf("\n", cursor);
+      const directive = /^DELIMITER[ \t]+(\S+)\s*$/i.exec(sql.slice(cursor, end < 0 ? sql.length : end));
+      if (directive) {
+        delimiter = directive[1];
+        start = cursor = end < 0 ? sql.length : end + 1;
+        continue;
       }
+    }
+    if (sql.startsWith(delimiter, cursor)) {
+      const statement = sql.slice(start, cursor).trim();
+      if (statement) yield statement;
+      start = cursor += delimiter.length;
       continue;
     }
-    if (char === "'" || char === '"' || char === "`") {
-      quote = char;
-      continue;
-    }
-    if (char === ";") {
-      const statement = current.trim();
-      if (statement) statements.push(statement);
-      current = "";
-    }
+    const end = quotedEnd(sql, cursor);
+    cursor = end > cursor ? end : cursor + 1;
   }
-  const tail = current.trim();
-  if (tail) statements.push(tail);
-  return statements;
+  const tail = sql.slice(start).trim();
+  if (tail) yield tail;
 }
 
 function splitTopLevelComma(text: string) {
   const parts: string[] = [];
-  let current = "";
+  let start = 0;
   let depth = 0;
-  let quote: "'" | '"' | "`" | null = null;
   for (let index = 0; index < text.length; index += 1) {
+    const end = quotedEnd(text, index);
+    if (end > index) {
+      index = end - 1;
+      continue;
+    }
     const char = text[index];
-    current += char;
-    if (quote) {
-      if (char === "\\") {
-        index += 1;
-        current += text[index] ?? "";
-      } else if (char === quote) {
-        if ((quote === "'" || quote === '"') && text[index + 1] === quote) {
-          index += 1;
-          current += text[index];
-        } else quote = null;
-      }
-      continue;
-    }
-    if (char === "'" || char === '"' || char === "`") {
-      quote = char;
-      continue;
-    }
     if (char === "(") depth += 1;
     if (char === ")") depth = Math.max(0, depth - 1);
     if (char === "," && depth === 0) {
-      parts.push(current.slice(0, -1).trim());
-      current = "";
+      parts.push(text.slice(start, index).trim());
+      start = index + 1;
     }
   }
-  if (current.trim()) parts.push(current.trim());
+  if (start < text.length) parts.push(text.slice(start).trim());
   return parts;
 }
 
-function normalizeSqlIdentifier(raw: string) {
-  return raw.trim().replace(/\s+/g, "").replace(/[`"\[\]]/g, "").split(".").filter(Boolean).pop() ?? raw.trim();
-}
-
-function getCreateBody(statement: string) {
-  const start = statement.indexOf("(");
-  if (start < 0) return "";
-  let depth = 0;
-  let quote: "'" | '"' | "`" | null = null;
-  for (let index = start; index < statement.length; index += 1) {
-    const char = statement[index];
-    if (quote) {
-      if (char === "\\") index += 1;
-      else if (char === quote) quote = null;
+function parenthesizedEnd(text: string, start: number) {
+  let depth = 1;
+  for (let index = start + 1; index < text.length; index += 1) {
+    const end = quotedEnd(text, index);
+    if (end > index) {
+      index = end - 1;
       continue;
     }
-    if (char === "'" || char === '"' || char === "`") {
-      quote = char;
-      continue;
-    }
-    if (char === "(") depth += 1;
-    if (char === ")") {
-      depth -= 1;
-      if (depth === 0) return statement.slice(start + 1, index);
-    }
+    if (text[index] === "(") depth += 1;
+    if (text[index] === ")" && --depth === 0) return index;
   }
-  return "";
+  return -1;
 }
 
-function parseSqlColumn(definition: string): SqlColumn | null {
-  const trimmed = definition.trim();
-  if (/^(PRIMARY|UNIQUE|KEY|INDEX|CONSTRAINT|FOREIGN|FULLTEXT|SPATIAL|CHECK)\b/i.test(trimmed)) return null;
-  const match = trimmed.match(/^`([^`]+)`\s+(.+)$/) ?? trimmed.match(/^"([^"]+)"\s+(.+)$/) ?? trimmed.match(/^([A-Za-z_][\w$]*)\s+(.+)$/);
-  if (!match) return null;
-  const rest = match[2].trim();
-  const type = rest.split(/\s+(?:CHARACTER|COLLATE|NOT|NULL|DEFAULT|COMMENT|PRIMARY|UNIQUE|KEY|AUTO_INCREMENT|GENERATED|REFERENCES)\b/i)[0];
-  return { name: match[1], type: type || rest };
+function decodeIdentifier(raw: string) {
+  const first = raw[0];
+  if (first === '\x60') return raw.slice(1, -1).replace(/\x60\x60/g, "\x60");
+  if (first === '"') return raw.slice(1, -1).replace(/""/g, '"');
+  if (first === "[") return raw.slice(1, -1).replace(/\]\]/g, "]");
+  return raw;
+}
+
+function qualifiedParts(raw: string) {
+  return [...raw.matchAll(new RegExp(identifier, "g"))].map(([part]) => {
+    const name = decodeIdentifier(part);
+    return /^[\w$]+$/u.test(name) ? name : '"' + name.replace(/"/g, '""') + '"';
+  });
 }
 
 function parseCreateTable(statement: string) {
-  const match = statement.match(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(.+?)\s*\(/i);
+  const match = createPattern.exec(statement);
   if (!match) return null;
-  const name = normalizeSqlIdentifier(match[1]);
-  const columns = splitTopLevelComma(getCreateBody(statement)).map(parseSqlColumn).filter(Boolean) as SqlColumn[];
-  return { name, columns };
-}
-
-function unescapeSqlString(value: string) {
-  return value
-    .replace(/\\0/g, "\0")
-    .replace(/\\n/g, "\n")
-    .replace(/\\r/g, "\r")
-    .replace(/\\t/g, "\t")
-    .replace(/\\b/g, "\b")
-    .replace(/\\Z/g, "\x1a")
-    .replace(/\\'/g, "'")
-    .replace(/\\"/g, '"')
-    .replace(/\\\\/g, "\\")
-    .replace(/''/g, "'");
-}
-
-function sqlValueToString(raw: string) {
-  const value = raw.trim();
-  if (/^NULL$/i.test(value)) return "NULL";
-  if (/^x'[0-9a-f]+'$/i.test(value)) return value.toUpperCase();
-  if ((value.startsWith("'") && value.endsWith("'")) || (value.startsWith('"') && value.endsWith('"'))) return unescapeSqlString(value.slice(1, -1));
-  return value;
-}
-
-function forEachSqlTuple(values: string, onTuple: (items: string[]) => void) {
-  let current = "";
-  let depth = 0;
-  let quote: "'" | '"' | "`" | null = null;
-  for (let index = 0; index < values.length; index += 1) {
-    const char = values[index];
-    if (quote) {
-      current += char;
-      if (char === "\\") {
-        index += 1;
-        current += values[index] ?? "";
-      } else if (char === quote) {
-        if ((quote === "'" || quote === '"') && values[index + 1] === quote) {
-          index += 1;
-          current += values[index];
-        } else quote = null;
-      }
-      continue;
-    }
-    if (char === "'" || char === '"' || char === "`") {
-      quote = char;
-      current += char;
-      continue;
-    }
-    if (char === "(") {
-      if (depth > 0) current += char;
-      depth += 1;
-      continue;
-    }
-    if (char === ")") {
-      depth -= 1;
-      if (depth === 0) {
-        onTuple(splitTopLevelComma(current).map(sqlValueToString));
-        current = "";
-      } else current += char;
-      continue;
-    }
-    if (depth > 0) current += char;
+  const start = match[0].length - 1;
+  const end = parenthesizedEnd(statement, start);
+  if (end < 0) return null;
+  const columns: SqlColumn[] = [];
+  for (const definition of splitTopLevelComma(statement.slice(start + 1, end))) {
+    if (/^(PRIMARY|UNIQUE|KEY|INDEX|CONSTRAINT|FOREIGN|FULLTEXT|SPATIAL|CHECK)\b/i.test(definition)) continue;
+    const column = columnPattern.exec(definition);
+    if (!column) continue;
+    const rest = column[2]?.trim() ?? "";
+    const type = rest.split(/\s+(?:CHARACTER|COLLATE|NOT|NULL|DEFAULT|COMMENT|PRIMARY|UNIQUE|KEY|AUTO_INCREMENT|GENERATED|REFERENCES)\b/i)[0];
+    columns.push({ name: decodeIdentifier(column[1]), type: type || rest });
   }
+  return { parts: qualifiedParts(match[1]), columns };
+}
+
+const escapes: Readonly<Record<string, string>> = {
+  "0": "\0", n: "\n", r: "\r", t: "\t", b: "\b", Z: "\x1a", "'": "'", '"': '"', "\\": "\\",
+};
+
+function sqlValue(raw: string) {
+  if (/^NULL$/i.test(raw)) return null;
+  if (/^x'[0-9a-f]+'$/i.test(raw)) return raw.toUpperCase();
+  const quote = raw[0];
+  if ((quote === "'" || quote === '"') && raw.endsWith(quote) && quotedEnd(raw, 0) === raw.length) {
+    return raw.slice(1, -1).replace(/''|""|\\([0nrtbZ'"\\])/g, (match, escaped: string | undefined) =>
+      escaped === undefined ? (match[0] === quote ? quote : match) : escapes[escaped]);
+  }
+  return raw;
+}
+
+function skipWhitespace(text: string, start: number) {
+  while (start < text.length && /\s/.test(text[start])) start += 1;
+  return start;
 }
 
 function parseInsertStatement(statement: string) {
-  const match = statement.match(/INSERT\s+(?:IGNORE\s+)?INTO\s+((?:`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w$]+)(?:\s*\.\s*(?:`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w$]+))?)\s*(?:\(([\s\S]*?)\))?\s+VALUES\s*([\s\S]*?);?$/i);
+  const match = insertPattern.exec(statement);
   if (!match) return null;
-  return {
-    table: normalizeSqlIdentifier(match[1]),
-    columns: match[2] ? splitTopLevelComma(match[2]).map(normalizeSqlIdentifier) : [],
-    values: match[3]
-  };
+  let start = match[0].length;
+  let columns: string[] = [];
+  if (statement[start] === "(") {
+    const end = parenthesizedEnd(statement, start);
+    if (end < 0) return null;
+    columns = splitTopLevelComma(statement.slice(start + 1, end)).map(decodeIdentifier);
+    start = skipWhitespace(statement, end + 1);
+  }
+  const values = /^VALUES?\s*/i.exec(statement.slice(start, start + 12));
+  if (!values) return null;
+  start = skipWhitespace(statement, start + values[0].length);
+  if (statement[start] !== "(") return null;
+  return { parts: qualifiedParts(match[1]), columns, start };
+}
+
+function* tupleRanges(statement: string, start: number) {
+  while (statement[start] === "(") {
+    const end = parenthesizedEnd(statement, start);
+    if (end < 0) return;
+    yield [start + 1, end] as const;
+    const separator = skipWhitespace(statement, end + 1);
+    if (statement[separator] !== ",") return;
+    start = skipWhitespace(statement, separator + 1);
+  }
 }
 
 function analyzeSqlFindings(tables: SqlTable[]) {
@@ -281,73 +252,114 @@ function analyzeSqlFindings(tables: SqlTable[]) {
   const sensitiveColumn = /(pass(word)?|pwd|token|secret|api[_-]?key|access[_-]?key|salt|hash|mail|email|phone|mobile|user(name)?|login|auth|session)/i;
   const seen = new Set<string>();
   const push = (finding: SqlFinding) => {
-    const key = `${finding.table}:${finding.column}:${finding.type}:${finding.sample}`;
-    if (seen.has(key) || findings.length >= 100) return;
+    const key = JSON.stringify([finding.table, finding.column, finding.type, finding.sample]);
+    if (seen.has(key)) return;
     seen.add(key);
     findings.push(finding);
   };
-  tables.forEach((table) => {
-    table.columns.forEach((column) => {
-      if (!sensitiveColumn.test(column.name)) return;
-      const sample = table.rows.find((row) => row[column.name] && row[column.name] !== "NULL")?.[column.name] ?? "--";
+  for (const table of tables) {
+    for (const column of table.columns) {
+      if (!sensitiveColumn.test(column.name)) continue;
+      const sample = table.rows.find(row => typeof row[column.name] === "string" && row[column.name] !== "")?.[column.name] ?? "--";
       push({ table: table.name, column: column.name, type: "sensitive column", sample });
-    });
-    table.rows.slice(0, 250).forEach((row) => {
-      Object.entries(row).forEach(([column, value]) => {
-        const hashType = detectHashType(value);
-        if (hashType) push({ table: table.name, column, type: hashType, sample: value });
-      });
-    });
-  });
+      if (findings.length >= 100) return findings;
+    }
+    for (const row of table.rows.slice(0, 250)) {
+      for (const [column, value] of Object.entries(row)) {
+        const hashType = typeof value === "string" && value.length <= 512 && detectHashType(value);
+        if (hashType) push({ table: table.name, column, type: hashType, sample: value as string });
+        if (findings.length >= 100) return findings;
+      }
+    }
+  }
   return findings;
 }
 
-export function sqlRowsToCsv(columns: string[], rows: Array<Record<string, string>>) {
-  const escape = (value: string) => `"${String(value ?? "").replace(/"/g, '""')}"`;
-  return [columns.map(escape).join(","), ...rows.map((row) => columns.map((column) => escape(row[column] ?? "")).join(","))].join("\n");
+export function sqlRowsToCsv(columns: string[], rows: readonly SqlDumpRow[]) {
+  const escape = (value: string | null | undefined) => value === null ? "NULL" : value === "NULL" || value === "" ? '"' + value + '"' : spreadsheetCsvCell(value);
+  return [columns.map(escape).join(","), ...rows.map(row => columns.map(column => escape(Object.prototype.hasOwnProperty.call(row, column) ? row[column] : undefined)).join(","))].join("\n");
 }
 
 export function filterSqlRows(table: SqlTable | null, query: string) {
   if (!table) return [];
   const trimmed = query.trim().toLowerCase();
-  if (!trimmed) return table.rows;
-  return table.rows.filter((row) => Object.entries(row).some(([column, value]) => `${column} ${value}`.toLowerCase().includes(trimmed)));
+  const number = /^#([1-9][0-9]*)$/.exec(trimmed.normalize("NFKC"))?.[1];
+  if (number) {
+    const index = Number(number) - 1;
+    return table.rows[index] ? [{ row: table.rows[index], number: index + 1 }] : [];
+  }
+  return table.rows.flatMap((row, index) =>
+    !trimmed || Object.entries(row).some(([column, value]) => (column + " " + (value ?? "null")).toLowerCase().includes(trimmed))
+      ? [{ row, number: index + 1 }] : []);
 }
 
-export function sqlTableToJson(table: SqlTable | null, rows: Array<Record<string, string>>) {
+export function sqlTableToJson(table: SqlTable | null, rows: readonly SqlDumpRow[]) {
   if (!table) return "{}";
-  return JSON.stringify({ table: table.name, columns: table.columns, sampledRows: rows, parsedRows: table.rows.length, insertRows: table.insertRows }, null, 2);
+  return JSON.stringify({ table: table.name, columns: table.columns, sampledRows: rows, exportedRows: rows.length, parsedRows: table.rows.length, insertRows: table.insertRows }, null, 2);
 }
 
-export function parseSqlDump(sql: string, name: string, size: number): SqlParseResult {
-  const statements = splitSqlStatements(stripSqlComments(sql));
-  const tableMap = new Map<string, SqlTable>();
+export function parseSqlDump(sql: string, name: string, size: number, limits = DEFAULT_LIMITS): SqlParseResult {
+  const tableMap = new Map<string, { table: SqlTable; columns: Map<string, SqlColumn>; declared: string[] }>();
   const ensureTable = (name: string) => {
     const existing = tableMap.get(name);
     if (existing) return existing;
-    const table: SqlTable = { name, columns: [], rows: [], insertRows: 0 };
-    tableMap.set(name, table);
-    return table;
+    const record = { table: { name, columns: [], rows: [], insertRows: 0 } as SqlTable, columns: new Map<string, SqlColumn>(), declared: [] as string[] };
+    tableMap.set(name, record);
+    return record;
   };
-  statements.forEach((statement) => {
+  let statementCount = 0;
+  let unsupportedDataStatements = 0;
+  let storedRows = 0;
+  let storedCells = 0;
+  let currentSchema = "";
+  const scopedName = (parts: string[]) => currentSchema && parts.length === 1 ? currentSchema + "." + parts[0] : parts.join(".");
+  for (const statement of sqlStatements(stripSqlComments(sql))) {
+    statementCount += 1;
+    const use = usePattern.exec(statement);
+    if (use) {
+      currentSchema = qualifiedParts(use[1])[0];
+      continue;
+    }
     const create = parseCreateTable(statement);
     if (create) {
-      ensureTable(create.name).columns = create.columns;
-      return;
+      const record = ensureTable(scopedName(create.parts));
+      record.declared = create.columns.map(column => column.name);
+      for (const column of create.columns) record.columns.set(column.name, column);
+      continue;
     }
     const insert = parseInsertStatement(statement);
-    if (!insert) return;
-    const table = ensureTable(insert.table);
-    const fallbackColumns = table.columns.map((column) => column.name);
-    forEachSqlTuple(insert.values, (items) => {
+    if (!insert) {
+      if (/^(?:INSERT|REPLACE|COPY|LOAD\s+DATA|UPDATE|DELETE|TRUNCATE|MERGE)\b/i.test(statement)) unsupportedDataStatements += 1;
+      continue;
+    }
+    const record = ensureTable(scopedName(insert.parts));
+    const { table, columns } = record;
+    const positional = insert.columns.length ? insert.columns : record.declared;
+    for (const column of insert.columns) {
+      if (!columns.has(column)) columns.set(column, { name: column, type: "" });
+    }
+    const before = table.insertRows;
+    for (const [start, end] of tupleRanges(statement, insert.start)) {
       table.insertRows += 1;
-      if (table.rows.length >= 500) return;
-      const columns = insert.columns.length ? insert.columns : fallbackColumns.length ? fallbackColumns : items.map((_, index) => `col_${index + 1}`);
-      const row: Record<string, string> = {};
-      items.forEach((item, index) => { row[columns[index] ?? `col_${index + 1}`] = item; });
+      if (table.rows.length !== table.insertRows - 1 || storedRows >= limits.rows || storedCells >= limits.cells) continue;
+      const items = splitTopLevelComma(statement.slice(start, end));
+      if (storedCells + items.length > limits.cells) continue;
+      const row = Object.create(null) as SqlDumpRow;
+      items.forEach((item, index) => {
+        const column = positional[index] ?? "col_" + (index + 1);
+        if (!columns.has(column)) columns.set(column, { name: column, type: "" });
+        row[column] = sqlValue(item);
+      });
       table.rows.push(row);
-    });
-  });
-  const tables = Array.from(tableMap.values()).sort((a, b) => a.name.localeCompare(b.name));
-  return { name, size, statementCount: statements.length, tables, findings: analyzeSqlFindings(tables) };
+      storedRows += 1;
+      storedCells += items.length;
+    }
+    if (table.insertRows === before) unsupportedDataStatements += 1;
+  }
+  const tables = Array.from(tableMap.values(), ({ table, columns, declared }) => {
+    const preferred = new Set(declared);
+    table.columns = [...declared.map(column => columns.get(column)!), ...Array.from(columns.values()).filter(column => !preferred.has(column.name))];
+    return table;
+  }).sort((a, b) => a.name.localeCompare(b.name));
+  return { name, size, statementCount, unsupportedDataStatements, tables, findings: analyzeSqlFindings(tables) };
 }

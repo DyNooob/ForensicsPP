@@ -21,8 +21,8 @@
 
 import type { EvidenceReader } from "../../core/evidence/reader";
 import {
-  PCAPNG_SECTION_HEADER, isPcapngFrameBlock, pcapngMinimumBlockLength, pcapngTicksPerMs, readClassicLinkType,
-  readPcapngFrameHeader, readPcapngInterfaceHeader, type PcapngInterface,
+  PCAPNG_SECTION_HEADER, isPcapngFrameBlock, pcapngTicksPerMs, readClassicCaptureMagic, readClassicLinkType,
+  readClassicPacketHeader, readPcapngBlockHeader, readPcapngFrameHeader, readPcapngInterfaceHeader, type PcapngInterface,
 } from "./captureFormat";
 
 const CHECKPOINT_INTERVAL = 512;
@@ -65,6 +65,16 @@ export type CaptureFrameIndex = {
 
 export type CaptureIndexProgress = { processedBytes: number; totalBytes: number; frameCount: number };
 
+export type CaptureFrameBounds = { first: number; last: number };
+export type CaptureFrameFilter = CaptureFrameBounds & { fromUtcMs?: number; throughUtcMs?: number };
+export type CaptureFrameSelection = {
+  filter: CaptureFrameFilter;
+  count: number;
+  /** Time filters store only the first and last source frame on each result page. */
+  pages?: CaptureFrameBounds[];
+};
+export type CaptureFrameScanProgress = { scanned: number; total: number; matched: number };
+
 class CaptureWindow {
   base = 0;
   view = new DataView(new ArrayBuffer(0));
@@ -86,11 +96,11 @@ function readFormat(view: DataView): CaptureFormat {
   if (view.byteLength < 4) throw new Error("CAPTURE_INDEX_FORMAT");
   const magic = view.getUint32(0);
   if (magic === PCAPNG_SECTION_HEADER) return { name: "PCAPNG" };
-  const little = magic === 0xd4c3b2a1 || magic === 0x4d3cb2a1;
-  const nano = magic === 0x4d3cb2a1 || magic === 0xa1b23c4d;
-  if ((!little && !nano && magic !== 0xa1b2c3d4) || view.byteLength < 24) {
+  const classic = readClassicCaptureMagic(view);
+  if (!classic || view.byteLength < 24) {
     throw new Error("CAPTURE_INDEX_FORMAT");
   }
+  const { little, nano } = classic;
   return { name: "PCAP", little, fractionPerMs: nano ? 1_000_000 : 1_000, linkType: readClassicLinkType(view, little) };
 }
 
@@ -149,7 +159,7 @@ async function walkCapture({
     let frame: IndexedFrame | null = null;
     if (format.name === "PCAP") {
       const { little, fractionPerMs, linkType } = format;
-      const captured = view.getUint32(at + 8, little);
+      const { seconds, fraction, captured, original } = readClassicPacketHeader(view, at, little);
       const frameOffset = offset + 16;
       nextOffset = frameOffset + captured;
       if (nextOffset > reader.size) {
@@ -157,21 +167,18 @@ async function walkCapture({
         break;
       }
       frame = {
-        no: count + 1, frameOffset, captured, original: view.getUint32(at + 12, little), linkType, section: 0, interfaceId: 0, legacyBlock: false,
-        timestampMs: view.getUint32(at, little) * 1000 + view.getUint32(at + 4, little) / fractionPerMs,
+        no: count + 1, frameOffset, captured, original, linkType, section: 0, interfaceId: 0, legacyBlock: false,
+        timestampMs: seconds * 1000 + fraction / fractionPerMs,
       };
     } else {
-      const isSection = view.getUint32(at) === PCAPNG_SECTION_HEADER;
-      const bom = isSection ? view.getUint32(at + 8) : 0;
-      if (isSection ? bom !== 0x1a2b3c4d && bom !== 0x4d3c2b1a : !section) {
+      const block = readPcapngBlockHeader(view, at, section?.little);
+      if (!block) {
         stopReason = "invalid-record";
         break;
       }
-      const little = isSection ? bom === 0x4d3c2b1a : section!.little;
-      const blockType = view.getUint32(at, little);
-      const blockLength = view.getUint32(at + 4, little);
+      const { type: blockType, length: blockLength, little, isSection } = block;
       nextOffset = offset + blockLength;
-      if (blockLength < pcapngMinimumBlockLength(blockType) || blockLength % 4 !== 0 || nextOffset > reader.size) {
+      if (nextOffset > reader.size) {
         stopReason = "invalid-record";
         break;
       }
@@ -247,18 +254,117 @@ export async function buildCaptureFrameIndex(
 }
 
 export async function readCaptureFramePage(reader: EvidenceReader, index: CaptureFrameIndex, startNo: number, signal?: AbortSignal) {
-  if (!Number.isSafeInteger(startNo) || startNo < 1 || startNo > index.frameCount || reader.size !== index.fileSize) {
-    return [];
+  if (!Number.isSafeInteger(startNo) || startNo < 1 || startNo > index.frameCount || reader.size !== index.fileSize) return [];
+  const bounds = { first: startNo, last: Math.min(startNo + CAPTURE_PAGE_SIZE - 1, index.frameCount) };
+  return readCaptureFrameRange(reader, index, bounds, bounds, signal);
+}
+
+function hasTimeFilter(filter: CaptureFrameFilter) {
+  return filter.fromUtcMs !== undefined || filter.throughUtcMs !== undefined;
+}
+
+function matchesTime(frame: IndexedFrame, filter: CaptureFrameFilter) {
+  if (!hasTimeFilter(filter)) return true;
+  // Use the same millisecond precision as the frame table and CSV.
+  const time = frame.timestampMs === null ? null : Math.trunc(frame.timestampMs);
+  return time !== null && time >= (filter.fromUtcMs ?? -Infinity) && time <= (filter.throughUtcMs ?? Infinity);
+}
+
+function validateFrameBounds(reader: EvidenceReader, index: CaptureFrameIndex, { first, last }: CaptureFrameBounds) {
+  if (reader.size !== index.fileSize) throw new Error("Capture does not match the frame index.");
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first || last > index.frameCount) {
+    throw new RangeError("Frame range exceeds the capture index.");
   }
-  const checkpoint = Math.floor((startNo - 1) / CHECKPOINT_INTERVAL);
-  const frames: IndexedFrame[] = [];
+}
+
+async function scanCaptureFrameRange(
+  reader: EvidenceReader,
+  index: CaptureFrameIndex,
+  bounds: CaptureFrameBounds,
+  filter: CaptureFrameFilter,
+  readSize: number,
+  onMatch: (frame: IndexedFrame) => void,
+  signal?: AbortSignal,
+  onProgress?: (progress: CaptureFrameScanProgress) => void,
+) {
+  validateFrameBounds(reader, index, bounds);
+  const { first, last } = bounds;
+  const checkpoint = Math.floor((first - 1) / CHECKPOINT_INTERVAL);
+  const total = last - first + 1;
+  let matched = 0;
+  let scanned = 0;
   await walkCapture({
-    reader, window: new CaptureWindow(reader, PAGE_READ_SIZE, signal), format: index.format,
+    reader, window: new CaptureWindow(reader, readSize, signal), format: index.format,
     start: index.checkpoints[checkpoint], count: checkpoint * CHECKPOINT_INTERVAL,
-    stopAt: Math.min(startNo + CAPTURE_PAGE_SIZE - 1, index.frameCount), signal,
+    stopAt: last, signal,
     onFrame(frame) {
-      if (frame.no >= startNo) frames.push(frame);
+      if (frame.no < first) return;
+      scanned += 1;
+      if (matchesTime(frame, filter)) {
+        matched += 1;
+        onMatch(frame);
+      }
+      if (onProgress && scanned % 8192 === 0 && scanned < total) onProgress({ scanned, total, matched });
     },
   });
+  if (scanned !== total) throw new Error("Could not read all frames in the requested range.");
+  onProgress?.({ scanned, total, matched });
+  return matched;
+}
+
+export async function readCaptureFrameRange(
+  reader: EvidenceReader, index: CaptureFrameIndex, bounds: CaptureFrameBounds, filter: CaptureFrameFilter, signal?: AbortSignal,
+) {
+  const frames: IndexedFrame[] = [];
+  await scanCaptureFrameRange(reader, index, bounds, filter, PAGE_READ_SIZE, (frame) => frames.push(frame), signal);
   return frames;
+}
+
+export async function selectCaptureFrames(
+  reader: EvidenceReader, index: CaptureFrameIndex, filter: CaptureFrameFilter,
+  { signal, onProgress }: { signal?: AbortSignal; onProgress?: (progress: CaptureFrameScanProgress) => void } = {},
+): Promise<CaptureFrameSelection> {
+  if (!hasTimeFilter(filter)) {
+    validateFrameBounds(reader, index, filter);
+    if (signal?.aborted) throw new DOMException("Capture selection cancelled", "AbortError");
+    return { filter, count: filter.last - filter.first + 1 };
+  }
+  const pages: CaptureFrameBounds[] = [];
+  let nextMatch = 0;
+  const count = await scanCaptureFrameRange(reader, index, filter, filter, INDEX_READ_SIZE, (frame) => {
+    if (nextMatch % CAPTURE_PAGE_SIZE === 0) pages.push({ first: frame.no, last: frame.no });
+    else pages[pages.length - 1].last = frame.no;
+    nextMatch += 1;
+  }, signal, onProgress);
+  return { filter, count, pages };
+}
+
+const CAPTURE_CSV_TYPE = "text/csv;charset=utf-8";
+const CAPTURE_CSV_HEADER = "frame,utc,byte_offset,captured_bytes,original_bytes,link_type,section,interface\n";
+
+function captureFrameCsvRow(frame: IndexedFrame) {
+  const utc = frame.timestampMs === null ? "" : new Date(frame.timestampMs).toISOString();
+  return `${frame.no},${utc},${frame.frameOffset},${frame.captured},${frame.original},${frame.linkType},${frame.section + 1},${frame.interfaceId}\n`;
+}
+
+export function captureFramePageCsv(frames: IndexedFrame[]) {
+  return new Blob([CAPTURE_CSV_HEADER, ...frames.map(captureFrameCsvRow)], { type: CAPTURE_CSV_TYPE });
+}
+
+export async function exportCaptureFramesCsv(
+  reader: EvidenceReader, index: CaptureFrameIndex, filter: CaptureFrameFilter,
+  { signal, onProgress }: { signal?: AbortSignal; onProgress?: (progress: CaptureFrameScanProgress) => void } = {},
+) {
+  const parts = [new Blob([CAPTURE_CSV_HEADER])];
+  const rows: string[] = [];
+  const count = await scanCaptureFrameRange(reader, index, filter, filter, INDEX_READ_SIZE, (frame) => {
+    rows.push(captureFrameCsvRow(frame));
+    if (rows.length === 2048) {
+      parts.push(new Blob(rows));
+      rows.length = 0;
+    }
+  }, signal, onProgress);
+  if (signal?.aborted) throw new DOMException("Capture export cancelled", "AbortError");
+  if (rows.length) parts.push(new Blob(rows));
+  return { blob: new Blob(parts, { type: CAPTURE_CSV_TYPE }), count };
 }

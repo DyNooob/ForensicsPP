@@ -22,7 +22,7 @@
 import { appVersion } from "../../config/app";
 import type { CaseEvidenceFile } from "../../models";
 import type { AnalysisArtifact, AnalysisEnvelope, AnalysisFinding, AnalysisIndicator, AnalysisLimitation } from "../analysis/result";
-import type { BulkArtifact, BulkLocation, BulkScanResult } from "./analyzer";
+import type { BulkArtifact, BulkBatchEntry, BulkLocation, BulkScanResult } from "./analyzer";
 
 export type BulkEnvelopeMeta = {
   startedAt?: string;
@@ -106,7 +106,7 @@ export function buildBulkEnvelope(result: BulkScanResult, meta: BulkEnvelopeMeta
   if (artifacts.length < result.items.length || indicators.length < networkHits.length) {
     limitations.push({
       code: "BULK_REPORT_LIMIT",
-      detail: `The report includes ${artifacts.length} of ${result.items.length} matches and ${indicators.length} of ${networkHits.length} network matches.`,
+      detail: `The structured result retains ${artifacts.length} of ${result.items.length} matches and ${indicators.length} of ${networkHits.length} network matches.`,
     });
   }
 
@@ -149,5 +149,81 @@ export function buildBulkEnvelope(result: BulkScanResult, meta: BulkEnvelopeMeta
       counts: result.counts,
       truncated: result.truncated
     }
+  };
+}
+
+export function buildBulkBatchEnvelope(entries: BulkBatchEntry[], meta: BulkEnvelopeMeta = {}): AnalysisEnvelope {
+  const startedAt = meta.startedAt ?? new Date().toISOString();
+  const completedAt = meta.completedAt ?? startedAt;
+  const findings: AnalysisFinding[] = [];
+  const artifacts: AnalysisArtifact[] = [];
+  const indicators: AnalysisIndicator[] = [];
+  const limitations = new Map<string, AnalysisLimitation>();
+  let bytesProcessed = 0;
+  let totalBytes = 0;
+  let itemCount = 0;
+  let incomplete = 0;
+  let reportLimited = false;
+
+  const files = entries.map((entry, index) => {
+    const entryNumber = index + 1;
+    const label = `#${entryNumber} · ${entry.path}`;
+    const file = { entryNumber, path: entry.path, size: entry.size };
+    totalBytes += entry.size;
+    if ("error" in entry) {
+      incomplete++;
+      findings.push({ level: "warn", title: "Source scan failed", detail: `${label}\n${entry.error}`, code: "bulk-source-failed", review: true });
+      return { ...file, status: "error", error: entry.error };
+    }
+    const { result } = entry;
+    const report = buildBulkEnvelope(result, { startedAt, completedAt, sourceName: entry.path });
+    bytesProcessed += result.scannedBytes;
+    itemCount += result.items.length;
+    if (result.truncated) incomplete++;
+    for (const finding of report.findings) {
+      if (finding.level !== "info") findings.push({ ...finding, detail: `${label}\n${finding.detail}` });
+    }
+    for (const limitation of report.limitations) {
+      if (limitation.code === "BULK_REPORT_LIMIT") reportLimited = true;
+      else if (!limitations.has(limitation.code)) limitations.set(limitation.code, limitation.code === "BULK_AMBIGUOUS_ENCODING"
+        ? { ...limitation, detail: "Some matches have two possible UTF-16 alignments. The full batch JSON lists both byte ranges." }
+        : limitation);
+    }
+    for (const artifact of report.artifacts) {
+      if (artifacts.length === ARTIFACT_CAP) { reportLimited = true; break; }
+      artifacts.push({ ...artifact, id: `source-${entryNumber}-${artifact.id}`, label: `${label} · ${artifact.label}`,
+        entryNumber, path: entry.path });
+    }
+    for (const indicator of report.indicators) {
+      if (indicators.length === INDICATOR_CAP) { reportLimited = true; break; }
+      indicators.push({ ...indicator, context: `${label} · ${indicator.context ?? ""}` });
+    }
+    return { ...file, status: result.truncated ? "partial" : "complete", scannedBytes: result.scannedBytes,
+      itemCount: result.items.length, counts: result.counts, itemLimit: result.itemLimit };
+  });
+  if (reportLimited) limitations.set("BULK_REPORT_LIMIT", {
+    code: "BULK_REPORT_LIMIT",
+    detail: `The case report lists ${artifacts.length} artifacts and ${indicators.length} indicators. The batch JSON includes every retained match.`
+  });
+
+  return {
+    schemaVersion: "1",
+    id: `bulk-batch-${startedAt}-${Math.random().toString(36).slice(2, 8)}`,
+    analyzer: { id: "bulk", version: appVersion },
+    source: entries.map(entry => ({ name: entry.path, size: entry.size, type: "application/octet-stream" })),
+    run: { startedAt, completedAt },
+    summary: {
+      title: "Bulk artifact scan",
+      text: `${itemCount.toLocaleString()} matches retained across ${entries.length} source files.`,
+      metrics: [{ label: "Sources", value: String(entries.length) }, { label: "Matches", value: String(itemCount) },
+        { label: "Incomplete sources", value: String(incomplete) }]
+    },
+    findings,
+    coverage: { status: incomplete ? "partial" : "complete", bytesProcessed, totalBytes },
+    artifacts,
+    indicators,
+    timeline: [],
+    limitations: Array.from(limitations.values()),
+    data: { files, itemCount, scannedBytes: bytesProcessed },
   };
 }

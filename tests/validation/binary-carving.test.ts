@@ -60,7 +60,8 @@ function buildPng(idatPayload: Uint8Array): Uint8Array {
 }
 
 function buildWebp(payload: Uint8Array): Uint8Array {
-  return concatU8([[0x52, 0x49, 0x46, 0x46], le32(4 + payload.length), [0x57, 0x45, 0x42, 0x50], payload]);
+  const chunk = concatU8([[0x4a, 0x55, 0x4e, 0x4b], le32(payload.length), payload, payload.length % 2 ? [0] : []]);
+  return concatU8([[0x52, 0x49, 0x46, 0x46], le32(4 + chunk.length), [0x57, 0x45, 0x42, 0x50], chunk]);
 }
 
 function deterministicFiller(size: number): Uint8Array {
@@ -173,7 +174,7 @@ describe("validation: binary/file carving — nested / overlap (container hierar
     bytes.set(deterministicFiller(bytes.length));
     const containerOffset = 256;
     bytes.set(webp, containerOffset);
-    const embeddedOffset = containerOffset + 12;
+    const embeddedOffset = containerOffset + 20;
 
     const hits = scanCarvableObjects(bytes);
     const parent = findHit(hits, "WEBP", containerOffset);
@@ -193,7 +194,7 @@ describe("validation: binary/file carving — nested / overlap (container hierar
     bytes.set(deterministicFiller(bytes.length));
     const containerOffset = 256;
     bytes.set(webp, containerOffset);
-    const embeddedOffset = containerOffset + 12;
+    const embeddedOffset = containerOffset + 20;
 
     const hits = scanCarvableObjects(bytes);
     const parent = findHit(hits, "WEBP", containerOffset)!;
@@ -202,6 +203,14 @@ describe("validation: binary/file carving — nested / overlap (container hierar
     const childEnd = child.offset + child.size;
     const containerEnd = parent.offset + parent.size;
     expect(childEnd).toBeLessThanOrEqual(containerEnd);
+  });
+
+  it("keeps WebP with an unframed payload as a low-confidence hit", () => {
+    const png = buildPng(new Uint8Array(32));
+    const bytes = concatU8([[0x52, 0x49, 0x46, 0x46], le32(4 + png.length + (png.length & 1)), [0x57, 0x45, 0x42, 0x50], png, png.length & 1 ? [0] : []]);
+    const hits = scanCarvableObjects(bytes);
+    expect(findHit(hits, "WEBP", 0)).toMatchObject({ extent: "heuristic", confidence: "low", size: 12 });
+    expect(findHit(hits, "PNG", 12)?.parentOffset).toBeUndefined();
   });
 });
 

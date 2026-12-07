@@ -77,15 +77,10 @@ export async function inspectLookupDataPacks(): Promise<LookupDataPackStatus[]> 
     return packs.map(([id, pack]) => ({ id, version: pack.version, source: pack.source, cached: false, cacheSupported: false }));
   }
   try {
-    const cacheExists = await caches.has(LOOKUP_DATA_CACHE);
-    if (!cacheExists) {
-      return packs.map(([id, pack]) => ({ id, version: pack.version, source: pack.source, cached: false, cacheSupported: true }));
-    }
-    const cache = await caches.open(LOOKUP_DATA_CACHE);
     const statuses: LookupDataPackStatus[] = [];
     // Verify one pack at a time, so opening Settings never buffers all databases at once.
     for (const [id, pack] of packs) {
-      const cached = await readCachedLookupPack(id, await cache.match(pack.url));
+      const cached = await readCachedLookupPack(id, await caches.match(pack.url, { cacheName: LOOKUP_DATA_CACHE }));
       statuses.push({ id, version: pack.version, source: pack.source, cached: cached !== null, cacheSupported: true });
     }
     return statuses;

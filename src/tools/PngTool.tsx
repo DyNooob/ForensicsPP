@@ -21,6 +21,7 @@
 
 import { ErrorNotice } from "../components/AnalysisNotice";
 import React from "react";
+import { useWorkspaceSessionData } from "../core/runtime/workspaceActivity";
 import { AutoTextarea } from "../components/AutoTextarea";
 import { AButton, ALinearProgress, InfoTable, PanelTitle } from "../components/ui";
 import { copy } from "../i18n";
@@ -29,6 +30,7 @@ import type { PngAnalysis } from "../models";
 import { downloadBlob, formatBytes } from "../utils/files";
 import { useToolWorkspace } from "../utils/useToolWorkspace";
 import { runWorkerTask } from "../utils/workerTask";
+import { takeToolDropFiles } from "../utils/droppedFiles";
 
 const MAX_PNG_BYTES = 128 * 1024 * 1024;
 const MAX_PERSISTED_PNG_PREVIEW_BYTES = 8 * 1024 * 1024;
@@ -64,6 +66,8 @@ export function PngTool({ t, active = true }: { t: (typeof copy)["zh"]; active?:
       setError("");
     }
   });
+  useWorkspaceSessionData(Boolean(analysis && (workspace.state !== "saved"
+    || (previewUrl && analysis.size > MAX_PERSISTED_PNG_PREVIEW_BYTES))));
   React.useEffect(() => () => {
     requestRef.current += 1;
     abortRef.current?.abort();
@@ -172,7 +176,11 @@ export function PngTool({ t, active = true }: { t: (typeof copy)["zh"]; active?:
           }}
           onDragOver={(event) => { event.preventDefault(); setDropActive(true); }}
           onDragLeave={() => setDropActive(false)}
-          onDrop={(event) => { event.preventDefault(); setDropActive(false); void loadFile(event.dataTransfer.files?.[0]); }}
+          onDrop={(event) => {
+            setDropActive(false);
+            const file = takeToolDropFiles(event)?.[0];
+            if (file) void loadFile(file);
+          }}
         >
           <strong>{analysis?.name || t.dropFileTitle}</strong>
           <span>{analysis ? `${formatBytes(analysis.size)} · ${analysis.chunks.length} chunks` : t.dropFileHint}</span>

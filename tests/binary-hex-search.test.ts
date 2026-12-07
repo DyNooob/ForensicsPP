@@ -21,8 +21,21 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { BlobEvidenceReader, MemoryEvidenceReader } from "../src/core/evidence/reader";
+import { parseByteOffset } from "../src/features/file/analyzer";
 import { HEX_SEARCH_BLOCK_BYTES, findHexMatchInBytes, findHexMatchInEvidence } from "../src/features/file/hexSearch";
 import { findByteSequence } from "../src/utils/binary";
+
+describe("Hex viewer addresses", () => {
+  it("accepts only complete in-range decimal or hexadecimal addresses", () => {
+    expect(parseByteOffset("0016", 512)).toBe(16);
+    expect(parseByteOffset(" 0X200 ", 512)).toBe(512);
+    expect(parseByteOffset("０ｘ２００", 512)).toBe(512);
+    for (const value of ["", "0x", "-2", "12oops", "1e2", "15.5", "0x201", "99999999999999999999"]) {
+      expect(parseByteOffset(value, 512)).toBeNull();
+    }
+    expect(parseByteOffset("0", -1)).toBeNull();
+  });
+});
 
 describe("bounded Hex search", () => {
   it("allows a complete match that starts just inside the range and excludes starts at its end", () => {
@@ -49,14 +62,16 @@ describe("bounded Hex search", () => {
       const patternStart = next(bytes.length);
       const pattern = next(2) ? bytes.subarray(patternStart, patternStart + length)
         : Uint8Array.from({ length }, () => next(alphabet));
-      let expected = -1;
+      let first = -1;
+      let last = -1;
       for (let offset = start; offset < end && offset + pattern.length <= bytes.length; offset += 1) {
         if (pattern.every((byte, index) => byte === bytes[offset + index])) {
-          expected = offset;
-          break;
+          if (first < 0) first = offset;
+          last = offset;
         }
       }
-      expect(findByteSequence(bytes, pattern, start, end)).toBe(expected);
+      expect(findByteSequence(bytes, pattern, start, end)).toBe(first);
+      expect(findByteSequence(bytes, pattern, start, end, true)).toBe(last);
     }
   });
 
@@ -67,6 +82,11 @@ describe("bounded Hex search", () => {
     pattern.fill(1, 0, 63);
     expect(findByteSequence(bytes, pattern, 0)).toBe(3800 - 63);
     expect(findByteSequence(bytes, pattern, 0, 3800 - 63)).toBe(-1);
+    const reversedBytes = bytes.slice().reverse();
+    const reversedPattern = pattern.slice().reverse();
+    const reverseOffset = reversedBytes.length - pattern.length - (3800 - 63);
+    expect(findByteSequence(reversedBytes, reversedPattern, 0, reversedBytes.length, true)).toBe(reverseOffset);
+    expect(findByteSequence(reversedBytes, reversedPattern, reverseOffset + 1, reversedBytes.length, true)).toBe(-1);
   });
 
   it("wraps to the first earlier start while allowing the match to cross the cursor", async () => {
@@ -86,6 +106,35 @@ describe("bounded Hex search", () => {
     bytes.set(pattern, offset);
     expect(await findHexMatchInEvidence(new BlobEvidenceReader(new Blob([bytes])), pattern, 0))
       .toEqual({ offset, wrapped: false });
+  });
+
+  it("finds overlapping preceding matches and wraps from the beginning to the last start", async () => {
+    const bytes = Uint8Array.of(9, 1, 2, 1, 2, 1, 8);
+    const pattern = Uint8Array.of(1, 2, 1);
+    const reader = new MemoryEvidenceReader(bytes);
+    for (const { start, offset, wrapped } of [
+      { start: 3, offset: 3, wrapped: false },
+      { start: 2, offset: 1, wrapped: false },
+      { start: 0, offset: 3, wrapped: true },
+      { start: -1, offset: 3, wrapped: true },
+    ]) {
+      expect(findHexMatchInBytes(bytes, pattern, start, "previous")).toEqual({ offset, wrapped });
+      expect(await findHexMatchInEvidence(reader, pattern, start, "previous")).toEqual({ offset, wrapped });
+    }
+    expect(findHexMatchInBytes(bytes, Uint8Array.of(8), 6, "previous")).toEqual({ offset: 6, wrapped: false });
+  });
+
+  it("reads backward in bounded blocks and finds a match crossing a block end", async () => {
+    const bytes = new Uint8Array(HEX_SEARCH_BLOCK_BYTES * 2);
+    const pattern = Uint8Array.from({ length: 64 }, (_, index) => index + 1);
+    const start = HEX_SEARCH_BLOCK_BYTES + 18;
+    bytes.set(pattern, 16);
+    const reader = new BlobEvidenceReader(new Blob([bytes]));
+    const read = vi.spyOn(reader, "read");
+    expect(await findHexMatchInEvidence(reader, pattern, start, "previous")).toEqual({ offset: 16, wrapped: false });
+    expect(read.mock.calls.map(([offset, length]) => [offset, length])).toEqual([
+      [19, HEX_SEARCH_BLOCK_BYTES + 63], [0, 19 + 63],
+    ]);
   });
 
   it("reads each candidate once on a miss, except the overlap needed for multi-byte matches", async () => {

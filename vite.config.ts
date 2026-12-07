@@ -21,7 +21,7 @@
 
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
-import { standalonePlugin, offlineRuntimePlugin } from "./scripts/standalone-plugin";
+import { deferredOfflineWorkersPlugin, offlineRuntimePlugin, standalonePlugin } from "./scripts/standalone-plugin";
 import { normalizeVendorCdn, vendorAssetUrl, vendorCdnPlugin } from "./scripts/vendor-cdn";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -97,6 +97,7 @@ export default defineConfig({
   base: singleFileBuild ? "./" : "/",
   define: {
     "import.meta.env.VITE_OFFLINE": JSON.stringify(offlineBuild),
+    "import.meta.env.VITE_PORTABLE_WORKERS": JSON.stringify(singleFileBuild),
     "import.meta.env.VITE_BUILD_HASH": JSON.stringify(buildInfo.hash),
     "import.meta.env.VITE_BUILD_BRANCH": JSON.stringify(buildInfo.branch),
     "import.meta.env.VITE_ASSET_CDN_URL": JSON.stringify(resourceBase),
@@ -105,7 +106,7 @@ export default defineConfig({
     // with the build mode. Missing before — the banner silently never showed.
     "import.meta.env.VITE_PREVIEW": JSON.stringify(process.env.VITE_PREVIEW === "1" || process.env.VITE_PREVIEW === "true" ? "1" : "0")
   },
-  plugins: [react(), copyrightCssPlugin(), ...(resourceBase || vendorCdn ? [vendorCdnPlugin(resourceBase || vendorCdn, Boolean(resourceBase))] : []), ...(singleFileBuild ? [offlineRuntimePlugin(), standalonePlugin()] : [])],
+  plugins: [react(), copyrightCssPlugin(), ...(resourceBase || vendorCdn ? [vendorCdnPlugin(resourceBase || vendorCdn, Boolean(resourceBase))] : []), ...(singleFileBuild ? [offlineRuntimePlugin(), standalonePlugin(), deferredOfflineWorkersPlugin()] : [])],
   experimental: resourceBase || vendorCdn ? {
     renderBuiltUrl(filename, { hostType }) {
       if (resourceBase && filename.startsWith("assets/")) {
@@ -131,7 +132,6 @@ export default defineConfig({
             if (id.includes("node_modules/antd") || id.includes("node_modules/@ant-design") || id.includes("node_modules/rc-")) return "vendor-antd";
             if (id.includes("node_modules/crypto-js") || id.includes("node_modules/bcryptjs")) return "vendor-crypto";
             if (id.includes("node_modules/exifr")) return "vendor-exifr";
-            if (id.includes("node_modules/jsqr")) return "vendor-jsqr";
             if (id.includes("node_modules/fflate")) return "vendor-fflate";
             if (id.includes("node_modules/postal-mime")) return "vendor-email";
             if (id.includes("node_modules/sql-formatter") || id.includes("node_modules/sql.js")) return "vendor-sql";

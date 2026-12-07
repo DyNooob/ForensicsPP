@@ -3,7 +3,7 @@
   <h1>Forensics++</h1>
   <p>A browser-based workbench for digital forensics, incident-response triage and CTF analysis.</p>
   <p>
-    <a href="CHANGELOG.md#103"><img alt="Version 1.0.3" src="https://img.shields.io/badge/version-1.0.3-4457A6" /></a>
+    <a href="docs/releases/v1.0.4.md"><img alt="Version 1.0.4" src="https://img.shields.io/badge/version-1.0.4-4457A6" /></a>
     <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-1E6B4B" /></a>
     <a href=".github/workflows/ci.yml"><img alt="Node.js 22.13 or later" src="https://img.shields.io/badge/Node.js-%E2%89%A522.13-339933" /></a>
   </p>
@@ -12,7 +12,7 @@
 
 Forensics++ brings 36 workspaces into one static application: inspect files and images, examine databases and logs, extract network and email artifacts, and transform text without an analysis backend. Parsers run in the browser; expensive operations use Web Workers where implemented. The interface supports English and Simplified Chinese.
 
-Source version **v1.0.3** adds SQLite record inspection for wide tables, a more compact quick-decode results view, and a consistent Settings dialog. The complete offline package still opens directly from `index.html` after extraction. [Changelog](CHANGELOG.md#103)
+This source targets **v1.0.4**. The complete offline package opens directly from `index.html` after extraction. [Release notes](docs/releases/v1.0.4.md)
 
 ## Start here
 
@@ -22,7 +22,7 @@ Source version **v1.0.3** adds SQLite record inspection for wide tables, a more 
 | Work in an isolated environment | [Latest published offline release](https://github.com/DyNooob/ForensicsPP/releases/latest) and [offline guide](docs/OFFLINE.md) |
 | Choose a tool | [Tool reference](docs/TOOLS.md) |
 | Develop or add a parser | [Development guide](docs/DEVELOPMENT.md) and [architecture](docs/ARCHITECTURE.md) |
-| Understand checks and limitations | [Validation](docs/VALIDATION.md) and [v1.0.3 validation record](docs/releases/v1.0.3-audit.md) |
+| Understand checks and limitations | [Validation](docs/VALIDATION.md) and [v1.0.4 validation record](docs/releases/v1.0.4-audit.md) |
 | Report a defect or vulnerability | [Issues](https://github.com/DyNooob/ForensicsPP/issues) · [security policy](SECURITY.md) |
 
 ## What you can examine
@@ -49,7 +49,7 @@ Coverage varies by tool. A parsed field or heuristic finding is a lead to review
 
 No Python, Node.js, terminal, local server or Internet connection is needed. Keep the complete directory, including the bundled CyberChef resources.
 
-**The offline ZIP includes its JavaScript, CSS, WASM, workers, CyberChef, OpenCC dictionaries and three lookup databases. First use does not require Internet access or a warm browser cache.** External runtime resource requests are restricted by the packaged HTML policy. [Offline operation and rebuilding →](docs/OFFLINE.md)
+**The offline ZIP includes JavaScript, CSS, WASM, workers, CyberChef, OpenCC dictionaries and four lookup datasets for IPv4, IPv6, phone prefixes and administrative divisions. First use does not require Internet access or a warm browser cache.** The packaged HTML restricts external runtime resource requests. [Offline operation and rebuilding](docs/OFFLINE.md)
 
 ## Develop from source
 

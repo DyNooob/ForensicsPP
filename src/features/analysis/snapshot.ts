@@ -71,7 +71,7 @@ export function isAnalysisSnapshot(value: unknown): value is AnalysisEnvelope {
       validOptionalFields(entry, ["id", "code", "category"], isString) &&
       (entry.review === undefined || typeof entry.review === "boolean"))) return false;
   if (!validRows(artifacts, ["id", "label", "kind"], entry =>
-      validOptionalFields(entry, ["offset", "size", "depth", "entryNumber"], isByteCount) &&
+      validOptionalFields(entry, ["offset", "streamOffset", "size", "depth", "entryNumber"], isByteCount) &&
       validOptionalFields(entry, ["path"], isString))) return false;
   if (!validRows(indicators, ["type", "value"], entry =>
       validOptionalFields(entry, ["source", "normalized", "context"], isString))) return false;

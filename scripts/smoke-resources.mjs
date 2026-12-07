@@ -29,27 +29,34 @@ import assert from "node:assert/strict";
 import { launchSmokeBrowser, prepareSmokePage } from "./browser-smoke.mjs";
 
 const root = resolve(process.env.RESOURCE_ROOT || "dist");
+const archive = process.env.CDN_ASSET_ROOT ? resolve(process.env.CDN_ASSET_ROOT) : null;
 const config = JSON.parse(await readFile(resolve(root, "resource-cdn.json"), "utf8"));
-const prefix = new URL(config.base).pathname;
+const cdnUrl = new URL(config.base);
+const prefix = cdnUrl.pathname.replace(/\/$/, "");
+const lookupPrefix = `${prefix.replace(/\/releases\/[^/]+$/, "")}/lookup/`;
 const requests = [];
 let localCdn;
 async function serve(cdn) {
   const server = createServer(async (req, res) => {
     try {
-      let path = new URL(req.url, "http://localhost").pathname;
+      const fetchedPath = new URL(req.url, "http://localhost").pathname;
+      let path = fetchedPath;
       if (cdn) {
         if (path.startsWith(prefix + "/")) path = path.slice(prefix.length);
-        else if (!path.startsWith("/lookup/")) throw new Error("Wrong version");
+        else if (path.startsWith(lookupPrefix)) path = `/lookup/${path.slice(lookupPrefix.length)}`;
+        else throw new Error("Wrong version");
       }
-      let file = resolve(root, "." + decodeURIComponent(path));
-      if (!file.startsWith(root + "/") && file !== root) throw new Error("Invalid path");
+      const packaged = cdn && archive;
+      const directory = packaged || root;
+      let file = resolve(directory, "." + decodeURIComponent(packaged ? fetchedPath : path));
+      if (!file.startsWith(directory + "/") && file !== directory) throw new Error("Invalid path");
       try { if ((await stat(file)).isDirectory()) file = resolve(file, "index.html"); }
-      catch { if (!extname(path)) file = resolve(root, "index.html"); }
+      catch { if (!cdn && !extname(path)) file = resolve(root, "index.html"); }
       let data = await readFile(file);
       const ext = extname(file);
       // Only replace the test origin. Chunks, worker bridges and WASM bytes
       // otherwise execute exactly as built, over two real HTTP origins.
-      if ([".js", ".css", ".html", ".json"].includes(ext)) data = Buffer.from(data.toString().replaceAll(config.base, localCdn + prefix));
+      if ([".js", ".css", ".html", ".json"].includes(ext)) data = Buffer.from(data.toString().replaceAll(cdnUrl.origin, localCdn));
       requests.push({ cdn, path, bytes: data.length });
       const mime = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm", ".json": "application/json" };
       res.writeHead(200, { "Content-Type": mime[ext] || "application/octet-stream", "Access-Control-Allow-Origin": "*" });

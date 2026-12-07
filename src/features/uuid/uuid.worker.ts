@@ -19,11 +19,13 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { analyzeUuidBatch } from "./analyzer";
+import { analyzeUuidBatch, type UuidInputMode } from "./analyzer";
 
-self.onmessage = (event: MessageEvent<string>) => {
+export type UuidWorkerRequest = { input: string; mode: UuidInputMode };
+
+self.onmessage = (event: MessageEvent<UuidWorkerRequest>) => {
   try {
-    self.postMessage({ type: "result", result: analyzeUuidBatch(event.data) });
+    self.postMessage({ type: "result", result: analyzeUuidBatch(event.data.input, event.data.mode) });
   } catch (error) {
     self.postMessage({ type: "error", error: error instanceof Error ? error.message : String(error) });
   }

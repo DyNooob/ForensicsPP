@@ -144,6 +144,17 @@ export function toolToHashUrl(toolId: ToolId): string {
   return `#${canonicalToolId(toolId)}`;
 }
 
+/** Native navigation target, including the current page's query parameters. */
+export function toolToNavigationHref(toolId: ToolId): string {
+  if (isStandalone()) return toolToHashUrl(toolId);
+  return toolToPrettyUrl(toolId) + (typeof window === "undefined" ? "" : window.location.search);
+}
+
+/** Leave modified clicks and alternate mouse buttons to the browser. */
+export function isPlainNavigationClick(event: Pick<MouseEvent, "defaultPrevented" | "button" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey">) {
+  return !event.defaultPrevented && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+}
+
 /** Shareable URL: pretty (online) or hash (standalone). */
 export function toolToShareUrl(toolId: ToolId, origin?: string): string {
   if (isStandalone()) return toolToHashUrl(toolId);
@@ -152,15 +163,22 @@ export function toolToShareUrl(toolId: ToolId, origin?: string): string {
 }
 
 /** Write the current route for a tool. Online → History API; else → hash. */
-export function writeRoute(toolId: ToolId, opts: { replace?: boolean } = {}): void {
+export function writeRoute(toolId: ToolId, opts: { replace?: boolean; workspaceOrigin?: string } = {}): void {
   if (typeof window === "undefined") return;
   const canonical = canonicalToolId(toolId);
+  const state = opts.workspaceOrigin ? { tool: canonical, workspaceOrigin: opts.workspaceOrigin } : { tool: canonical };
 
   if (isStandalone()) {
     const next = `#${canonical}`;
     if (window.location.hash !== next) {
       if (opts.replace) {
         window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${next}`);
+      } else if (opts.workspaceOrigin) {
+        try {
+          window.history.pushState(state, "", next);
+        } catch {
+          window.location.hash = canonical;
+        }
       } else {
         window.location.hash = canonical;
       }
@@ -168,9 +186,10 @@ export function writeRoute(toolId: ToolId, opts: { replace?: boolean } = {}): vo
     return;
   }
 
-  const url = toolToPrettyUrl(canonical) + window.location.search;
-  if (opts.replace) window.history.replaceState({ tool: canonical }, "", url);
-  else window.history.pushState({ tool: canonical }, "", url);
+  const url = toolToNavigationHref(canonical);
+  if (!window.location.hash && url === window.location.pathname + window.location.search) return;
+  if (opts.replace) window.history.replaceState(state, "", url);
+  else window.history.pushState(state, "", url);
 }
 
 /** Preview detection. Mirror of the build-time VITE_PREVIEW flag. */

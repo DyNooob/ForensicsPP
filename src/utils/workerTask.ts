@@ -25,7 +25,7 @@ export type WorkerTaskMessage<TResult, TProgress = never> =
   | { type: "error"; error: string };
 
 export type WorkerTaskOptions<TRequest, TResult, TProgress> = {
-  createWorker: () => Worker;
+  createWorker: (signal: AbortSignal) => Worker | Promise<Worker>;
   request: TRequest;
   transfer?: Transferable[];
   signal?: AbortSignal;
@@ -51,17 +51,21 @@ export function runWorkerTask<TRequest, TResult, TProgress = never>({
       return;
     }
 
-    const worker = createWorker();
+    const startup = new AbortController();
+    let worker: Worker | undefined;
     let settled = false;
     let timeout: ReturnType<typeof setTimeout> | undefined;
 
     const cleanup = () => {
       if (timeout !== undefined) clearTimeout(timeout);
       signal?.removeEventListener("abort", onAbort);
-      worker.onmessage = null;
-      worker.onerror = null;
-      worker.onmessageerror = null;
-      worker.terminate();
+      startup.abort();
+      if (worker) {
+        worker.onmessage = null;
+        worker.onerror = null;
+        worker.onmessageerror = null;
+        worker.terminate();
+      }
     };
     const finish = (callback: () => void) => {
       if (settled) return;
@@ -76,41 +80,56 @@ export function runWorkerTask<TRequest, TResult, TProgress = never>({
       onAbort();
       return;
     }
-    worker.onmessage = (event: MessageEvent<WorkerTaskMessage<TResult, TProgress>>) => {
-      if (settled) return;
-      try {
-        const message = event.data;
-        if (!message || typeof message !== "object" || typeof message.type !== "string") {
-          finish(() => reject(new Error("Worker task returned an invalid message")));
-          return;
-        }
-        const messageType = (message as { type: string }).type;
-        if (messageType === "progress") {
-          onProgress?.((message as Extract<WorkerTaskMessage<TResult, TProgress>, { type: "progress" }>).progress);
-          return;
-        }
-        if (messageType === "result") {
-          finish(() => resolve((message as Extract<WorkerTaskMessage<TResult, TProgress>, { type: "result" }>).result));
-          return;
-        }
-        if (messageType === "error") {
-          finish(() => reject(new Error((message as Extract<WorkerTaskMessage<TResult, TProgress>, { type: "error" }>).error || "Worker task failed")));
-          return;
-        }
-        finish(() => reject(new Error(`Worker task returned an unknown message type: ${messageType}`)));
-      } catch (error) {
-        finish(() => reject(error instanceof Error ? error : new Error(String(error))));
-      }
-    };
-    worker.onerror = (event) => finish(() => reject(new Error(event.message || "Worker task failed")));
-    worker.onmessageerror = () => finish(() => reject(new Error("Worker task returned unreadable data")));
-
     if (timeoutMs && timeoutMs > 0) {
       timeout = setTimeout(() => finish(() => reject(new Error(`Worker task timed out after ${timeoutMs} ms`))), timeoutMs);
     }
 
+    const start = (instance: Worker) => {
+      if (settled) {
+        instance.terminate();
+        return;
+      }
+      worker = instance;
+      worker.onmessage = (event: MessageEvent<WorkerTaskMessage<TResult, TProgress>>) => {
+        if (settled) return;
+        try {
+          const message = event.data;
+          if (!message || typeof message !== "object" || typeof message.type !== "string") {
+            finish(() => reject(new Error("Worker task returned an invalid message")));
+            return;
+          }
+          const messageType = (message as { type: string }).type;
+          if (messageType === "progress") {
+            onProgress?.((message as Extract<WorkerTaskMessage<TResult, TProgress>, { type: "progress" }>).progress);
+            return;
+          }
+          if (messageType === "result") {
+            finish(() => resolve((message as Extract<WorkerTaskMessage<TResult, TProgress>, { type: "result" }>).result));
+            return;
+          }
+          if (messageType === "error") {
+            finish(() => reject(new Error((message as Extract<WorkerTaskMessage<TResult, TProgress>, { type: "error" }>).error || "Worker task failed")));
+            return;
+          }
+          finish(() => reject(new Error(`Worker task returned an unknown message type: ${messageType}`)));
+        } catch (error) {
+          finish(() => reject(error instanceof Error ? error : new Error(String(error))));
+        }
+      };
+      worker.onerror = (event) => finish(() => reject(new Error(event.message || "Worker task failed")));
+      worker.onmessageerror = () => finish(() => reject(new Error("Worker task returned unreadable data")));
+      try {
+        instance.postMessage(request, transfer);
+      } catch (error) {
+        finish(() => reject(error));
+      }
+    };
+
     try {
-      worker.postMessage(request, transfer);
+      const instance = createWorker(startup.signal);
+      if (instance instanceof Promise) {
+        void instance.then(start).catch(error => finish(() => reject(error)));
+      } else start(instance);
     } catch (error) {
       finish(() => reject(error));
     }

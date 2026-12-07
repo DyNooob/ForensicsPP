@@ -20,7 +20,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { parseRegistryHive } from "../src/features/registry/analyzer";
+import { parseRegistryHive, resolveRegistryKeyPath } from "../src/features/registry/analyzer";
 import { buildRegistryEnvelope } from "../src/features/registry/envelope";
 import { clearAnalysisResults, currentAnalysisResult, publishAnalysisResult } from "../src/features/analysis/resultStore";
 
@@ -67,6 +67,25 @@ function makeHive(sequence2 = 1, lastWriteTicks?: bigint) {
   view.setUint32(0x1fc, headerChecksum, true);
   return bytes;
 }
+
+describe("resolveRegistryKeyPath", () => {
+  it("matches rooted and relative paths case-insensitively while preserving literal key names", () => {
+    const hive = parseRegistryHive(makeHive());
+    const root = hive.keys[hive.rootId];
+    const folder = { ...root, id: 1, parentId: root.id, name: "Tools/Build", path: "ROOT\\Tools/Build", children: [2], values: [] };
+    const child = { ...folder, id: 2, parentId: folder.id, name: "Child ", path: "ROOT\\Tools/Build\\Child ", children: [] };
+    root.children = [folder.id];
+    hive.keys.push(folder, child);
+    expect(resolveRegistryKeyPath(hive, "root\\TOOLS/build\\child ")).toEqual({ key: child });
+    expect(resolveRegistryKeyPath(hive, "Tools/Build\\Child ")).toEqual({ key: child });
+    expect(resolveRegistryKeyPath(hive, "Tools/Build\\Child")).toBe("missing");
+    expect(resolveRegistryKeyPath(hive, "Tools\\Build")).toBe("missing");
+    const duplicate = { ...child, id: 3, name: "CHILD ", path: "ROOT\\Tools/Build\\CHILD " };
+    hive.keys.push(duplicate);
+    folder.children.push(duplicate.id);
+    expect(resolveRegistryKeyPath(hive, "Tools/Build\\Child ")).toBe("ambiguous");
+  });
+});
 
 describe("buildRegistryEnvelope", () => {
   it("maps a parsed hive to findings, key-path artifacts, and logical-location limitations", () => {

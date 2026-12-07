@@ -19,12 +19,11 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { AButton, ResponsiveDataTable } from "../../components/ui";
 import type { Translation } from "../../i18n";
 import type { PcapDnsItem, PcapTlsHandshake } from "../../models";
 import { PcapProtocolSection } from "./PcapProtocolSection";
-import { PcapTlsDetails } from "./PcapTlsDetails";
 import type { ProtocolKind, ProtocolPage } from "./protocolDirectory";
 
 type Props = {
@@ -35,12 +34,12 @@ type Props = {
   hasEndpoint: (address: string) => boolean;
   frameLink: (number: number, label?: ReactNode, title?: string) => ReactNode;
   hasStream: (key: string) => boolean;
-  followStream: (key: string) => void;
+  followStream: (key: string, trigger: HTMLElement) => void;
+  openHandshake: (item: PcapTlsHandshake, trigger: HTMLElement) => void;
   onPageChange: (kind: ProtocolKind, index: number) => void;
 };
 
-export function PcapProtocolTables({ t, dns, tls, endpointLink, hasEndpoint, frameLink, hasStream, followStream, onPageChange }: Props) {
-  const [handshake, setHandshake] = useState<PcapTlsHandshake | null>(null);
+export function PcapProtocolTables({ t, dns, tls, endpointLink, hasEndpoint, frameLink, hasStream, followStream, openHandshake, onPageChange }: Props) {
   const endpoints = (source: string, destination: string) => <div className="pcap-protocol-endpoints">
     <span><small>{t.iocSource}</small> {endpointLink(source)}</span>
     <span><small>{t.destination}</small> {endpointLink(destination)}</span>
@@ -94,7 +93,7 @@ export function PcapProtocolTables({ t, dns, tls, endpointLink, hasEndpoint, fra
               {item.packetNo != null && <small className="pcap-tls-frame" title={item.timestamp}>
                 {frameLink(item.packetNo, `${t.packet_2} #${item.packetNo}`, item.timestamp)}
               </small>}
-              {hasStream(item.streamKey) && <AButton variant="text" onClick={() => followStream(item.streamKey)}>{t.follow_stream}</AButton>}
+              {hasStream(item.streamKey) && <AButton variant="text" onClick={(event) => followStream(item.streamKey, event.currentTarget)}>{t.follow_stream}</AButton>}
             </div>,
             endpoints(item.source, item.destination),
             <div className="pcap-tls-handshake">
@@ -108,12 +107,11 @@ export function PcapProtocolTables({ t, dns, tls, endpointLink, hasEndpoint, fra
             </div>,
             <AButton variant="text" className="pcap-tls-details-button" aria-haspopup="dialog"
               aria-label={`${t.details} · ${item.type}${item.packetNo === undefined ? "" : ` #${item.packetNo}`}`}
-              onClick={() => setHandshake(item)}>
+              onClick={(event) => openHandshake(item, event.currentTarget)}>
               {item.type === "Certificate" ? `${t.certificates} (${item.certificates.length})` : t.details}
             </AButton>,
           ],
         }))} />
     </PcapProtocolSection>}
-    <PcapTlsDetails item={handshake} t={t} onClose={() => setHandshake(null)} frameLink={frameLink} />
   </>;
 }

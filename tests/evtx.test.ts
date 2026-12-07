@@ -21,9 +21,10 @@
 
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
-import { eventFromXml, evtxEventsToCsv, persistableEvtxResults } from "../src/features/evtx/analyzer";
-import { parseEvtxBytes } from "../src/features/evtx/parser";
+import { eventFromXml, evtxEventsToCsv, filterEvtxEventIndices, findEvtxRecordIndices, parseEvtxRecordNumber, persistableEvtxResults } from "../src/features/evtx/analyzer";
+import { EVTX_CHUNK_BYTES, parseEvtxBytes, renderEvtxChunkRecord } from "../src/features/evtx/parser";
 import { parseSigmaRules, runSigmaRules } from "../src/features/evtx/sigma";
+import { utcDateRange } from "../src/utils/utcDateRange";
 
 const XML = `<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
   <System>
@@ -52,6 +53,22 @@ describe("EVTX parsing", () => {
     expect(evtxEventsToCsv([event])).toContain("Microsoft-Windows-Sysmon");
   });
 
+  it("matches full decimal record IDs as strings and preserves the source index in CSV", () => {
+    const event = eventFromXml(XML, "duplicate.evtx");
+    const first = { ...event, recordId: "9007199254740993" };
+    const otherNumber = { ...event, recordId: "9007199254740992", eventId: 42 };
+    const otherSource = { ...first, recordId: "009007199254740993" };
+    const number = parseEvtxRecordNumber("０９００７１９９２５４７４０９９３")!;
+    expect(number).toBe(first.recordId);
+    expect(parseEvtxRecordNumber("0x42")).toBeNull();
+    expect(findEvtxRecordIndices([first, otherNumber, otherSource], number)).toEqual([0, 2]);
+    expect(findEvtxRecordIndices([first, otherNumber, otherSource], "42")).toEqual([]);
+    const [header, row1, row2] = evtxEventsToCsv([first, otherSource], value => value === first ? 1 : 2).split("\n");
+    expect(header.endsWith(",source_index")).toBe(true);
+    expect(row1).toMatch(/,9007199254740993,.*?,1$/);
+    expect(row2).toMatch(/,009007199254740993,.*?,2$/);
+  });
+
   it("parses a real EVTX fixture with the upstream BinXML engine", async () => {
     const bytes = new Uint8Array(await readFile(new URL("./fixtures/Application.evtx", import.meta.url)));
     const result = parseEvtxBytes(bytes, "Application.evtx", 100);
@@ -59,6 +76,43 @@ describe("EVTX parsing", () => {
     expect(result.events.length).toBe(100);
     expect(result.events.every((event) => event.recordId && event.timestamp)).toBe(true);
     expect(result.events.some((event) => event.provider && event.eventId != null)).toBe(true);
+  });
+
+  it("renders the same original XML from a single validated source chunk", async () => {
+    const bytes = new Uint8Array(await readFile(new URL("./fixtures/Application.evtx", import.meta.url)));
+    const analysis = parseEvtxBytes(bytes, "Application.evtx");
+    const sources = new Set<number>();
+    for (const event of analysis.events) {
+      const location = event.location!;
+      expect(location).toBeDefined();
+      const chunk = bytes.subarray(location.chunkOffset, location.chunkOffset + EVTX_CHUNK_BYTES);
+      expect(renderEvtxChunkRecord(chunk, location)).toBe(event.xml);
+      sources.add(location.chunkOffset);
+    }
+    expect(sources.size).toBeGreaterThan(1);
+    const location = analysis.events.at(-1)!.location!;
+    const lastChunk = bytes.subarray(location.chunkOffset, location.chunkOffset + EVTX_CHUNK_BYTES);
+    expect(() => renderEvtxChunkRecord(lastChunk, { ...location, headerRecordId: "0" })).toThrow(/no longer matches/);
+    expect(() => renderEvtxChunkRecord(lastChunk, { ...location, length: EVTX_CHUNK_BYTES })).toThrow(/Invalid EVTX source record range/);
+  });
+
+  it("combines file identity, exact channel and inclusive UTC days without losing event indices", () => {
+    const first = eventFromXml(XML, "Application.evtx");
+    const lastInDay = { ...first, timestamp: "2026-07-12T23:59:59.9999999Z" };
+    const nextDay = { ...first, timestamp: "2026-07-13T08:00:00+08:00" };
+    const undated = { ...first, timestamp: "" };
+    const otherChannel = { ...first, channel: first.channel + "/Other" };
+    const otherFile = { ...first };
+    const events = [first, otherChannel, otherFile, undated, lastInDay, nextDay];
+    const filters = {
+      query: "HOST.TEST", eventIds: "1, 99", level: "4", channel: first.channel,
+      sourceEvents: new Set([first, otherChannel, undated, lastInDay, nextDay]),
+    };
+    expect(filterEvtxEventIndices(events, {
+      ...filters, range: utcDateRange("2026-07-12", "2026-07-12"),
+    })).toEqual([0, 4]);
+    expect(filterEvtxEventIndices(events, filters)).toEqual([0, 3, 4, 5]);
+    expect(filterEvtxEventIndices(events, { ...filters, range: utcDateRange("2026-07-13", "2026-07-12") })).toEqual([]);
   });
 
   it("rejects invalid files before attempting record parsing", () => {
@@ -96,6 +150,10 @@ detection:
     expect(result.errors).toEqual([]);
     expect(result.matches).toHaveLength(1);
     expect(result.matches[0].ruleTitle).toBe("Command Shell Test");
+    const event = eventFromXml(XML, "Sysmon.evtx");
+    const exact = runSigmaRules([{ ...event, data: {} }, event], parsed.rules, 1);
+    expect(exact.matches[0].eventIndex).toBe(1);
+    expect(exact.limitReached).toBe(true);
   });
 
   it("supports '1 of' selection patterns", () => {

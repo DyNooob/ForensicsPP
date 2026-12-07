@@ -25,7 +25,73 @@ import {
   buildPcapConversations, buildPcapEndpointStats, buildPcapPortStats, buildPcapTimeline, buildPcapTimelineEvents, summarizeParsedPackets,
 } from "./analyzer";
 import { networkEndpoint, parseNetworkEndpoint } from "./endpoint";
-import { annotatePcapPacketApplications } from "./packetProtocols";
+import { annotatePcapPacketApplications, type PcapPacketTransport } from "./packetProtocols";
+import { PACKETS_PER_PAGE, filterPcapPackets, sortPcapPackets, type PcapPacketFilters, type PcapPacketSort } from "./packetDirectory";
+import type { StreamDirection, StreamFormat } from "./streamPreview";
+
+const views = ["overview", "conversations", "streams", "packets", "network", "files"] as const;
+export type PcapView = typeof views[number];
+export type StoredPcapAnalysis = PcapInfo & { reviewId?: string };
+
+type ReviewPage = { query: string; page: number };
+export type StoredPcapReview = {
+  captureId: string;
+  view: PcapView;
+  packet: {
+    filters: Omit<PcapPacketFilters, "conversation"> & { conversationKey: string | null };
+    sort: PcapPacketSort;
+    page: number;
+    selected: number | null;
+    expanded: number | null;
+  };
+  endpoints?: ReviewPage;
+  conversation: ReviewPage & { endpoint?: string | null };
+  network: { query: string; pages: { http: number; dns: number; tls: number } };
+  stream: { query: string; key: string; page: number | null; endpoint?: string | null; direction: { key: string; direction: StreamDirection } | null; format: StreamFormat; search: string };
+  files: ReviewPage;
+};
+
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
+const isIndex = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const isNullableIndex = (value: unknown) => value === null || isIndex(value);
+const isNullableString = (value: unknown) => value === null || typeof value === "string";
+const isPage = (value: unknown) => isObject(value) && typeof value.query === "string" && isIndex(value.page);
+const isTransport = (value: unknown): value is PcapPacketTransport => value === "TCP" || value === "UDP";
+const isTime = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && Math.abs(value) <= 8.64e15;
+
+export function isStoredPcapReview(value: unknown): value is StoredPcapReview {
+  if (!isObject(value) || typeof value.captureId !== "string" || !value.captureId || !views.some(view => view === value.view)) return false;
+  const { packet, network, stream, conversation } = value;
+  if (!isObject(packet) || !isObject(packet.filters) || !isObject(network) || !isObject(network.pages) || !isObject(stream) || !isObject(conversation)) return false;
+  const { filters } = packet;
+  const direction = stream.direction;
+  return typeof filters.query === "string" && isNullableString(filters.endpoint) && isNullableString(filters.conversationKey)
+    && (filters.endpointDirection === undefined || filters.endpointDirection === "source" || filters.endpointDirection === "destination")
+    && (filters.timeRange === undefined || isObject(filters.timeRange) && isTime(filters.timeRange.from)
+      && isTime(filters.timeRange.through) && filters.timeRange.from <= filters.timeRange.through)
+    && Array.isArray(filters.protocols) && filters.protocols.every(protocol => typeof protocol === "string")
+    && (filters.transports === undefined || Array.isArray(filters.transports) && filters.transports.every(isTransport))
+    && ["no", "time", "size", "protocol"].some(sort => sort === packet.sort) && isIndex(packet.page)
+    && isNullableIndex(packet.selected) && isNullableIndex(packet.expanded)
+    && (value.endpoints === undefined || isPage(value.endpoints)) && isPage(conversation) && isPage(value.files)
+    && (conversation.endpoint === undefined || isNullableString(conversation.endpoint))
+    && typeof network.query === "string" && isIndex(network.pages.http) && isIndex(network.pages.dns) && isIndex(network.pages.tls)
+    && typeof stream.query === "string" && typeof stream.key === "string" && typeof stream.search === "string"
+    && (stream.endpoint === undefined || isNullableString(stream.endpoint))
+    && isNullableIndex(stream.page) && (stream.format === "text" || stream.format === "hex")
+    && (direction === null || isObject(direction) && typeof direction.key === "string"
+      && ["both", "a-to-b", "b-to-a"].some(value => value === direction.direction));
+}
+
+export function restorePacketReview(capture: PcapInfo, packet: StoredPcapReview["packet"]) {
+  const { conversationKey, ...filters } = packet.filters;
+  const resolvedFilters = { ...filters, conversation: capture.conversations.find(item => item.key === conversationKey) ?? null };
+  const packets = filterPcapPackets(sortPcapPackets(capture.packets, packet.sort), resolvedFilters);
+  const page = Math.min(packet.page, Math.max(0, Math.ceil(packets.length / PACKETS_PER_PAGE) - 1));
+  const pagePackets = packets.slice(page * PACKETS_PER_PAGE, (page + 1) * PACKETS_PER_PAGE);
+  const selected = pagePackets.some(item => item.no === packet.selected) ? packet.selected : null;
+  return { ...packet, filters: resolvedFilters, page, selected, expanded: selected === packet.expanded ? selected : null };
+}
 
 export function restorePcapWorkspace(value: PcapInfo): PcapInfo {
   const normalized = new Map<string, string>();

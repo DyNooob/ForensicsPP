@@ -21,14 +21,13 @@
 
 import React from "react";
 import { storagePrefix } from "../config/app";
-import { clearToolSessions, readToolSessionResult, removeToolSession, writeToolSession } from "./toolSessions";
+import { clearToolSessions, getToolSessionGeneration, readToolSessionResult, removeToolSession, toolSessionClearKey, writeToolSession } from "./toolSessions";
 
 const INDEXED_STATE_THRESHOLD = 128 * 1024;
 const indexedStateKeys = new Set<string>();
 const indexedStateQueues = new Map<string, Promise<unknown>>();
 const indexedStateWrites = new Map<string, symbol>();
-const storageClearedEvent = "forensicspp:storage-cleared";
-let storageClearGeneration = 0;
+export const storageClearedEvent = "forensicspp:storage-cleared";
 let storageClear: Promise<void> | undefined;
 
 type IndexedStateEnvelope<T> = {
@@ -106,7 +105,7 @@ export function useStoredState<T>(key: string, initialValue: T, isValid?: Stored
   const [hydrated, setHydrated] = React.useState(false);
   const userInteractedRef = React.useRef(false);
   const persistenceEnabledRef = React.useRef(true);
-  const storageClearGenerationRef = React.useRef(storageClearGeneration);
+  const storageGenerationRef = React.useRef(getToolSessionGeneration());
   const persistValueRef = React.useRef<() => void>(() => undefined);
   const storageKeyRef = React.useRef(storageKey);
   if (storageKeyRef.current !== storageKey) {
@@ -116,7 +115,7 @@ export function useStoredState<T>(key: string, initialValue: T, isValid?: Stored
 
   React.useEffect(() => {
     let active = true;
-    const generation = storageClearGeneration;
+    const generation = getToolSessionGeneration();
     let hasLocalValue = false;
     try {
       hasLocalValue = parseStoredState<T>(window.localStorage.getItem(storageKey), validateStoredValue).found;
@@ -129,7 +128,7 @@ export function useStoredState<T>(key: string, initialValue: T, isValid?: Stored
     }
     void enqueueIndexedState(storageKey, () => readToolSessionResult<IndexedStateEnvelope<T>>(indexedStateId(storageKey))).then(({ value: stored, error }) => {
       if (!active) return;
-      if (generation !== storageClearGeneration || storageClear) {
+      if (generation !== getToolSessionGeneration() || storageClear) {
         setHydrated(true);
         return;
       }
@@ -154,7 +153,8 @@ export function useStoredState<T>(key: string, initialValue: T, isValid?: Stored
   }, [storageKey, validateStoredValue]);
 
   const persistValue = React.useCallback(() => {
-    if (!hydrated || !persistenceEnabledRef.current || storageClear || storageClearGenerationRef.current !== storageClearGeneration) return;
+    const generation = getToolSessionGeneration();
+    if (!hydrated || !persistenceEnabledRef.current || storageClear || storageGenerationRef.current !== generation) return;
     const indexedId = indexedStateId(storageKey);
     let serialized: string | undefined;
     try {
@@ -164,10 +164,9 @@ export function useStoredState<T>(key: string, initialValue: T, isValid?: Stored
     }
     if (serialized === undefined) return;
 
-    const generation = storageClearGeneration;
     const write = Symbol();
     indexedStateWrites.set(storageKey, write);
-    const isCurrent = () => generation === storageClearGeneration && indexedStateWrites.get(storageKey) === write;
+    const isCurrent = () => generation === getToolSessionGeneration() && indexedStateWrites.get(storageKey) === write;
     if (!shouldUseIndexedState(serialized)) {
       let storedLocally = false;
       try {
@@ -176,7 +175,7 @@ export function useStoredState<T>(key: string, initialValue: T, isValid?: Stored
         storedLocally = true;
         indexedStateKeys.delete(storageKey);
         if (hadIndexedState) void enqueueIndexedState(storageKey, async () => {
-          if (generation === storageClearGeneration) await removeToolSession(indexedId);
+          if (generation === getToolSessionGeneration()) await removeToolSession(indexedId, generation);
         }).catch(() => undefined);
         window.localStorage.removeItem(indexedStateMarkerKey(storageKey));
       } catch {
@@ -187,7 +186,7 @@ export function useStoredState<T>(key: string, initialValue: T, isValid?: Stored
     indexedStateKeys.add(storageKey);
     void enqueueIndexedState(storageKey, async () => {
       if (!isCurrent()) return;
-      const saved = await writeToolSession<IndexedStateEnvelope<T>>(indexedId, { version: 1, value });
+      const saved = await writeToolSession<IndexedStateEnvelope<T>>(indexedId, { version: 1, value }, generation);
       if (!saved || !isCurrent()) return;
       // Keep the last committed local copy until the replacement commits.
       window.localStorage.removeItem(storageKey);
@@ -219,7 +218,7 @@ export function useStoredState<T>(key: string, initialValue: T, isValid?: Stored
 
   React.useEffect(() => {
     const handleStorageCleared = () => {
-      storageClearGenerationRef.current = storageClearGeneration;
+      storageGenerationRef.current = getToolSessionGeneration();
       persistenceEnabledRef.current = false;
       userInteractedRef.current = false;
     };
@@ -228,6 +227,7 @@ export function useStoredState<T>(key: string, initialValue: T, isValid?: Stored
   }, []);
 
   const updateValue = React.useCallback<React.Dispatch<React.SetStateAction<T>>>((nextValue) => {
+    storageGenerationRef.current = getToolSessionGeneration();
     userInteractedRef.current = true;
     persistenceEnabledRef.current = true;
     setValue(nextValue);
@@ -238,14 +238,15 @@ export function useStoredState<T>(key: string, initialValue: T, isValid?: Stored
 
 export function clearForensicsStorage(): Promise<void> {
   if (storageClear) return storageClear;
-  storageClearGeneration += 1;
   indexedStateWrites.clear();
   indexedStateKeys.clear();
   const sessions = clearToolSessions();
   storageClear = (async () => {
     const clearLocalState = async () => {
       const storage = window.localStorage;
-      for (const key of Object.keys(storage)) if (key.startsWith(storagePrefix)) storage.removeItem(key);
+      for (const key of Object.keys(storage)) {
+        if (key.startsWith(storagePrefix) && key !== toolSessionClearKey) storage.removeItem(key);
+      }
     };
     const outcomes = await Promise.allSettled([clearLocalState(), sessions, clearForensicsDataCaches()]);
     const failed = outcomes.find(result => result.status === "rejected");

@@ -22,11 +22,19 @@
 import type { CaseEvidenceFile } from "../../models";
 import { hashFileInWorker } from "../hash/task";
 import { hashSelectedFile } from "../../utils/hash";
+import { sha256BytesAsync } from "../../utils/sha256";
 import { describeEvidenceFile } from "../../core/evidence/identity";
 
 const toolFileSources = new WeakMap<HTMLElement, Map<EventTarget, File[]>>();
 const activeToolFiles = new WeakMap<HTMLElement, File[]>();
 const fileHashes = new WeakMap<File, string>();
+type FingerprintJob = {
+  controller: AbortController;
+  waiters: number;
+  result: Promise<string | undefined>;
+};
+const fingerprintJobs = new WeakMap<File, FingerprintJob>();
+const MAX_NATIVE_FINGERPRINT_BYTES = 256 * 1024;
 
 function toolRoot(target: EventTarget | null) {
   return target instanceof Element ? target.closest<HTMLElement>(".tool-retained-view") : null;
@@ -58,26 +66,77 @@ export type EvidenceFingerprintOptions = {
   signal?: AbortSignal;
 };
 
+async function readEvidenceDigest(file: File, signal: AbortSignal) {
+  if (typeof Worker === "undefined") return (await hashSelectedFile(file, ["sha256"], { signal })).sha256;
+  if (!globalThis.crypto?.subtle || file.size > MAX_NATIVE_FINGERPRINT_BYTES) {
+    return (await hashFileInWorker(file, ["sha256"], { signal })).sha256;
+  }
+  signal.throwIfAborted();
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  signal.throwIfAborted();
+  return sha256BytesAsync(bytes);
+}
+
+function startFingerprint(file: File): FingerprintJob {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const result = readEvidenceDigest(file, signal)
+    .then(sha256 => {
+      signal.throwIfAborted();
+      if (sha256) fileHashes.set(file, sha256);
+      return sha256;
+    })
+    .finally(() => {
+      if (fingerprintJobs.get(file)?.controller === controller) fingerprintJobs.delete(file);
+    });
+  const job = { controller, waiters: 0, result };
+  fingerprintJobs.set(file, job);
+  return job;
+}
+
+function waitForFingerprint(result: FingerprintJob["result"], signal: AbortSignal | undefined) {
+  if (!signal) return result;
+  return new Promise<string | undefined>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    void result.then(
+      (sha256) => { signal.removeEventListener("abort", abort); resolve(sha256); },
+      (error) => { signal.removeEventListener("abort", abort); reject(error); },
+    );
+  });
+}
+
+async function sha256ForEvidence(file: File, signal?: AbortSignal) {
+  const known = fileHashes.get(file);
+  if (known) return known;
+  const job = fingerprintJobs.get(file) ?? startFingerprint(file);
+  job.waiters += 1;
+  try {
+    return await waitForFingerprint(job.result, signal);
+  } finally {
+    job.waiters -= 1;
+    if (job.waiters === 0 && fingerprintJobs.get(file) === job) {
+      fingerprintJobs.delete(file);
+      job.controller.abort();
+    }
+  }
+}
+
 export async function fingerprintEvidenceFile(
   file: File,
   options: EvidenceFingerprintOptions = {}
 ): Promise<CaseEvidenceFile> {
   const { signal } = options;
   signal?.throwIfAborted();
-  let sha256 = fileHashes.get(file);
-  if (!sha256) {
-    try {
-      const result = typeof Worker === "undefined"
-        ? await hashSelectedFile(file, ["sha256"], { signal })
-        : await hashFileInWorker(file, ["sha256"], { signal });
-      signal?.throwIfAborted();
-      sha256 = result.sha256;
-      if (sha256) fileHashes.set(file, sha256);
-    } catch (error) {
-      signal?.throwIfAborted();
-      if (error instanceof DOMException && error.name === "AbortError") throw error;
-      // Keep the metadata record when the browser refuses a later read.
-    }
+  let sha256: string | undefined;
+  try {
+    sha256 = await sha256ForEvidence(file, signal);
+    signal?.throwIfAborted();
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    // Keep the metadata record when the browser refuses a later read.
   }
   return {
     ...describeEvidenceFile(file),

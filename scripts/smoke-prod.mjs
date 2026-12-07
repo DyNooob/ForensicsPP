@@ -31,7 +31,7 @@ import { readFile, stat } from "node:fs/promises";
 import { join, extname, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { strFromU8, unzipSync } from "fflate";
-import { downloadLookupResults, launchSmokeBrowser, prepareSmokePage, verifyAndroidApkEntries, verifyAndroidComponentExposure, verifyAndroidComponentsDirectory, verifyAndroidInputSource, verifyAndroidInputTransactions, verifyAndroidPermissionReview, verifyAndroidSigningLayout, verifyHttpFraming, verifyPcapExtractedFiles, verifyPcapProtocolPagination, verifyPcapTlsDetails } from "./browser-smoke.mjs";
+import { downloadLookupResults, finishSmokeCli, launchSmokeBrowser, prepareSmokePage, verifyAndroidApkEntries, verifyAndroidComponentExposure, verifyAndroidComponentsDirectory, verifyAndroidInputSource, verifyAndroidInputTransactions, verifyAndroidPermissionReview, verifyAndroidSigningLayout, verifyHttpFraming, verifyPcapExtractedFiles, verifyPcapProtocolPagination, verifyPcapTlsDetails } from "./browser-smoke.mjs";
 import { readPinnedLookupData } from "./prepare-lookup-data.mjs";
 import lookupSources from "../src/features/lookup/dataSources.json" with { type: "json" };
 import { SLUG_TO_TOOL, TOOL_SLUG } from "../src/seo/toolRoutes.mjs";
@@ -263,6 +263,12 @@ const context = await browser.createBrowserContext();
 const runtimePage = await prepareSmokePage(context);
 await runtimePage.setViewport({ width: 1440, height: 900 });
 runtimePage.on("pageerror", (error) => { fail++; fails.push("runtime pageerror: " + error.stack); });
+runtimePage.on("dialog", (dialog) => {
+  // Full-page navigation deliberately leaves the synthetic workspaces created below.
+  if (dialog.type() === "beforeunload") return void dialog.accept();
+  check(false, "unexpected runtime dialog: " + dialog.type());
+  void dialog.dismiss();
+});
 try {
   await runtimePage.goto(`${BASE}/tools/lookup/`, { waitUntil: "networkidle0" });
   await runtimePage.waitForFunction(() => navigator.serviceWorker.controller, { timeout: 15000 });
@@ -365,7 +371,7 @@ try {
   await runtimePage.waitForSelector(".lookup-result-table tbody tr");
   check((await runtimePage.$$(".lookup-result-table tbody tr")).length === 100, "large lookup batch renders only one 100-row page");
   await clickToolButton(runtimePage, "lookup", "Next");
-  await runtimePage.waitForFunction(() => document.querySelector(".lookup-pagination")?.textContent.includes("101–200"));
+  await runtimePage.waitForFunction(() => document.querySelector('.lookup-results-panel nav[data-position="top"]')?.textContent.includes("101–200"));
   await clickToolButton(runtimePage, "lookup", "Next");
   await runtimePage.waitForFunction(() => document.querySelectorAll(".lookup-result-table tbody tr").length === 5);
   check((await runtimePage.$$(".lookup-result-table tbody tr")).length === 5, "final lookup page contains remaining rows");
@@ -459,7 +465,7 @@ try {
   check(true, "previously loaded hash worker also calculates offline");
 } catch (error) {
   console.log("Runtime URL:", runtimePage.url());
-  console.log((await runtimePage.$eval("#root", (el) => el.innerText)).slice(-3500));
+  console.error(error);
   check(false, "runtime regression: " + error.message);
 } finally {
   await context.close();
@@ -472,6 +478,4 @@ console.log(`\n=== RESULT: ${pass} passed, ${fail} failed ===`);
 if (fail > 0) {
   console.log("FAILURES:\n" + fails.map((f) => " - " + f).join("\n"));
 }
-// Flush the results before leaving the CLI, even if the browser transport retained a handle.
-await new Promise((resolve) => process.stdout.write("", resolve));
-process.exit(fail > 0 ? 1 : 0);
+await finishSmokeCli(fail > 0 ? 1 : 0);

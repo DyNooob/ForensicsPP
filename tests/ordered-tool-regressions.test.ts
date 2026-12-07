@@ -21,7 +21,8 @@
 
 import { describe, expect, it } from "vitest";
 import { minifySqlText, stripSqlComments } from "../src/features/sql/analyzer";
-import { plistChildren } from "../src/features/plist/analyzer";
+import { plistChildren, resolvePlistPath } from "../src/features/plist/analyzer";
+import { parseExactJsonPath } from "../src/features/json/lossless";
 import { normalizeIoc } from "../src/features/ioc/analyzer";
 import { parseUrlInput } from "../src/utils/url";
 import { parseHttpMessage } from "../src/tools/HttpTool";
@@ -49,6 +50,19 @@ describe("ordered tool regressions", () => {
   it("disambiguates Plist keys containing separators", () => {
     const root = { "a.b": true, a: { b: true }, "line\nname": true };
     expect(plistChildren(root).map(({ path }) => path)).toEqual(['$["a.b"]', "$.a", '$["line\\nname"]']);
+  });
+
+  it("resolves exact Plist paths and preserves the child index for paging", () => {
+    const root = { a: 1, "a.b": [{ "0": false }], other: { "0": true }, bytes: Uint8Array.of(1) };
+    const path = '$["a.b"][0]["0"]';
+    const steps = parseExactJsonPath(path)!;
+    expect(resolvePlistPath(root, steps)?.map(({ path, index }) => [path, index])).toEqual([
+      ["$", 0], ['$["a.b"]', 1], ['$["a.b"][0]', 0], [path, 0],
+    ]);
+    expect(resolvePlistPath(root, steps)?.at(-1)?.value).toBe(false);
+    expect(resolvePlistPath(root, ["a.b", "0"])).toBeNull();
+    expect(resolvePlistPath(root, ["other", 0])).toBeNull();
+    expect(resolvePlistPath(root, ["bytes", 0])).toBeNull();
   });
 
   it("preserves case-sensitive URL components during IOC normalization", () => {

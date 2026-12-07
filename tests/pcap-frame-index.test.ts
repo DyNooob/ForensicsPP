@@ -21,8 +21,14 @@
 
 import { describe, expect, it } from "vitest";
 import { BlobEvidenceReader } from "../src/core/evidence/reader";
+import { analyzeFileBytes } from "../src/features/file/analyzer";
+import { scanCarvableObjects } from "../src/features/file/carver";
 import { MAX_PCAP_PACKETS, parsePcap, pcapPacketsToCsv } from "../src/features/pcap/analyzer";
-import { buildCaptureFrameIndex, readCaptureFramePage, CAPTURE_PAGE_SIZE } from "../src/features/pcap/frameIndex";
+import { inspectCapture } from "../src/features/pcap/carving";
+import {
+  buildCaptureFrameIndex, captureFramePageCsv, exportCaptureFramesCsv, readCaptureFramePage, readCaptureFrameRange,
+  selectCaptureFrames, CAPTURE_PAGE_SIZE,
+} from "../src/features/pcap/frameIndex";
 
 function classicCapture(count: number, captured: number, little = true, nano = false) {
   const stride = 16 + captured;
@@ -88,6 +94,84 @@ const udp = Uint8Array.of(
   0xc0, 0, 0x30, 0x39, 0, 8, 0, 0,
 );
 
+describe("capture carving and file analysis", () => {
+  it.each([[true, false], [false, false], [true, true], [false, true]])(
+    "recognizes classic capture framing with little endian %s and nanosecond timestamps %s",
+    (little, nano) => {
+      const bytes = classicCapture(2, 8, little, nano);
+      const embedded = Buffer.concat([Buffer.alloc(31, 0x61), bytes]);
+      expect(scanCarvableObjects(embedded)).toContainEqual(expect.objectContaining({
+        label: "PCAP", offset: 31, size: bytes.length, extent: "structural", confidence: "medium",
+      }));
+      const report = analyzeFileBytes(bytes, "capture.pcap", bytes.length);
+      expect(report.binaryRows).toContainEqual(["Complete capture records", "2"]);
+      expect(report.binaryRows).toContainEqual(["Verified capture bytes", String(bytes.length)]);
+      expect(report.findings).not.toContainEqual(expect.objectContaining({ title: "Extension mismatch" }));
+    },
+  );
+
+  it("preserves the current packet's bytes beyond the last complete packet", async () => {
+    const previousEnd = 24 + (16 + 64) * 3;
+    const bytes = classicCapture(4, 64).slice(0, -3);
+    // An incidental marker inside the partial packet must not cut off the capture.
+    bytes.set([0x25, 0x50, 0x44, 0x46], previousEnd + 16);
+    const embedded = Buffer.concat([Buffer.alloc(31, 0x61), bytes]);
+    expect(scanCarvableObjects(embedded)).toContainEqual(expect.objectContaining({
+      label: "PCAP", offset: 31, size: bytes.length, extent: "unknown", confidence: "low",
+      detail: "A capture packet is truncated.",
+    }));
+    const file = analyzeFileBytes(bytes, "short.pcap", bytes.length);
+    expect(file.binaryRows).toContainEqual(["Verified capture bytes", String(previousEnd)]);
+    expect(file.binaryRows).toContainEqual(["Available capture bytes", String(bytes.length)]);
+    expect(file.trailerBytes).toHaveLength(0);
+    expect(file.findings).toContainEqual(expect.objectContaining({ title: "Capture boundary unresolved" }));
+    expect(parsePcap(bytes, "short.pcap", bytes.length, "")).toMatchObject({
+      packets: expect.arrayContaining([expect.objectContaining({ no: 3 })]),
+      captureBytesParsed: previousEnd, captureStopReason: "invalid-record",
+    });
+    const index = await buildCaptureFrameIndex(new BlobEvidenceReader(new Blob([bytes])));
+    expect(index).toMatchObject({ frameCount: 3, scannedBytes: previousEnd, stopReason: "invalid-record" });
+  });
+
+  it("finds adjacent captures at record boundaries with no parent relation", () => {
+    const classic = classicCapture(2, 8);
+    const pcapng = Buffer.concat([...section(false, 101, 6, 0n), timedFrame(6, false, 1_000)]);
+    const hits = scanCarvableObjects(Buffer.concat([classic, pcapng])).filter(({ extension }) => extension.startsWith("pcap"));
+    expect(hits.map(({ size, extent, depth }) => [size, extent, depth])).toEqual([
+      [classic.length, "structural", 0], [pcapng.length, "structural", 0],
+    ]);
+  });
+
+  it("keeps PCAPNG sections together and preserves all bytes of a partial final block", async () => {
+    const first = Buffer.concat([...section(true, 1, 6, 0n), timedFrame(6, true, 1_000)]);
+    const second = Buffer.concat([...section(false, 101, 6, 0n), timedFrame(6, false, 2_000)]);
+    const whole = Buffer.concat([first, second]);
+    const bytes = whole.subarray(0, -3);
+    expect(inspectCapture(whole)).toMatchObject({ packets: 2, verifiedBytes: whole.length, sections: [0, first.length] });
+    const prefix = Buffer.alloc(31, 0x61);
+    const hits = scanCarvableObjects(Buffer.concat([prefix, bytes])).filter(({ extension }) => extension === "pcapng");
+    expect(hits).toMatchObject([{ offset: prefix.length, size: bytes.length, extent: "unknown", confidence: "low" }]);
+    const index = await buildCaptureFrameIndex(new BlobEvidenceReader(new Blob([new Uint8Array(bytes)])));
+    expect(inspectCapture(bytes)).toMatchObject({ packets: index.frameCount, verifiedBytes: index.scannedBytes });
+    expect(index).toMatchObject({ frameCount: 1, stopReason: "invalid-record" });
+  });
+
+  it("respects a declared PCAPNG section boundary and rejects blocks crossing it", () => {
+    const bytes = Buffer.concat([...section(true, 1, 6, 0n), timedFrame(6, true, 1_000)]);
+    bytes.writeBigInt64LE(BigInt(bytes.length - 28), 16);
+    const view = Buffer.concat([bytes, Buffer.from("extra bytes")]);
+    expect(inspectCapture(view)).toMatchObject({ size: bytes.length, extent: "structural", packets: 1 });
+    view.writeBigInt64LE(BigInt(bytes.length - 32), 16);
+    expect(inspectCapture(view)).toMatchObject({
+      size: view.length, extent: "unknown", packets: 0, detail: "A PCAPNG block exceeds the declared section length.",
+    });
+    view.writeBigInt64LE(BigInt(bytes.length - 24), 16);
+    expect(inspectCapture(view.subarray(0, bytes.length))).toMatchObject({
+      size: bytes.length, extent: "unknown", packets: 1, detail: "A PCAPNG section ends before its declared length.",
+    });
+  });
+});
+
 function udpFrame(type: 2 | 3, little: boolean, ticks = 0) {
   return block(type, little, (type === 3 ? 4 : 20) + 44, (view) => {
     if (type === 3) {
@@ -103,6 +187,69 @@ function udpFrame(type: 2 | 3, little: boolean, ticks = 0) {
 }
 
 describe("full capture frame index", () => {
+  it("applies inclusive UTC and frame bounds across checkpoints and exports every matching frame in capture order", async () => {
+    const bytes = classicCapture(700, 16, true, true);
+    const view = new DataView(bytes.buffer);
+    for (let no = 1; no <= 700; no += 1) {
+      const offset = 24 + (no - 1) * 32;
+      view.setUint32(offset, no % 2 === 0 ? 100 : 200, true);
+      view.setUint32(offset + 4, 2_000_999, true);
+    }
+    const reader = new BlobEvidenceReader(new Blob([bytes]));
+    const index = await buildCaptureFrameIndex(reader);
+    const filter = { first: 450, last: 680, fromUtcMs: 100_002, throughUtcMs: 100_002 };
+    const selected = await selectCaptureFrames(reader, index, filter);
+    expect(selected).toEqual({
+      filter, count: 116, pages: [{ first: 450, last: 648 }, { first: 650, last: 680 }],
+    });
+    const page = await readCaptureFrameRange(reader, index, selected.pages![1], filter);
+    expect(page.map(({ no }) => no)).toEqual(Array.from({ length: 16 }, (_, position) => 650 + position * 2));
+    const exported = await exportCaptureFramesCsv(reader, index, filter);
+    expect(exported.count).toBe(116);
+    const csv = (await exported.blob.text()).trimEnd().split("\n");
+    expect(csv).toHaveLength(117);
+    expect(csv[1]).toBe("450,1970-01-01T00:01:40.002Z,14408,16,16,1,1,0");
+    expect(csv.slice(101).join("\n")).toBe((await captureFramePageCsv(page).text()).trimEnd().split("\n").slice(1).join("\n"));
+    const empty = await selectCaptureFrames(reader, index, { first: 450, last: 680, fromUtcMs: 250_000 });
+    expect(empty).toMatchObject({ count: 0, pages: [] });
+  });
+
+  it("exports untimed PCAPNG frames with blank timestamps and keeps timestamps optional for frame-only ranges", async () => {
+    const bytes = new Blob([
+      ...section(true, 1, 6, 0n, 44), udpFrame(3, true), timedFrame(6, true, 1_000),
+    ]);
+    const reader = new BlobEvidenceReader(bytes);
+    const index = await buildCaptureFrameIndex(reader);
+    const range = { first: 1, last: 2 };
+    expect(await selectCaptureFrames(reader, index, range)).toEqual({ filter: range, count: 2 });
+    const csv = await exportCaptureFramesCsv(reader, index, range);
+    expect((await csv.blob.text()).split("\n").slice(1, 3).map((line) => line.split(",").slice(0, 2))).toEqual([
+      ["1", ""], ["2", "1970-01-01T00:00:00.001Z"],
+    ]);
+    const timed = await selectCaptureFrames(reader, index, { ...range, throughUtcMs: 1 });
+    expect(timed).toMatchObject({ count: 1, pages: [{ first: 2, last: 2 }] });
+  });
+
+  it("reads in bounded windows and cancels an export before emitting a CSV", async () => {
+    const reader = new BlobEvidenceReader(new Blob([classicCapture(18_400, 320)]));
+    const index = await buildCaptureFrameIndex(reader);
+    const read = reader.read.bind(reader);
+    const reads: number[] = [];
+    reader.read = (offset, length, options) => { reads.push(length); return read(offset, length, options); };
+    const controller = new AbortController();
+    const progress: number[] = [];
+    await expect(exportCaptureFramesCsv(reader, index, { first: 501, last: 17_000 }, {
+      signal: controller.signal,
+      onProgress(update) {
+        progress.push(update.scanned);
+        controller.abort();
+      },
+    })).rejects.toMatchObject({ name: "AbortError" });
+    expect(progress).toEqual([8192]);
+    expect(reads.length).toBeGreaterThan(1);
+    expect(Math.max(...reads)).toBeLessThanOrEqual(2 * 1024 * 1024);
+  });
+
   it("indexes past 20,000 frames with bounded reads and jumps near the end", async () => {
     const count = 22_047;
     const captured = 117;

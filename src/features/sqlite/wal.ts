@@ -59,7 +59,7 @@ function databasePageSize(database: Uint8Array) {
   return raw === 1 ? 65536 : raw;
 }
 
-function updateChecksum(bytes: Uint8Array, offset: number, length: number, littleEndian: boolean, state: [number, number]): [number, number] {
+export function sqliteWalChecksum(bytes: Uint8Array, offset: number, length: number, littleEndian: boolean, state: [number, number]): [number, number] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let [s0, s1] = state;
   for (let cursor = offset; cursor < offset + length; cursor += 8) {
@@ -82,7 +82,7 @@ export function inspectSqliteWal(database: Uint8Array, wal: Uint8Array): SqliteW
   if (databasePageSize(database) !== pageSize) throw new Error("数据库与 WAL 的页大小不一致。");
 
   const checksumLittleEndian = magic === 0x377f0682;
-  let checksum = updateChecksum(wal, 0, 24, checksumLittleEndian, [0, 0]);
+  let checksum = sqliteWalChecksum(wal, 0, 24, checksumLittleEndian, [0, 0]);
   if (checksum[0] !== readU32(wal, 24) || checksum[1] !== readU32(wal, 28)) throw new Error("WAL 文件头校验失败。");
 
   const frameSize = 24 + pageSize;
@@ -93,7 +93,8 @@ export function inspectSqliteWal(database: Uint8Array, wal: Uint8Array): SqliteW
   let databasePages = 0;
   let validFrames = 0;
   let invalidFrame: number | null = null;
-  const sourcePages = Math.ceil(database.byteLength / pageSize);
+  let contiguousPages = Math.floor(database.byteLength / pageSize);
+  const outOfOrderPages = new Set<number>();
   const frameDetails: SqliteWalFrameInfo[] = [];
 
   for (let index = 0; index < frames; index += 1) {
@@ -107,8 +108,8 @@ export function inspectSqliteWal(database: Uint8Array, wal: Uint8Array): SqliteW
       frameDetails.push({ index: index + 1, offset, pageNumber, commitPages, valid: false, committed: false, latestForPage: false, reason });
       break;
     }
-    let nextChecksum = updateChecksum(wal, offset, 8, checksumLittleEndian, checksum);
-    nextChecksum = updateChecksum(wal, offset + 24, pageSize, checksumLittleEndian, nextChecksum);
+    let nextChecksum = sqliteWalChecksum(wal, offset, 8, checksumLittleEndian, checksum);
+    nextChecksum = sqliteWalChecksum(wal, offset + 24, pageSize, checksumLittleEndian, nextChecksum);
     if (nextChecksum[0] !== readU32(wal, offset + 16) || nextChecksum[1] !== readU32(wal, offset + 20)) {
       invalidFrame = index + 1;
       frameDetails.push({ index: index + 1, offset, pageNumber, commitPages, valid: false, committed: false, latestForPage: false, reason: "checksum mismatch" });
@@ -117,13 +118,16 @@ export function inspectSqliteWal(database: Uint8Array, wal: Uint8Array): SqliteW
     checksum = nextChecksum;
     validFrames = index + 1;
     frameDetails.push({ index: index + 1, offset, pageNumber, commitPages, valid: true, committed: false, latestForPage: false, reason: "" });
+    if (pageNumber > contiguousPages) {
+      outOfOrderPages.add(pageNumber);
+      while (outOfOrderPages.delete(contiguousPages + 1)) contiguousPages += 1;
+    }
     if (commitPages) {
-      // Each newly allocated database page must be represented by a frame.
-      // Enforcing that bound prevents crafted commit markers from forcing huge allocations.
-      if (commitPages > sourcePages + validFrames) {
+      // Repeated frames for one page cannot cover a missing page elsewhere.
+      if (commitPages > contiguousPages) {
         invalidFrame = index + 1;
         validFrames = index;
-        frameDetails[index] = { ...frameDetails[index], valid: false, reason: "commit size exceeds available pages" };
+        frameDetails[index] = { ...frameDetails[index], valid: false, reason: "commit references a missing page" };
         break;
       }
       lastCommit = index;
@@ -133,7 +137,7 @@ export function inspectSqliteWal(database: Uint8Array, wal: Uint8Array): SqliteW
 
   const latestFrameByPage = new Map<number, number>();
   frameDetails.forEach((frame, index) => {
-    if (!frame.valid || index > lastCommit) return;
+    if (!frame.valid || index > lastCommit || frame.pageNumber > databasePages) return;
     latestFrameByPage.set(frame.pageNumber, frame.index);
   });
   frameDetails.forEach((frame, index) => {
@@ -157,24 +161,67 @@ export function inspectSqliteWal(database: Uint8Array, wal: Uint8Array): SqliteW
   };
 }
 
+export function sqliteWalTransactions(frames: readonly SqliteWalFrameInfo[]) {
+  const transactions: Array<{ firstFrame: number; commitFrame: number; pages: number; distinctPages: number }> = [];
+  let firstFrame = 1;
+  const pages = new Set<number>();
+  for (const frame of frames) {
+    if (!frame.committed) break;
+    pages.add(frame.pageNumber);
+    if (!frame.commitPages) continue;
+    transactions.push({ firstFrame, commitFrame: frame.index, pages: frame.commitPages, distinctPages: pages.size });
+    firstFrame = frame.index + 1;
+    pages.clear();
+  }
+  return transactions;
+}
+
+export function sqliteWalFramePayload(wal: Uint8Array, frame: SqliteWalFrameInfo, pageSize: number) {
+  const start = frame.offset + 24;
+  return frame.valid && start >= 56 && start + pageSize <= wal.byteLength
+    ? wal.subarray(start, start + pageSize)
+    : null;
+}
+
 export function applySqliteWal(database: Uint8Array, wal: Uint8Array): { bytes: Uint8Array; info: SqliteWalInfo } {
   const inspection = inspectSqliteWal(database, wal);
-  const { info } = inspection;
+  return { bytes: replayInspectedSqliteWal(database, wal, inspection), info: inspection.info };
+}
+
+/** Replay frame bytes from the same WAL that was used for this inspection. */
+export function replayInspectedSqliteWal(database: Uint8Array, wal: Uint8Array, { info, frames }: SqliteWalInspection) {
   if (!info.committedFrames) throw new Error("WAL 中没有完整提交，数据库未合并。");
 
   const outputSize = info.databasePages * info.pageSize;
   const output = new Uint8Array(outputSize);
   output.set(database.subarray(0, Math.min(database.byteLength, outputSize)));
-  const frameSize = 24 + info.pageSize;
-  for (let index = 0; index < info.committedFrames; index += 1) {
-    const offset = 32 + index * frameSize;
-    const pageNumber = readU32(wal, offset);
-    if (!pageNumber || pageNumber > info.databasePages) continue;
-    output.set(wal.subarray(offset + 24, offset + frameSize), (pageNumber - 1) * info.pageSize);
+  for (const frame of frames) {
+    if (!frame.latestForPage) continue;
+    const pageOffset = frame.offset + 24;
+    output.set(wal.subarray(pageOffset, pageOffset + info.pageSize), (frame.pageNumber - 1) * info.pageSize);
   }
+  return output;
+}
 
-  return {
-    bytes: output,
-    info
+export function sqliteWalAdjacentPageFrames(frames: readonly SqliteWalFrameInfo[], frame: SqliteWalFrameInfo) {
+  const seek = (direction: -1 | 1) => {
+    for (let index = frame.index - 1 + direction; index >= 0 && index < frames.length; index += direction) {
+      const candidate = frames[index];
+      if (candidate.valid && candidate.pageNumber === frame.pageNumber) return candidate;
+    }
+    return null;
   };
+  return { previous: seek(-1), next: seek(1) };
+}
+
+export function compareSqliteWalPageBytes(previous: Uint8Array, current: Uint8Array) {
+  if (previous.length !== current.length) return null;
+  let changed = 0;
+  const bytes: Array<{ offset: number; previous: number; current: number }> = [];
+  for (let offset = 0; offset < current.length; offset += 1) {
+    if (previous[offset] === current[offset]) continue;
+    changed += 1;
+    if (bytes.length < 64) bytes.push({ offset, previous: previous[offset], current: current[offset] });
+  }
+  return { changed, bytes };
 }

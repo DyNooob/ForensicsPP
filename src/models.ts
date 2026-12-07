@@ -19,6 +19,10 @@
  * Full source code: https://github.com/DyNooob/ForensicsPP
  */
 
+import type { IsoBox, IsoBoxProblem } from "./features/isobmff/boxes";
+import type { ToolId } from "./config/app";
+import type { WorkspaceActivity, WorkspaceUnsavedChanges } from "./core/runtime/workspaceActivity";
+
 export type HashBundle = {
   md5: string;
   sha1: string;
@@ -31,12 +35,16 @@ export type HashBundle = {
 
 export type Lang = "zh" | "en";
 export type ThemeMode = "light" | "dark" | "auto";
+export type OpenWorkspace = { id: ToolId; title: string; unsaved?: WorkspaceUnsavedChanges; activity?: WorkspaceActivity; sessionData?: boolean };
 export type AppCommand = {
   id: string;
+  toolId?: ToolId;
   group: string;
   label: string;
   hint: string;
   run: () => void;
+  close?: { label: string; run: (trigger: HTMLButtonElement) => void };
+  stopTask?: { label: string; buttonLabel: string; run: () => void };
 };
 
 export type PngChunkInfo = {
@@ -63,6 +71,9 @@ export type PngTextEntry = {
   keyword: string;
   text: string;
   compressed: boolean;
+  languageTag?: string;
+  translatedKeyword?: string;
+  decodeError?: "header" | "compression" | "data";
 };
 
 export type PngAnalysis = {
@@ -157,6 +168,21 @@ export type ImageScanStep = {
   previewSrc?: string;
 };
 
+export type ImageTiffDirectoryRef = { page: number; offset: number };
+export type ImageTiffPageSource = ImageTiffDirectoryRef & { width: number; height: number; rendering: "rgba8" | "browser" };
+export type ImagePixelScope = { width: number; height: number; sourceWidth: number; sourceHeight: number; tiffPage?: ImageTiffPageSource };
+
+export type ImageRepairCopy = {
+  filename: string;
+  method: "png-dimensions" | "container-adjustment" | "png-rebuild";
+  label: string;
+  notes: string[];
+  extension: string;
+  mime: string;
+  bytes: Uint8Array;
+  preview?: { src: string; width: number; height: number };
+};
+
 export type ImageInfo = {
   name: string;
   size: number;
@@ -165,8 +191,7 @@ export type ImageInfo = {
   width: number;
   height: number;
   dataUrl: string;
-  repairedDataUrl: string;
-  repairedContainerBytes: Uint8Array | null;
+  tiffPixelPreview?: { offset: number; bits: number; orientation: number; compression: number };
   repairStatus: string;
   recoveryRows: Array<[string, string]>;
   exif: Record<string, unknown>;
@@ -178,13 +203,14 @@ export type ImageInfo = {
   trailerPreview: string;
   trailerText: string;
   lsbCandidates: Array<{ mode: string; text: string }>;
-  hiddenPayloads: Array<{ label: string; source: string; offset: number; size: number; extension: string; mime: string; preview: string; bytes: Uint8Array }>;
+  hiddenPayloads: Array<{ label: string; source: string; offset: number; offsetBasis: "file" | "lsb-stream"; size: number; extension: string; mime: string; preview: string; bytes: Uint8Array }>;
+  hiddenScan?: { pixelScope?: ImagePixelScope; tiffDirectory?: ImageTiffDirectoryRef };
+  channelScope?: ImagePixelScope;
   dimensionRecovery?: Omit<import("./features/png/dimensionRecovery").PngDimensionRecovery, "candidates"> & { candidates: Array<{ width: number; height: number; crcMatch: boolean }> };
-  repairDownloads: Array<{ label: string; note: string; size: number; extension: string; mime: string; bytes: Uint8Array }>;
+  repairCopies?: ImageRepairCopy[];
   pngTextEntries: PngTextEntry[];
   pngChunks: PngChunkInfo[];
   autoRevealPreviews: Array<{ label: string; src: string; detail: string }>;
-  repairPreviewItems: Array<{ label: string; src: string; detail: string }>;
   channelDataUrls: {
     red: string;
     green: string;
@@ -205,6 +231,11 @@ export type ImageFinding = { level: "info" | "warn" | "danger"; title: string; d
 
 export type GifFrame = {
   index: number;
+  offset: number;
+  dataOffset: number;
+  endOffset: number;
+  controlOffset: number | null;
+  startCentiseconds: number;
   left: number;
   top: number;
   width: number;
@@ -217,6 +248,7 @@ export type GifFrame = {
 };
 export type GifStructure = {
   version: string;
+  logicalEnd: number;
   screenWidth: number;
   screenHeight: number;
   globalColorTable: boolean;
@@ -225,14 +257,33 @@ export type GifStructure = {
   pixelAspectRatio: number;
   loopCount: number | null;
   frameCount: number;
+  durationCentiseconds: number;
   frames: GifFrame[];
   commentCount: number;
   comments: string[];
   applicationExtensions: string[];
   trailingBytes: number;
 };
-export type JpegMarker = { marker: string; offset: number; label: string };
+export type JpegThumbnail = {
+  encoding: "jpeg" | "rgb" | "indexed";
+  offset: number;
+  dataOffset: number;
+  endOffset: number;
+  width: number;
+  height: number;
+};
+export type JpegMarker = {
+  marker: string;
+  offset: number;
+  dataOffset: number;
+  endOffset: number;
+  label: string;
+  detail?: string;
+  thumbnail?: JpegThumbnail;
+  invalidThumbnail?: boolean;
+};
 export type JpegStructure = {
+  logicalEnd: number;
   markerCount: number;
   markers: JpegMarker[];
   sof: { width: number; height: number; precision: number; components: number } | null;
@@ -243,9 +294,28 @@ export type JpegStructure = {
   commentCount: number;
   comments: string[];
   hasThumbnail: boolean;
+  thumbnailCount: number;
 };
-export type WebpChunk = { fourcc: string; size: number; offset: number };
+export type WebpChunk = { fourcc: string; size: number; offset: number; dataOffset: number; dataEnd: number; endOffset: number };
+export type WebpFrame = {
+  index: number;
+  offset: number;
+  endOffset: number;
+  startTimeMs: number | null;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  durationMs: number;
+  blend: boolean;
+  disposeToBackground: boolean;
+  hasAlpha: boolean;
+  bitstream: { fourcc: "VP8 " | "VP8L"; offset: number; endOffset: number };
+  alpha: { offset: number; endOffset: number } | null;
+};
 export type WebpStructure = {
+  logicalEnd: number;
+  declaredEnd: number | null;
   chunkCount: number;
   chunks: WebpChunk[];
   hasVp8x: boolean;
@@ -256,7 +326,15 @@ export type WebpStructure = {
   hasExif: boolean;
   hasXmp: boolean;
   hasIcc: boolean;
+  declaredFeatures: string[];
+  loopCount: number | null;
+  backgroundRgba: string | null;
+  frameCount: number;
+  invalidFrameCount: number;
+  durationMs: number;
+  frames: WebpFrame[];
 };
+export type BmpRange = { offset: number; end: number };
 export type BmpStructure = {
   dibHeaderType: string;
   width: number;
@@ -267,25 +345,86 @@ export type BmpStructure = {
   compressionName: string;
   importantColors: number;
   colorMasks: { red: number; green: number; blue: number; alpha: number } | null;
+  declaredEnd: number | null;
+  logicalEnd: number;
+  pixelOffset: number | null;
+  rowStride: number | null;
+  topDown: boolean | null;
+  dib: BmpRange | null;
+  masks: BmpRange | null;
+  palette: (BmpRange & { entryBytes: 3 | 4; entries: number; declaredEntries: number }) | null;
+  pixels: BmpRange | null;
+  scanlines: { colorBytes: number; storedRows: number } | null;
+  profile: (BmpRange & { kind: "linked" | "embedded" }) | null;
 };
-export type TiffEntry = { tag: number; tagName: string; type: string; count: number; value: string };
-export type TiffStructure = {
-  endian: "little" | "big";
-  magic: number;
-  ifd0Offset: number;
+export type TiffEntry = {
+  tag: number;
+  tagName: string;
+  type: string;
+  count: number;
+  value: string | null;
+  issue?: "out-of-range" | "unsupported-type" | "empty";
+  previewLimited?: boolean;
+};
+export type TiffDirectoryLink = {
+  kind: "next" | "subifd" | "exif" | "gps" | "interop" | "ifd";
+  target: number;
+  fieldOffset?: number;
+};
+export type TiffDirectoryRecord = {
+  offset: number;
+  end: number;
+  declaredEnd: number;
   entryCount: number;
+  declaredEntryCount: number;
+  nextIfdOffset: number | null;
+  raster?: { width: number; height: number; orientation: number };
+  parent?: { offset: number; kind: TiffDirectoryLink["kind"] };
+  links: TiffDirectoryLink[];
+};
+export type TiffReferencedExtent = { status: "resolved"; end: number; trailingBytes: number }
+  | { status: "unresolved"; reason: "header" | "directory" | "cycle" | "limit" | "field" | "range" | "unsupported-offsets" };
+export type TiffStructure = {
+  endian: "little" | "big" | null;
+  magic: number | null;
+  ifd0Offset: number | null;
+  entryCount: number;
+  declaredEntryCount: number | null;
+  nextIfdOffset: number | null;
   entries: TiffEntry[];
+  directories: TiffDirectoryRecord[];
+  directoryLimitReached: boolean;
+  referencedExtent: TiffReferencedExtent;
   width: number | null;
   height: number | null;
+};
+export type HeifDirectoryIssue = {
+  parentOffset: number;
+  problem: IsoBoxProblem;
+} | {
+  parentOffset: number;
+  declaredChildren: number;
+  parsedChildren: number;
 };
 export type HeifStructure = {
   majorBrand: string;
   minorVersion: number;
   compatibleBrands: string[];
+  brandCount: number;
   hasMeta: boolean;
   hasMdia: boolean;
+  hasImageData: boolean;
+  usesEofBox: boolean;
   width: number | null;
   height: number | null;
+  boxCount: number;
+  boxes: IsoBox[];
+  nestedBoxes: Array<IsoBox & { parentOffset: number }>;
+  directoryIssues: HeifDirectoryIssue[];
+  parsedEnd: number;
+  logicalEnd: number;
+  problem: IsoBoxProblem | null;
+  nestedProblem: IsoBoxProblem | null;
 };
 export type ImageFormatLayer =
   | { format: "PNG"; rows: Array<[string, string]>; findings: ImageFinding[] }
@@ -343,10 +482,12 @@ export type SqlColumn = {
   type: string;
 };
 
+export type SqlDumpRow = Record<string, string | null>;
+
 export type SqlTable = {
   name: string;
   columns: SqlColumn[];
-  rows: Array<Record<string, string>>;
+  rows: SqlDumpRow[];
   insertRows: number;
 };
 
@@ -361,6 +502,7 @@ export type SqlParseResult = {
   name: string;
   size: number;
   statementCount: number;
+  unsupportedDataStatements?: number;
   tables: SqlTable[];
   findings: SqlFinding[];
 };
@@ -433,7 +575,7 @@ export type CaseEvidenceFile = {
 };
 
 export type CaseTimelineEvent = Pick<TimelineEvent,
-  "iso" | "local" | "raw" | "format" | "line" | "column" | "source" | "sourceId" | "context" | "contextTruncated" | "epochMs"
+  "iso" | "local" | "raw" | "format" | "line" | "column" | "source" | "sourceId" | "context" | "contextTruncated" | "matchingContext" | "epochMs" | "timeBasis"
 >;
 
 export type CaseNote = {
@@ -490,6 +632,8 @@ export type BatchHashRow = {
   keccak512?: string;
   sm3?: string;
   relativePath?: string;
+  sm3Skipped?: boolean;
+  hashError?: string;
   ambiguousExpectedPath?: boolean;
   matched?: boolean;
   matchedAlgorithms?: string[];
@@ -810,6 +954,11 @@ export type YaraBatchRow = {
   warnings: string[];
 };
 
+export type TimelineTimeBasis =
+  | { kind: "explicit" | "date-only"; zone: string; offsetMinutes: number }
+  | { kind: "assumed"; zone: string; offsetMinutes: number; assumedYear?: number; alternateIso?: string }
+  | { kind: "inferred"; alternatives: number };
+
 export type TimelineEvent = {
   id: string;
   iso: string;
@@ -823,7 +972,9 @@ export type TimelineEvent = {
   sourceId?: string;
   context: string;
   contextTruncated?: boolean;
+  matchingContext?: { text: string; column: number };
   epochMs?: number;
+  timeBasis?: TimelineTimeBasis;
   risk?: string[];
 };
 
@@ -1036,7 +1187,11 @@ export type WindowsArtifactRecord = {
   id: string;
   kind: string;
   fields: Record<string, string>;
+  /** Byte span in the original file, when the displayed record has a direct source position. */
+  sourceRange?: { offset: number; length: number };
 };
+
+export type WindowsArtifactTimelineEvent = TimelineEvent & { recordId?: string };
 
 export type WindowsArtifactFinding = {
   level: "info" | "warn" | "danger";
@@ -1049,7 +1204,7 @@ export type WindowsArtifactAnalysis = {
   size: number;
   artifactType: string;
   rows: Array<[string, string]>;
-  timeline: TimelineEvent[];
+  timeline: WindowsArtifactTimelineEvent[];
   strings: ExtractedStringRow[];
   textPreview: string;
   records?: WindowsArtifactRecord[];
@@ -1110,10 +1265,13 @@ export type EmailAttachmentRow = {
   content: Uint8Array;
 };
 
+export type EmailHeaderSpan = { start: number; end: number };
+
 export type EmailAnalysis = {
   rawSize: number;
   rows: Array<[string, string]>;
   headers: Array<[string, string]>;
+  rawHeaderSpans?: EmailHeaderSpan[] | null;
   received: string[];
   receivedHops: Array<{ index: number; from: string; by: string; ip: string; date: string; raw: string; risk: string[] }>;
   attachments: EmailAttachmentRow[];
@@ -1122,7 +1280,14 @@ export type EmailAnalysis = {
   bodyHtml: string;
 };
 
-export type SqliteValue = string | number | null | Uint8Array;
+export type SqliteValue = string | number | bigint | null | Uint8Array;
+export type SqliteRowId = number | string;
+
+export type SqlitePrimaryKey = Array<{ column: string; value: Exclude<SqliteValue, null>; textBytes?: Uint8Array }>;
+
+export type SqliteRowTarget =
+  | { rowid: SqliteRowId; primaryKey?: never }
+  | { rowid: null; primaryKey: SqlitePrimaryKey };
 
 export type SqliteTableInfo = {
   name: string;
@@ -1130,6 +1295,7 @@ export type SqliteTableInfo = {
   sql: string;
   rows: number | null;
   columns: number;
+  withoutRowid?: boolean;
 };
 
 export type SqliteObjectInfo = {
@@ -1147,20 +1313,25 @@ export type SqliteIndexInfo = {
   origin: string;
   partial: boolean;
   columns: string[];
+  terms: Array<{ column: string | null; cid: number; descending: boolean; collation: string; key: boolean }>;
 };
 
 export type SqliteColumnInfo = {
   name: string;
   type: string;
   notNull: boolean;
-  defaultValue: string;
+  defaultValue: string | null;
   primaryKey: boolean;
+  primaryKeyOrder?: number;
+  generated?: boolean;
+  hidden?: boolean;
 };
 
 export type SqliteDataSet = {
   columns: string[];
   values: SqliteValue[][];
-  rowids: Array<number | null>;
+  rowids: Array<SqliteRowId | null>;
+  primaryKeys?: Array<SqlitePrimaryKey | null>;
   editable: boolean;
   message: string;
   totalRows: number | null;
@@ -1171,7 +1342,8 @@ export type SqliteCellSelection = {
   rowIndex: number;
   columnIndex: number;
   column: string;
-  rowid: number | null;
+  rowid: SqliteRowId | null;
+  primaryKey?: SqlitePrimaryKey;
   value: SqliteValue;
 };
 
@@ -1180,7 +1352,8 @@ export type SqliteChangeLog = {
   at: string;
   action: "cell-update" | "row-update" | "row-insert" | "row-delete" | "sql-execute";
   table: string;
-  rowid: number | null;
+  rowid: SqliteRowId | null;
+  primaryKey?: string;
   column?: string;
   before?: string;
   after?: string;
@@ -1218,7 +1391,7 @@ export type SqliteColumnProfile = {
 
 export type SqliteContentHit = {
   rowIndex: number;
-  rowid: number | null;
+  rowid: SqliteRowId | null;
   column: string;
   type: string;
   value: string;

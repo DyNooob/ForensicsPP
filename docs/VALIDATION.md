@@ -45,6 +45,8 @@ AUDIT_URL=http://127.0.0.1:5173 npm run audit:layout
 
 Useful options include `AUDIT_WIDTH`, `AUDIT_HEIGHT`, `AUDIT_THEME=dark`, `AUDIT_SCREENSHOTS=1` and `AUDIT_SCREENSHOT_DIR`. Review both machine output and representative screenshots. A layout pass does not demonstrate parser correctness; an analyzer unit test does not demonstrate a usable browser view.
 
+The browser workflow tests also check that global shortcuts leave active dialogs focused. This is exercised from time calibration, HTTP field details, and the capture's HTTP message preview.
+
 For 1.0, the full audit exercised 35 empty states, 14 populated states, nine file-loaded flows and 12 specialized checks. The two-size usability pass covered 70 tool/viewport combinations. The release record explains which domains had actual file workflows versus parser-only/browser-initialization checks.
 
 ### Tool-by-tool usability checklist / 逐项工具验收
@@ -74,7 +76,7 @@ npm run release:package -- --variant offline
 
 The offline smoke opens `index.html` directly under `file://`, without starting a local HTTP server. It starts with fresh browser state and sends non-loopback browser/worker HTTP traffic through a closed proxy. It visits all visible tools and executes bundled lookup queries, Chinese conversion, hashing, SQLite/YARA WASM, a PDF document and a CyberChef recipe. `HEIC_FIXTURE=/absolute/path/to/fixture.heic` enables the recorded iPhone fixture-specific assertion; that fixture is an optional local test input, not a hidden build download.
 
-`OFFLINE_ROOT=/absolute/path/to/extracted/package` tests independently extracted bytes. Verify the final ZIP checksum, members and launcher mode, and repeat key execution against the extraction rather than assuming a successful build proves correct packaging. The test's no-external-request result covers the app flows it executes, not unrelated browser/OS traffic.
+`OFFLINE_ROOT=/absolute/path/to/extracted/package` tests independently extracted bytes. Verify the final ZIP checksum, expected members and absence of server launchers, and repeat key execution against the extraction rather than assuming a successful build proves correct packaging. A passing offline run writes `tmp/offline-smoke-report.json` and returns exit code 0 after closing the test browser. If a check fails, the script returns a nonzero exit code and writes `tmp/offline-smoke-failure.txt` with the available browser state and the error. The no-external-request result covers the app flows exercised by the test.
 
 ## Known-evidence fixtures
 
@@ -94,6 +96,8 @@ The offline smoke opens `index.html` directly under `file://`, without starting 
 ## Performance and dependency checks
 
 `npm run perf:baseline` writes a deliberate baseline; `npm run perf:check` compares it. Review a baseline change, rather than updating it merely to hide a regression.
+
+The current bundle-size reference is a clean web build of the published v1.0.3 tag. To measure a later published reference, build the tag in a separate checkout and run `npm run perf:baseline -- --from-dist=/absolute/path/to/web-build`. The report records the application version and keeps CyberChef separate from the application chunks. Browser startup times are measured separately.
 
 ```sh
 npm audit --registry=https://registry.npmjs.org

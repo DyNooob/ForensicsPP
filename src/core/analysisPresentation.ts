@@ -59,6 +59,9 @@ const TITLES: Record<string, [string, string?]> = {
   "Trailing data after IEND": ["PNG 结束后仍有数据", "尾部字节可能包含附加文件或其他内容，可单独提取核对。"],
   "Trailing data after image end": ["图片结束后仍有数据", "逻辑结束标记后存在额外字节，请查看隐藏数据页。"],
   "Trailing data after logical end": ["文件逻辑结束后仍有数据", "额外内容可能是附加数据，请核对偏移并按需提取。"],
+  "ISO BMFF boundary unresolved": ["无法确认 ISO BMFF 边界"],
+  "Ogg boundary unresolved": ["无法确认 Ogg 边界"],
+  "FLAC boundary unresolved": ["无法确认 FLAC 边界"],
   "Embedded signature in trailer": ["尾部发现文件特征", "特征命中是候选线索，需提取后验证文件是否完整。"],
   "High-entropy trailer": ["尾部数据熵较高", "高熵可能来自压缩、加密或普通二进制数据，不能单独作为加密证据。"],
   "Small IDAT ratio": ["像素压缩数据占比较低"],
@@ -67,6 +70,7 @@ const TITLES: Record<string, [string, string?]> = {
   "GIF application extension": ["发现 GIF 应用扩展"],
   "Data after GIF trailer": ["GIF 结束标记后仍有数据"],
   "JPEG embedded thumbnail": ["发现 JPEG 内嵌缩略图"],
+  "Invalid JPEG thumbnail declaration": ["JPEG 缩略图声明异常"],
   "JPEG EXIF present": ["已提取 JPEG EXIF"],
   "JPEG comment": ["发现 JPEG 注释"],
   "Animated WEBP": ["检测到动态 WEBP"],
@@ -74,9 +78,24 @@ const TITLES: Record<string, [string, string?]> = {
   "WEBP ICC profile": ["发现 WEBP 色彩配置"],
   "Indexed BMP": ["BMP 使用索引色"],
   "Compressed BMP": ["BMP 使用压缩编码"],
+  "BMP layout unresolved": ["无法确认 BMP 布局"],
   "TIFF magic mismatch": ["TIFF 文件标识不匹配"],
   "TIFF IFD offset out of range": ["TIFF 目录偏移越界"],
+  "TIFF header unavailable": ["无法读取 TIFF 文件头"],
+  "TIFF directory truncated": ["TIFF 目录不完整"],
+  "TIFF value offset out of range": ["TIFF 数值偏移越界"],
+  "TIFF entry list limited": ["TIFF 条目预览已达上限"],
+  "TIFF linked directory out of range": ["TIFF 关联目录偏移越界"],
+  "TIFF directory cycle": ["TIFF 目录存在循环引用"],
+  "TIFF tail candidate": ["TIFF 末端候选", "这些字节位于已知 TIFF 引用之后。可在隐藏数据页核对原始偏移和内容。"],
+  "Reviewable payloads": ["可复核的数据"],
   "No meta box": ["未找到元数据容器"],
+  "HEIF box truncated": ["HEIF 盒被截断"],
+  "HEIF box header invalid": ["HEIF 盒头无效"],
+  "HEIF scan limit reached": ["HEIF 盒扫描已达上限"],
+  "HEIF image layout incomplete": ["HEIF 图像结构不完整"],
+  "HEIF nested box scan incomplete": ["HEIF 内嵌盒读取不完整"],
+  "HEIF detail list limited": ["HEIF 详细列表已达上限"],
   "High local noise anomaly": ["局部像素噪声需要复核", "这是一项启发式线索。查看噪声图中的规则轮廓，并与其他通道交叉验证。"],
   "Image end marker not found": ["未找到图片结束标记", "文件可能被截断或结构受损，仍可检查已解析的数据。"],
   "Embedded file signature": ["发现内嵌文件特征", "请验证提取项，文件特征命中不保证候选完整。"],
@@ -161,6 +180,128 @@ const TEXT: Record<string, string> = {
   "little (II)": "小端序（II）",
   "big (MM)": "大端序（MM）",
   "CRC, critical chunk order, and trailer checks did not flag obvious issues.": "CRC、关键块顺序与尾部检查未发现明显问题。",
+  "Browser-decoded pixels are available for optional analysis.": "已取得浏览器解码后的像素，可进一步检查。",
+  "This workbench supports container and metadata checks, bounded hidden-data scans, and repair candidates.": "工作台提供容器与元数据检查、有限范围内的隐藏数据扫描及修复候选。",
+  "Hidden-data scanning has not completed for this image.": "当前图片的隐藏数据扫描尚未完成。",
+  "LSB checks inspect prefixes of derived streams from browser-decoded pixels. Color management and transparency can affect the decoded RGB values.": "LSB 检查覆盖浏览器解码像素生成的字节流开头。色彩管理及透明度会影响解码后的 RGB 值。",
+  "Image repair check completed": "图片修复检查已完成",
+  "PNG dimensions recovered": "已恢复 PNG 宽高",
+  "PNG dimensions checked": "已检查 PNG 宽高",
+  "JFIF contains a thumbnail within the APP0 segment.": "JFIF 的 APP0 段内包含缩略图。",
+  "GIF detail list limited": "GIF 详情列表已达上限",
+  "JPEG marker list limited": "JPEG 标记列表已达上限",
+  "Image container boundary": "图片容器边界",
+  "Image container boundary unresolved": "图片容器边界无法确认",
+  "The WEBP RIFF range could not be verified. The trailer size is undetermined.": "无法确认 WebP 的 RIFF 范围，尾部长度无法确定。",
+  "The BMP file size could not be verified. The trailer size is undetermined.": "无法核对 BMP 的文件大小，尾部长度无法确定。",
+  "The HEIF box range could not be verified. The trailer size is undetermined.": "无法核对 HEIF 盒的范围，尾部长度无法确定。",
+  "The ISO BMFF file type box could not be verified.": "无法核对 ISO BMFF 文件类型盒。",
+  "The ISO BMFF chunk-offset table header is incomplete.": "ISO BMFF 媒体块偏移表的表头不完整。",
+  "The ISO BMFF chunk-offset table exceeds its box or the scan limit.": "ISO BMFF 媒体块偏移表超出所在盒范围或扫描上限。",
+  "An ISO BMFF chunk offset points outside the available media boxes.": "ISO BMFF 媒体块偏移超出可用的媒体数据盒。",
+  "The ISO BMFF movie metadata could not be read in full.": "无法完整读取 ISO BMFF 影片元数据。",
+  "An ISO BMFF movie fragment has no complete media data box.": "有 ISO BMFF 影片分片缺少完整的媒体数据盒。",
+  "ISO BMFF movie or media boxes are missing. A standalone media range could not be confirmed.": "缺少 ISO BMFF 影片盒或媒体数据盒，无法确认独立媒体的范围。",
+  "ISO BMFF box extends to the end of the input": "ISO BMFF 盒一直延伸到输入末尾",
+  "ISO BMFF initialization segment without media samples": "不含媒体样本的 ISO BMFF 初始化片段",
+  "ISO BMFF top-level box ranges and available movie chunk offsets": "已核对 ISO BMFF 顶层盒及可读取的影片块偏移",
+  "Ogg pages": "Ogg 页数",
+  "Ogg logical streams": "Ogg 逻辑流",
+  "Confirmed Ogg links": "已确认的 Ogg 链接",
+  "Ogg CRC errors": "Ogg CRC 错误",
+  "Ogg stream errors": "Ogg 流序列错误",
+  "Ogg page checksums and logical stream boundaries": "已核对 Ogg 页校验和与逻辑流边界",
+  "An Ogg logical stream is missing its end-of-stream page.": "有 Ogg 逻辑流缺少结束页。",
+  "An Ogg page header has an invalid version or flags.": "Ogg 页头的版本或标志位无效。",
+  "An Ogg page header is truncated.": "Ogg 页头被截断。",
+  "An Ogg page segment table is truncated.": "Ogg 页的分段表被截断。",
+  "An Ogg page body is truncated.": "Ogg 页体被截断。",
+  "The Ogg logical stream scan limit was reached.": "Ogg 逻辑流扫描已达上限。",
+  "An Ogg page checksum does not match.": "有 Ogg 页的校验和不匹配。",
+  "Ogg logical stream flags or page sequence numbers are inconsistent.": "Ogg 逻辑流的标志位或页序号不一致。",
+  "The Ogg page scan limit was reached.": "Ogg 页扫描已达上限。",
+  "FLAC metadata blocks": "FLAC 元数据块",
+  "Verified FLAC frames": "已验证的 FLAC 帧",
+  "Verified FLAC samples": "已验证的 FLAC 样本数",
+  "Declared FLAC samples": "声明的 FLAC 样本数",
+  "Declared FLAC sample rate": "声明的 FLAC 采样率",
+  "Declared FLAC channels": "声明的 FLAC 声道数",
+  "Declared FLAC bit depth": "声明的 FLAC 位深",
+  "FLAC metadata, frame checksums and declared sample count": "已核对 FLAC 元数据、帧校验和与声明样本数",
+  "FLAC STREAMINFO is incomplete or invalid.": "FLAC 的 STREAMINFO 不完整或无效。",
+  "The FLAC metadata scan limit was reached.": "FLAC 元数据扫描已达上限。",
+  "The FLAC metadata block header is truncated.": "FLAC 元数据块头被截断。",
+  "A FLAC metadata block has an invalid type.": "有 FLAC 元数据块的类型无效。",
+  "A FLAC metadata block is truncated.": "有 FLAC 元数据块被截断。",
+  "A FLAC frame is truncated.": "有 FLAC 帧被截断。",
+  "The FLAC frame header could not be read.": "无法读取 FLAC 帧头。",
+  "The FLAC subframe layout could not be read.": "无法读取 FLAC 子帧结构。",
+  "The FLAC frame header checksum does not match.": "FLAC 帧头校验和不匹配。",
+  "The FLAC frame footer checksum does not match.": "FLAC 帧尾校验和不匹配。",
+  "Another FLAC start follows, but the preceding sample count could not be verified.": "后续发现另一段 FLAC，当前音频的样本数无法核对。",
+  "The FLAC frame sequence or block sizes are inconsistent.": "FLAC 帧序号或块大小不一致。",
+  "A FLAC frame exceeds the declared maximum block size.": "有 FLAC 帧超出声明的最大块大小。",
+  "FLAC frames exceed the declared sample count.": "FLAC 帧的样本数超过声明。",
+  "The FLAC frame scan limit was reached.": "FLAC 帧扫描已达上限。",
+  "The FLAC sample count could not be reached.": "FLAC 已验证样本数少于声明。",
+  "The FLAC total sample count is unavailable.": "FLAC 未提供总样本数。",
+  "Capture boundary unresolved": "无法确认抓包文件边界",
+  "Complete capture records": "完整包记录数",
+  "Verified capture bytes": "已核对的抓包字节数",
+  "Available capture bytes": "可保留的抓包字节数",
+  "Complete capture records up to the candidate boundary.": "已核对候选边界前的完整包记录。",
+  "The capture header is truncated.": "抓包文件头被截断。",
+  "The capture header is invalid or uses an unsupported version.": "抓包文件头无效或使用了尚未支持的版本。",
+  "The capture scan limit was reached.": "抓包结构扫描已达上限。",
+  "A capture record header is truncated.": "有包记录的头部被截断。",
+  "A capture record has inconsistent metadata.": "有包记录的元数据不一致。",
+  "A capture packet is truncated.": "有包记录的包体被截断。",
+  "A PCAPNG block header is truncated.": "有 PCAPNG 块头被截断。",
+  "A PCAPNG block header is invalid.": "有 PCAPNG 块头无效。",
+  "A PCAPNG block exceeds the declared section length.": "有 PCAPNG 块超出区段声明的长度。",
+  "A PCAPNG block is truncated.": "有 PCAPNG 块被截断。",
+  "The PCAPNG block lengths do not match.": "PCAPNG 块首尾的长度字段不一致。",
+  "A PCAPNG section ends before its declared length.": "有 PCAPNG 区段短于声明的长度。",
+  "The PCAPNG section header is invalid or uses an unsupported version.": "PCAPNG 区段头无效或使用了尚未支持的版本。",
+  "A PCAPNG interface block is invalid.": "有 PCAPNG 接口描述块无效。",
+  "A PCAPNG packet block has inconsistent metadata.": "有 PCAPNG 包块的元数据不一致。",
+  "The file type, image metadata or media data box could not be verified.": "无法核对文件类型、图像元数据或媒体数据盒。",
+  "Some nested box data could not be read. Item metadata may be incomplete.": "部分内嵌盒无法读取，图像项目元数据可能不完整。",
+  "The BMP DIB header is incomplete or unsupported.": "BMP 的 DIB 头不完整或当前无法识别。",
+  "BMP dimensions, planes, or pixel encoding could not be verified.": "无法核对 BMP 的尺寸、位面数或像素编码。",
+  "The BMP file size or pixel offset is outside the available range.": "BMP 声明的文件大小或像素偏移超出可用范围。",
+  "The BMP pixel offset overlaps the header, masks, or palette.": "BMP 声明的像素偏移与文件头、掩码或色表重叠。",
+  "The BMP pixel data does not fit inside the declared file size.": "BMP 声明的文件大小不足以容纳像素数据。",
+  "The BMP color profile is outside the area reserved for it.": "BMP 的颜色配置超出可用范围或与像素区域重叠。",
+  "The TIFF byte order or header could not be read.": "无法读取 TIFF 的字节序或文件头。",
+  "The first directory has missing entries or a missing next-directory pointer.": "首个目录缺少条目或下一个目录的指针。",
+  "Container trailer": "完整容器尾部",
+  "Embedded in trailer": "尾部内嵌文件",
+  "WEBP RIFF header invalid": "WebP RIFF 文件头无效",
+  "A complete RIFF/WEBP header and an even RIFF size are required to establish the container range.": "确认容器范围需要完整的 RIFF/WEBP 文件头以及偶数的 RIFF 长度。",
+  "WEBP RIFF data truncated": "WebP RIFF 数据截断",
+  "The declared RIFF range extends beyond the available file bytes.": "RIFF 声明的范围超出实际文件字节。",
+  "WEBP chunk boundary invalid": "WebP 数据块边界无效",
+  "A chunk has an invalid FourCC or its header, payload or pad byte crosses the declared RIFF boundary.": "数据块 FourCC 无效，或块头、内容和填充字节超出 RIFF 声明范围。",
+  "WEBP nonzero padding": "WebP RIFF 填充值非零",
+  "WEBP animation frame invalid": "WebP 动画帧无效",
+  "WEBP feature flags differ from data": "WebP 特性声明与数据不一致",
+  "VP8X feature flags and the parsed metadata or animation chunks differ.": "VP8X 的特性标志与解析出的元数据或动画块不一致。",
+  "WEBP image header unavailable": "未读取到 WebP 图像头",
+  "The parsed RIFF range contains no readable VP8 or VP8L image header.": "RIFF 范围内未找到可读取的 VP8 或 VP8L 图像头。",
+  "An EXIF chunk is present within the declared RIFF range.": "RIFF 声明范围内包含 EXIF 块。",
+  "WEBP detail list limited": "WebP 详情列表已达上限",
+  "Original IHDR CRC and full filtered scanlines match. Only dimensions and IHDR CRC are written; other bytes are preserved.": "原 IHDR CRC 与完整扫描行同时匹配。副本仅写入宽高与 IHDR CRC，其余字节保留。",
+  "Scanline candidate only; original CRC does not confirm it. Compare the preview before choosing.": "按扫描行推导的候选尚未通过原 CRC 核验。选择前请比较预览。",
+  "Original evidence is preserved. Repair copies are derived files. Preview validation covers browser decoding.": "修复生成衍生副本，原始检材保留。预览验证范围为浏览器解码。",
+  "Declared dimensions match CRC and scanlines; no dimension change is required.": "声明宽高与 CRC、扫描行一致。",
+  "Inflated data exceeds 64 MiB; dimension recovery stopped.": "解压数据超过 64 MiB，已停止宽高恢复。",
+  "IDAT zlib stream is invalid or incomplete; scanlines cannot verify dimensions.": "IDAT 压缩流无效或不完整，扫描行无法验证宽高。",
+  "Unsupported or invalid IHDR encoding fields prevent reliable recovery.": "IHDR 编码字段不受支持或无效，无法可靠恢复。",
+  "A valid IHDR and IDAT are required for dimension recovery.": "宽高恢复需要有效的 IHDR 和 IDAT。",
+  "PNG container cannot be parsed.": "无法解析 PNG 容器。",
+  "Scanline verification budget reached.": "已达到扫描行验证上限。",
+  "No match within dimensions 1–65535 and 50 megapixels; other fields or pixels may be damaged.": "宽高 1–65535 且不超过 5000 万像素的范围内未找到匹配，其他字段或像素可能已损坏。",
   "JWT must contain header.payload.signature": "JWT 必须包含 header.payload.signature 三段。",
   "PNG structure parse failed": "PNG 结构解析失败",
   "Not a PNG file": "文件没有有效的 PNG 签名。",
@@ -171,6 +312,8 @@ const TEXT: Record<string, string> = {
   "Worker task returned an invalid message": "后台分析返回了无效信息，请重试。",
   "Worker task failed": "后台分析任务失败，请检查输入后重试。",
   "Worker task returned unreadable data": "后台分析返回的数据无法读取，请重试。",
+  "Enter one URL per input. Remove line breaks and tabs.": "请输入一条 URL，去掉其中的换行和制表符。",
+  "A base URL is required for this relative reference.": "请提供基准 URL，以解析这条相对引用。",
   "ZIP central directory is malformed, unsupported, or Zip64.": "ZIP 中央目录损坏或采用了当前不支持的格式（如 Zip64）。",
   "Decompressed archive exceeds the 512 MiB safety limit.": "解压数据超过 512 MiB 浏览器处理上限，已停止。",
   "VBA project": "VBA 宏项目",
@@ -221,18 +364,43 @@ const GPT_REASON_ZH:Record<string,string> = {
   "partition entry array is outside its reserved area":"分区表超出保留区域",
   "partition entry array CRC32 mismatch":"分区表 CRC32 不匹配"
 };
-function gptReasonZh(reason:string){return GPT_REASON_ZH[reason]??reason;}
-export function localizeAnalysisText(text: string, english = getUiLang() === "en"): string {
-  if (english) return text;
-  if (TEXT[text]) return TEXT[text];
-  if (TITLES[text]) return TITLES[text][0];
-  const rules: Array<[RegExp, (...groups: string[]) => string]> = [
+function ownEntry<T>(entries: Record<string, T>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(entries, key) ? entries[key] : undefined;
+}
+
+function gptReasonZh(reason: string) {
+  return ownEntry(GPT_REASON_ZH, reason) ?? reason;
+}
+
+const textRules: ReadonlyArray<[RegExp, (...groups: string[]) => string]> = [
+    [/^(JPEG|GIF|WEBP) ends at file offset (0x[\dA-F]+) \(exclusive\)\.$/, (format, offset) => `${format} 图像结束后的首个文件偏移为 ${offset}。`],
+    [/^(\d+) RIFF pad byte\(s\) are nonzero\.$/, (count) => `有 ${count} 个 RIFF 填充字节为非零值。`],
+    [/^(\d+) animation frame\(s\) have invalid dimensions or image subchunks\.$/, (count) => `有 ${count} 个动画帧的尺寸或图像子块无效。`],
+    [/^Showing up to (\d+) chunks and frames per list\. Counts cover all parsed entries\.$/, (limit) => `数据块和动画帧列表各展示最多 ${limit} 条，计数覆盖全部已解析项。`],
+    [/^(JPEG|GIF) structure stops before a valid end marker\. The trailer size is undetermined\.$/, (format) => `${format} 结构解析未到达有效结束标记，尾部数据长度无法确定。`],
+    [/^Showing up to (\d+) frames, comments and application extensions per list\. Counts cover all parsed blocks\.$/, (limit) => `帧、注释和应用扩展列表各展示最多 ${limit} 项，计数覆盖全部已解析块。`],
+    [/^Showing the first (\d+) of (\d+) parsed JPEG markers\.$/, (shown, total) => `已解析 ${total} 个 JPEG 标记，此处显示前 ${shown} 个。`],
+    [/^(\d+) thumbnail\(s\) have a verified byte range\.$/, count => `已核验 ${count} 张缩略图的字节范围。`],
+    [/^(\d+) thumbnail declaration\(s\) could not be verified within their APP segment\.$/, count => `有 ${count} 处缩略图声明无法在所属 APP 段内核验。`],
+    [/^Scanned the top-left (\d+) × (\d+) pixels of the (\d+) × (\d+) image at native size\.$/, (width, height, sourceWidth, sourceHeight) => `按原尺寸扫描了 ${sourceWidth} × ${sourceHeight} 图像左上角的 ${width} × ${height} 像素。`],
+    [/^Created (\d+) repair copies\. (\d+) opened for preview\.$/, (created, previews) => `生成 ${created} 份修复副本，其中 ${previews} 份可预览。`],
+    [/^PNG dimensions (\d+) × (\d+)$/, (width, height) => `PNG 宽高恢复 ${width} × ${height}`],
+    [/^Recovered (\d+) × (\d+): original IHDR CRC and complete scanline layout match\.$/, (width, height) => `恢复尺寸 ${width} × ${height}。原 IHDR CRC 与完整扫描行布局同时匹配。`],
+    [/^(\d+) possible dimension\(s\)\. Original dimensions are not confirmed; compare previews\.$/, (count) => `找到 ${count} 个尺寸候选。请比较预览并核对原始宽高。`],
     [/^(\d+) comment block\(s\); may carry annotation or hidden text\.$/, n => `${n} 个注释块，可能包含说明或隐藏文本。`],
     [/^(\d+) byte\(s\) follow the 0x3B trailer; possible appended data\.$/, n => `GIF 结束字节 0x3B 后仍有 ${n} 字节，可能是附加数据。`],
     [/^(\d+) COM segment\(s\); may carry annotation or hidden text\.$/, n => `${n} 个 JPEG COM 注释段，可能包含说明或隐藏文本。`],
     [/^(\d+)-bit indexed palette; palette entries may carry hidden data\.$/, n => `使用 ${n} 位索引色表，色表条目也可携带数据。`],
     [/^Compression is (.+); pixel recovery depends on decoder support\.$/, mode => `压缩方式为 ${mode}，像素恢复取决于解码器支持。`],
     [/^Expected 42, got (\d+)\.$/, n => `TIFF 标识预期为 42，实际为 ${n}。`],
+    [/^First IFD offset (\d+) is outside the readable directory range\.$/, n => `首个 TIFF 目录偏移 ${n} 超出可读范围。`],
+    [/^(.+) at offset (\d+) could not be read in full\.$/, (type, offset) => `偏移 ${offset} 处的 ${type === "Box" ? "盒" : `${type} 盒`} 无法完整读取。`],
+    [/^ISO BMFF box (.+) at relative offset (\d+) could not be verified\. Available bytes were retained\.$/, (type, offset) => `无法核对相对偏移 ${offset} 处的 ISO BMFF ${type === "header" ? "盒头" : `${type} 盒`}，已保留可用字节。`],
+    [/^Showing up to (\d+) top-level boxes and (\d+) compatible brands\.$/, (boxes, brands) => `最多显示 ${boxes} 个顶层盒和 ${brands} 个兼容品牌。`],
+    [/^Showing the first (\d+) compatible brands\.$/, brands => `此处显示前 ${brands} 个兼容品牌。`],
+    [/^(\d+) directory value range\(s\) cross the TIFF file bounds\.$/, n => `${n} 个目录数值范围超出 TIFF 文件边界。`],
+    [/^Showing the first (\d+) of (\d+) readable entries\.$/, (shown, count) => `共 ${count} 个可读条目，显示前 ${shown} 个。`],
+    [/^(\d+) payload record\(s\) available for review \((.*)\)\.$/, (count, labels) => `有 ${count} 条数据可复核（${labels}）。`],
     [/^First IFD offset (\d+) is outside the file\.$/, n => `首个 IFD 偏移 ${n} 超出文件范围。`],
     [/^(\d+) metadata fields were parsed\.$/, n => `已解析 ${n} 个元数据字段。`],
     [/^(.+) logical end marker could not be located\. The file may be truncated or structurally damaged\.$/, f => `未找到 ${f} 逻辑结束标记，文件可能被截断或结构受损。`],
@@ -244,6 +412,7 @@ export function localizeAnalysisText(text: string, english = getUiLang() === "en
     [/^(.+)% of interior pixels differ strongly from their immediate neighborhood; inspect the noise map for pasted blocks, hidden masks, or generated noise\.$/, ratio => `${ratio}% 的内部像素与邻域差异较大，请查看噪声图，核对粘贴区域、遮罩或规则噪声。`],
     [/^(.+)\. This is a local distribution note, not a standalone hidden-data finding\.$/, detail => `${detail.replace(/ones/g, "1 位比例")}。这是局部分布线索，不能单独确认隐写。`],
     [/^Removed (.+) after the logical (.+) end marker\.$/, (n,f) => `在副本中移除 ${f} 逻辑结束标记后的 ${n}。`],
+    [/^Removed (.+) after the last complete HEIF box\.$/, (bytes) => `在副本中移除最后一个完整 HEIF 盒之后的 ${bytes}。`],
     [/^Removed (\d+) leading byte\(s\) before (.+) signature$/, (n,f) => `移除 ${f} 文件头前的 ${n} 个字节`],
     [/^Found a (.+) signature at offset (\d+); created a display candidate by removing leading bytes before the signature\.$/, (f,n) => `在偏移 ${n} 找到 ${f} 特征，移除之前的字节生成预览候选。`],
     [/^(.+) valid with current key$/, alg => `${alg} 与当前公钥校验通过`],
@@ -261,6 +430,8 @@ export function localizeAnalysisText(text: string, english = getUiLang() === "en
     [/^Token at byte offset (\d+)$/, n => `特征位于字节偏移 ${n}`],
     [/^External (.+)$/, kind => `外部引用（${kind}）`],
     [/^Not retained for extraction: (.+)$/, name => `未保留提取副本：${name}`],
+    [/^XML parts not inspected due to size limits, unsupported compression, or duplicate paths: (\d+)\.$/, n => `有 ${n} 个 XML 部件因大小限制、压缩格式或路径重复而未检查。`],
+    [/^Embedded items not retained due to size limits, unsupported compression, or duplicate paths: (\d+)\.$/, n => `有 ${n} 个嵌入项因大小限制、压缩格式或路径重复而未保留提取副本。`],
     [/^Compound streams could not be enumerated: (.+)$/, name => `无法枚举复合文档数据流：${name}`],
     [/^Outline entries: (\d+)$/, n => `目录条目：${n}`],
     [/^(\d+) bytes$/, n => `${n} 字节`],
@@ -296,6 +467,12 @@ export function localizeAnalysisText(text: string, english = getUiLang() === "en
     [/^The Minidump module list reached the (\d+)-record preview limit\.$/, n => `Minidump 模块列表已达到 ${n} 条预览上限。`],
     [/^Minidump module names unavailable for (\d+) records? within the file or preview limits\.$/, n => `当前文件范围或预览上限内无法读取 ${n} 条模块名称。`],
     [/^Minidump (system information|exception|Memory64) stream is truncated or outside its declared bounds\.$/, stream => `Minidump ${stream === "system information" ? "系统信息" : stream === "exception" ? "异常" : "Memory64"}数据流已截断或超出声明范围。`],
+    [/^Minidump (MemoryList|Memory64List) stream header is outside its declared bounds\.$/, stream => `Minidump ${stream} 数据流头超出声明范围。`],
+    [/^Minidump (MemoryList|Memory64List) descriptors are truncated within their declared range\.$/, stream => `Minidump ${stream} 描述符已截断。`],
+    [/^Minidump (MemoryList|Memory64List) descriptors could not be read\.$/, stream => `无法读取 Minidump ${stream} 描述符。`],
+    [/^Minidump memory range preview reached the (\d+)-descriptor limit\.$/, count => `Minidump 内存范围已达到 ${count} 条描述符的预览上限。`],
+    [/^Minidump memory range directory contains (\d+) invalid virtual span\(s\)\.$/, count => `Minidump 内存范围目录中有 ${count} 条无效的虚拟地址范围。`],
+    [/^Minidump backing data is missing or incomplete for (\d+) memory range\(s\)\.$/, count => `Minidump 有 ${count} 个内存范围缺少全部或部分原始字节。`],
     [/^PE candidate scan stopped after (.+) of (.+)\.$/, (scanned, total) => `PE 候选已扫描 ${scanned}，转储文件总计 ${total}。`],
     [/^PE header candidates located in the dump \((\d+)\)(?: across (.+))?\.$/, (count, machines) => `在转储中发现 ${count} 个 PE 文件头候选${machines ? `（${machines}）` : ""}。`],
     [/^(\d+) LNK path fields have invalid offsets or lack an in-bounds terminator\.$/, n => `${n} 个 LNK 路径字段的偏移无效，或在字段范围内找不到结束符。`],
@@ -329,7 +506,7 @@ export function localizeAnalysisText(text: string, english = getUiLang() === "en
     [/^The first (\d+) matches were retained\. More matches remain\.$/, limit => `已保留最靠前的 ${limit} 条匹配。后续还有结果。`],
     [/^Retained (\d+) matches across (\d+) types\. The fully reported match starts cover the first (\d+) of (\d+) bytes\.$/, (matches, types, covered, size) => `保留 ${types} 类共 ${matches} 条匹配，完整返回匹配的起点覆盖前 ${covered} 字节，文件共 ${size} 字节。`],
     [/^(\d+) matches have two possible UTF-16 alignments\.$/, count => `有 ${count} 条匹配存在两种可能的 UTF-16 对齐。`],
-    [/^The report includes (\d+) of (\d+) matches and (\d+) of (\d+) network matches\.$/, (reported, total, network, networkTotal) => `报告收入 ${total} 条匹配中的 ${reported} 条，以及 ${networkTotal} 条网络匹配中的 ${network} 条。`],
+    [/^The (?:structured result retains|report includes) (\d+) of (\d+) matches and (\d+) of (\d+) network matches\.$/, (retained, total, network, networkTotal) => `结构化结果保留 ${total} 条匹配中的 ${retained} 条，以及 ${networkTotal} 条网络匹配中的 ${network} 条。`],
     [/^Extended partition (\d+) reached the (\d+)-link EBR limit\.$/, (n,limit) => `扩展分区 ${n} 已达到 ${limit} 个 EBR 链接的检查上限，结果可能不完整。`],
     [/^Object list reached the configured limit \((\d+)\)\.$/, n => `对象列表已达到 ${n} 项上限，结果可能不完整。`],
     [/^Automatic recursive expansion reached its (\d+)-byte container-read budget; remaining objects can still be carved and sent to analyzers individually\.$/, n => `自动递归已达到 ${n} 字节读取上限；其余对象仍可单独提取并交给其他工具。`],
@@ -340,24 +517,43 @@ export function localizeAnalysisText(text: string, english = getUiLang() === "en
     [/^(.+) signatures can be verified locally after a PEM public key or JWK is provided\.$/, alg => `提供 PEM 公钥或 JWK 后，可在本地验证 ${alg} 签名。`],
     [/^No local verifier is available for alg=(.+)\.$/, alg => `暂不支持 alg=${alg} 的本地验证。`],
     [/^\.(.+) does not match (.+) \((.+)\)$/, (ext, type, expected) => `扩展名 .${ext} 与 ${type} 不符，预期扩展名：${expected}`],
-  ];
-  for (const [pattern, render] of rules) { const match = text.match(pattern); if (match) return render(...match.slice(1)); }
+];
+
+export function localizeAnalysisText(text: string, english = getUiLang() === "en"): string {
+  if (english) return text;
+  const translated = ownEntry(TEXT, text) ?? ownEntry(TITLES, text)?.[0];
+  if (translated !== undefined) return translated;
+  for (const [pattern, render] of textRules) {
+    const match = pattern.exec(text);
+    if (match) return render(...match.slice(1));
+  }
   return text;
 }
+
+function findingLevel({ title, level }: PresentedFinding): NoticeLevel {
+  if (/^(danger|risk|error|critical)$/i.test(level)) return "danger";
+  if (/^(warn|warning)$/i.test(level)) return "warn";
+  if (level === "pending" || title === "HMAC secret required" || title === "Public key required") return "pending";
+  if (level === "success" || title === "HMAC signature valid" || title === "Image decoded" || title === "PNG structure looks consistent") return "success";
+  return "info";
+}
+
 export function findingPresentation(finding: PresentedFinding, english = getUiLang() === "en") {
-  const entry = TITLES[finding.title];
-  const level: NoticeLevel = ["HMAC signature valid", "Image decoded", "PNG structure looks consistent"].includes(finding.title) ? "success" : ["HMAC secret required", "Public key required"].includes(finding.title) ? "pending" : /^(danger|risk|error|critical)$/.test(finding.level) ? "danger" : finding.level === "warn" || finding.level === "warning" ? "warn" : finding.level === "success" ? "success" : "info";
+  const entry = ownEntry(TITLES, finding.title);
   return {
-    level, title: english ? finding.title : entry?.[0] ?? localizeAnalysisText(finding.title, false),
+    level: findingLevel(finding), title: english ? finding.title : entry?.[0] ?? localizeAnalysisText(finding.title, false),
     detail: ["PNG text metadata", "Readable LSB candidate", "Printable LSB text candidate", "kid header worth review", "Critical header present", "Sensitive-looking claim", "Broad scope set"].includes(finding.title) ? finding.detail : localizeAnalysisText(finding.detail, english), explanation: english ? undefined : entry?.[1]
   };
 }
 export function severityLabel(level: NoticeLevel, english = getUiLang() === "en") {
   return ({ danger: ["异常", "Error"], warn: ["需关注", "Review"], info: ["说明", "Info"], success: ["检查通过", "Passed"], pending: ["未检查", "Not checked"] }[level])[english ? 1 : 0];
 }
-export function sortFindings<T extends PresentedFinding>(findings: T[]) {
+export function sortFindings<T extends PresentedFinding>(findings: readonly T[]) {
   const priority = { danger: 0, warn: 1, pending: 2, info: 3, success: 4 };
-  return [...findings].sort((a,b) => priority[findingPresentation(a).level] - priority[findingPresentation(b).level]);
+  return findings
+    .map((finding) => ({ finding, priority: priority[findingLevel(finding)] }))
+    .sort((a, b) => a.priority - b.priority)
+    .map(({ finding }) => finding);
 }
 
 /** Only status/check rows receive value translations and severity. User data columns do not. */
@@ -367,7 +563,7 @@ export function statusPresentation(label: string, value: string, english = getUi
   const controlled = /^(?:CRC|checksum|header checksum|signature status|validation|display|state|status|decode|pixel decode|IEND|repair status|GPT header CRC32|GPT partition array CRC32|Backup GPT|Primary GPT|校验和|文件头校验和|签名状态|校验|显示状态|状态|像素解码|修复状态)$/i.test(label.trim());
   if (!controlled) return { value, level: undefined };
   const vocabulary: Record<string, string> = { "OK": "通过", "Passed": "通过", "Present": "存在", "Missing": "缺失", "Not decoded": "无法解码", "decoded": "解码通过", "failed": "失败", "valid": "有效", "Valid": "有效", "invalid": "无效", "Invalid": "无效", "unsupported": "暂不支持", "not checked": "尚未检查", "unknown": "未知", "yes": "是", "no": "否" };
-  const localized = english ? value : vocabulary[value] ?? (/^\d+ mismatch$/.test(value) ? `${value.split(" ")[0]} 个块校验失败` : localizeAnalysisText(value, false));
+  const localized = english ? value : ownEntry(vocabulary, value) ?? (/^\d+ mismatch$/.test(value) ? `${value.split(" ")[0]} 个块校验失败` : localizeAnalysisText(value, false));
   const level: NoticeLevel | undefined = /^(?:not checked|尚未检查|未验证)$/i.test(value) ? "pending" : /(?:mismatch|invalid|failed|missing|not decoded|cannot|校验失败|无法解码|缺失|不匹配|不一致)/i.test(value) ? "danger" : /(?:unsupported|unknown|not checked|未验证|尚未|暂不支持|未知)/i.test(value) ? "warn" : /^(?:OK|Passed|valid|校验通过|通过|有效)$/i.test(value) ? "success" : undefined;
   return { value: localized, level };
 }

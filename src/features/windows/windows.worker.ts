@@ -20,16 +20,22 @@
  */
 
 import { analyzeWindowsArtifact } from "./analyzer";
+import type { WindowsArtifactAnalysis } from "../../models";
+import { sha256BytesAsync } from "../../utils/sha256";
 
 export type WindowsWorkerRequest = {
-  bytes: ArrayBuffer;
-  name: string;
+  file: File;
 };
+export type WindowsWorkerResult = { analysis: WindowsArtifactAnalysis; sourceSha256?: string };
 
-self.onmessage = (event: MessageEvent<WindowsWorkerRequest>) => {
+self.onmessage = async (event: MessageEvent<WindowsWorkerRequest>) => {
   try {
-    const { bytes, name } = event.data;
-    self.postMessage({ type: "result", result: analyzeWindowsArtifact(new Uint8Array(bytes), name) });
+    const { file } = event.data;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const analysis = analyzeWindowsArtifact(bytes, file.name);
+    const result: WindowsWorkerResult = { analysis };
+    if (analysis.records?.some(record => record.sourceRange)) result.sourceSha256 = await sha256BytesAsync(bytes);
+    self.postMessage({ type: "result", result });
   } catch (caught) {
     self.postMessage({ type: "error", error: caught instanceof Error ? caught.message : String(caught) });
   }

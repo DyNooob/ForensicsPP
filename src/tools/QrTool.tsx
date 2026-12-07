@@ -21,11 +21,13 @@
 
 import { copyText } from "../utils/clipboard";
 import React from "react";
+import { useWorkspaceSessionData } from "../core/runtime/workspaceActivity";
 import { AutoTextarea } from "../components/AutoTextarea";
 import { AButton, ALinearProgress, InfoTable, PanelTitle } from "../components/ui";
 import { copy } from "../i18n";
 import { downloadTextFile, formatBytes } from "../utils/files";
 import { useToolWorkspace } from "../utils/useToolWorkspace";
+import { takeToolDropFiles } from "../utils/droppedFiles";
 import { scanQrRobust } from "../features/qr/scan";
 
 type QrPoint = [string, string];
@@ -103,6 +105,8 @@ export function QrTool({ t, services, active = true }: { t: (typeof copy)["zh"];
     }
   });
 
+  useWorkspaceSessionData(Boolean(analysis && (workspace.state !== "saved"
+    || (analysis.previewUrl && analysis.size > MAX_PERSISTED_QR_PREVIEW_BYTES))));
   React.useEffect(() => () => {
     requestIdRef.current += 1;
     if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
@@ -262,9 +266,9 @@ export function QrTool({ t, services, active = true }: { t: (typeof copy)["zh"];
           }}
           onDragLeave={() => setDropActive(false)}
           onDrop={(event) => {
-            event.preventDefault();
             setDropActive(false);
-            void handleFile(event.dataTransfer.files?.[0]);
+            const file = takeToolDropFiles(event)?.[0];
+            if (file) void handleFile(file);
           }}
         >
           <strong>{analysis?.name || t.dropFileTitle}</strong>

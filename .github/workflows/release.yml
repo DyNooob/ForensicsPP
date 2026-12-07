@@ -56,6 +56,7 @@ jobs:
         run: |
           TAG="${INPUT_TAG}"
           VERSION="${TAG#v}"
+          test "${TAG}" = "v${VERSION}"
           test "$(node -p "require('./package.json').version")" = "${VERSION}"
           test -f "docs/releases/v${VERSION}.md"
 
@@ -65,13 +66,14 @@ jobs:
       - name: Create static release package
         run: npm run release:package
 
-      - name: Confirm package exists
+      - name: Verify the static ZIP and checksum
         shell: bash
         env:
-          VERSION: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag }}
         run: |
-          test -f "release/ForensicsPP-${VERSION}-static.zip"
-          test -f "release/SHA256SUMS.txt"
+          cd release
+          unzip -tqq "ForensicsPP-${TAG}-static.zip"
+          sha256sum --strict -c "SHA256SUMS-${TAG}.txt"
 
 # This workflow intentionally verifies and packages only. It never creates a
 # GitHub Release, deploys a site, or pushes tags. Publish through the GitHub

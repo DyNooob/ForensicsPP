@@ -2,6 +2,40 @@
 
 Forensics++ follows semantic versioning where practical. This file records user-visible changes and release engineering milestones.
 
+## [1.0.4] — 2026-12-07
+
+See the [release notes](docs/releases/v1.0.4.md) and [local validation record](docs/releases/v1.0.4-audit.md).
+
+- Workspace tabs and scroll positions resume after reload. Tabs remain available when tools are released from memory. JSON and Regex resume the last reviewed result for the same input.
+- Find a tool by pasting a filename, file path, or workbench link into Home search, the sidebar, or the keyboard picker. Shared formats show multiple matching tools.
+- Review multi-file imports in Evidence Inbox before opening an individual file. A complete SQLite group opens together, and active batch tools still accept their full input selection.
+- Open a folder from Home or drag it onto the workbench. Review the local files by relative path, preserve those paths in evidence exports, and cancel a directory scan or retry unreadable entries.
+- In the case report, find original files by path or hash and filter the Evidence Register by verification status. Jump between a source row and its report item. Note edits preserve verification for the same registered source files.
+
+- Jump through the full JSON path list and export all filtered rows or the current page. Field details can copy paths and download exact JSON values. JSONL roots can copy the original records.
+
+- Browse and jump through the full regular expression match list. Copy or export all filtered matches or the current page in a cancellable worker task.
+
+- Timeline reads Apache and Nginx access-log timestamps and legacy Syslog. Set the missing Syslog year per file or for the session and retain it with the source time zone in exports. Jump directly to an event page and start from its first result when paging.
+- SQLite table browsing and local, visual, and online query results support direct page jumps. Find a query column by name and retain its horizontal position while changing pages.
+- In SQLite, find visible columns with keyboard navigation and apply bulk changes to matching columns. Large column lists render 32 choices per page while searches cover every column.
+- SQLite labels page-only clipboard copies separately from filtered or whole-table CSV exports. Table CSV preparation shows progress, supports cancellation without a partial download, and reports the 50,000-row cap when reached.
+- Windows artifact analysis keeps the displayed and saved results while reading a replacement. Retry a read failure directly, or cancel the worker and continue reviewing the previous file. Disk, firmware, memory, and bulk scans identify both the cancelled file and the result still available.
+- Windows record details can page through all bytes in the source range and jump to a decimal or hexadecimal file offset. Reopen the matching source by SHA-256 after a reload and resume from the same record, filters, and result page.
+
+- The Evidence Inbox gives each acquisition a session number, preserves batches, and filters by source and tool history. Download the original bytes or export the filtered metadata inventory. Small-file SHA-256 checks reuse the browser digest engine.
+- JWT inspection keeps the original compact token and decoded JSON intact, adds searchable token pages and live UTC claim times, and scopes signature results to the current token and key. Saving token input is opt-in.
+- SQL dump analysis keeps schema-qualified tables separate, counts VALUES tuples, and adds paged row browsing, a field inspector and filtered exports. File import decodes in a cancellable worker and preserves the previous result during replacement. Return to the active table and its row and column filters after switching tools or reloading. On narrow screens, jump from rows back to the table directory.
+- Import checksum manifests in the file hash tool and review mismatches, missing files and ambiguous paths separately. Calculate batches with one worker and keep supported digests when a file exceeds the SM3 limit.
+- Clock details puts reference sources below the site estimate, with search by provider, time standard, or address and copyable NTP hosts. Open the National Time Service Center’s official time bulletin or the Hong Kong Observatory’s UTC+08:00 clock, copy domestic public NTP alternatives, or compare the Paris Observatory’s clock directly in the browser. The directory also lists Macao, Singapore, Fudan University, Taiwan’s time and frequency standards laboratory, Korea’s KRISS, and the Amazon Time Sync Service.
+- Batch-scan up to 25 files from Binary Analysis with one YARA-X rule compilation. Inspect individual matches and export each file's scan coverage and status.
+- The offline homepage defers loading the packaged YARA and HEIC engines until needed. The YARA worker includes one copy of its WASM module.
+- File Analysis recognizes nanosecond PCAP and embedded PCAPNG, counts complete packet records, and preserves available bytes when the final record or block is truncated.
+- PCAPNG extraction keeps sections with different byte orders together and checks the declared section lengths.
+- Filter the full capture index by frame range and UTC time. Export a page or all matching frames as CSV, with progress and cancellation.
+- Browse PCAP conversations and TCP streams by page or keyboard. Return from a TCP stream to the same row and scroll position.
+- Compare JSON input and output side by side in wide windows. JSON and the codec share Ctrl/⌘+Enter processing and consistent copy and download controls.
+
 ## [1.0.3] — 2026-12-03
 
 - Browse SQLite rows field by field, jump to a column by name, and inspect wide query results without dragging across the table.
